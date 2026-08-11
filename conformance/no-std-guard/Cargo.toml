@@ -1,0 +1,19 @@
+[package]
+name = "no-std-guard"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a library anyone consumes. It exists to compile `src/engine/mod.rs` as the
+# root of a `#![no_std]` crate, which is the only way to keep proving the codec
+# core is allocation-free and `core`-only now that it lives inside a `std`
+# crate. CI builds this for a bare-metal target; see `.github/workflows/ci.yml`.
+[lib]
+path = "src/lib.rs"
+# There are no tests here and there can be none: a host test harness over a
+# `#![no_std]` crate root cannot link. `build.rs` additionally sets the
+# `no_std_guard` cfg, which is what keeps the engine's own `std`-using
+# `#[cfg(test)]` modules out of this mount under `cargo build --all-targets`.
+test = false
+
+[dependencies]

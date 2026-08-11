@@ -1,0 +1,94 @@
+[package]
+name = "blip25-vocoder"
+description = "P25 voice codec: full-rate (Phase 1 FDMA) and half-rate (Phase 2 TDMA) encode/decode, wire formats, and parametric rate conversion. Patent-encumbered — the audio comes from an analysis/synthesis core reverse-engineered from the reference software vocoder. Read PATENT_NOTICE.md and ATTRIBUTION.md in the repository before use."
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Chance Lindsey"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/openBLIP25/blip25-vocoder"
+homepage = "https://github.com/openBLIP25/blip25-vocoder"
+documentation = "https://docs.rs/blip25-vocoder"
+keywords = ["p25", "vocoder", "voice", "codec", "radio"]
+categories = ["multimedia::audio", "encoding"]
+
+# Only the examples the README documents ship to crates.io. The rest of
+# `examples/` is A/B research instrumentation: several hard-code local paths to
+# the (non-redistributable) reference vector corpus and cannot run for anyone
+# else. `tests/` is listed file by file rather than globbed: `dvsi_gold.rs`
+# reads a fixture captured from the reference vocoder, which is not ours to
+# redistribute. The self-contained tests ship; the conformance ones that need
+# an untracked fixture stay in the repository.
+include = [
+    "src/**/*.rs",
+    "tests/no_panic_garbage.rs",
+    "tests/roundtrip.rs",
+    "tests/stream_soak.rs",
+    # Ships with its fixture: this is the conformance a consumer can run.
+    "tests/golden_corpus.rs",
+    "tests/golden_corpus.bin",
+    "examples/vocoder_demo.rs",
+    "examples/vocoder_bench.rs",
+    # The worked DMR / NXDN / IDAS integration; self-contained, no corpus.
+    "examples/foreign_protocol.rs",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+]
+
+[features]
+default = ["encode", "decode"]
+## Encode public API (`Vocoder::encode*`, `LiveEncoder`, the encode
+## streaming iterators). Off in a decode-only build; the codec core itself is
+## small enough that this trims API surface rather than code size.
+encode = []
+## Decode public API (`Vocoder::decode*`, `Rate`, the shared frame/param
+## types, the wire + rate-conversion layers). Stands alone without `encode`.
+decode = []
+## Derive `Serialize` / `Deserialize` on the diagnostic types in
+## [`vocoder`] (`Rate`, `FrameStats`, `AnalysisStats`,
+## `FrameDisposition`, `DecodeStats`) plus [`MbeParams`]. Lets an RPC
+## layer (gRPC / protobuf / WS) ship these over the wire without a
+## hand-rolled converter. Off by default: with it off the crate has no
+## runtime dependencies at all.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+# `no_std_guard` is set by `conformance/no-std-guard`, which mounts
+# `src/engine/mod.rs` as the root of its own `#![no_std]` crate. The engine's
+# host-only `#[cfg(test)]` harnesses are gated `not(no_std_guard)` so they never
+# follow it there. Declared here so the cfg is known rather than "unexpected".
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_std_guard)'] }
+
+[package.metadata.docs.rs]
+# Build docs with the optional serde derives visible.
+all-features = true
+
+[workspace]
+members = ["conformance/roundtrip", "conformance/no-std-guard"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Chance Lindsey"]
+license = "MIT"
+
+[workspace.dependencies]
+blip25-vocoder = { path = ".", version = "1.0.0" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

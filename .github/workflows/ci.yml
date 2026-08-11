@@ -1,0 +1,215 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # The crate is warning-clean by policy; every intentional exception is a
+  # targeted #[allow] with a justification comment. New warnings fail CI.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: build + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build (all targets, warnings are errors)
+        run: cargo build --workspace --all-targets --release
+      - name: cargo test (release)
+        run: cargo test --workspace --release
+      - name: cargo test (dev profile, exercises debug_asserts)
+        run: cargo test --workspace
+      - name: cargo test (--all-features, exercises the serde derives)
+        run: cargo test -p blip25-vocoder --all-features --release
+
+  # DO NOT DELETE THIS JOB. `blip25-vocoder` is a `std` crate, so nothing in its
+  # own build stops the codec core in `src/engine/` from reaching for `std` or
+  # for an allocator. `conformance/no-std-guard` mounts `src/engine/mod.rs` as
+  # the root of its own `#![no_std]` crate, and building that for a bare-metal
+  # target — where `std` does not exist and there is no allocator to link
+  # against — is the compile-time proof that the core stays `no_std` and
+  # allocation-free. A host build of the same crate cannot prove it: the host
+  # has both, so an accidental `std::`/`alloc` path would still link.
+  no-std:
+    name: no_std guard (thumbv7em-none-eabi)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: add the bare-metal target
+        run: rustup target add thumbv7em-none-eabi
+      - name: the codec core must build with no std and no allocator
+        run: cargo build -p no-std-guard --target thumbv7em-none-eabi
+
+  # This crate's core claim is bit-exact reproduction of a reference vocoder,
+  # and the codec core is a port of x86 code. A float divergence on another
+  # target would invalidate that claim silently.
+  #
+  # `golden_corpus` detects it: 26 Open Speech Repository speakers plus
+  # synthetic tone, silence and level sources, frozen as bytes. That last
+  # property is what makes it work here — the fixture cannot move with the
+  # host, whereas a test comparing the `Vocoder` façade against the codec core
+  # would pass on a diverging platform because both sides would move together.
+  #
+  # It is produced by this crate, so it proves drift and nothing more. The
+  # correctness anchors are `tests/dvsi_gold.bin` and `tests/engine_golden.bin`,
+  # captures of the reference vocoder that are not ours to redistribute. They
+  # are untracked and absent here; the tests that read them print what is
+  # missing and pass, and are run locally against the captures.
+  cross-platform:
+    name: bit-exactness (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos-aarch64, os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: codec output must not have drifted across the corpus
+        run: cargo test -p blip25-vocoder --release --test golden_corpus
+      - name: cargo test (release)
+        run: cargo test --workspace --release
+
+  msrv:
+    name: MSRV (rust 1.85)
+    runs-on: ubuntu-latest
+    env:
+      # The MSRV job proves the declared rust-version can build the crate.
+      # Newer-toolchain lints are not part of that contract, so warnings are
+      # not errors here.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build (MSRV must build the published crate)
+        run: cargo build -p blip25-vocoder --all-features
+
+  package:
+    name: cargo package (publishability)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Catches the class of break where a file a packaged source pulls in at
+      # compile time falls outside `include` — which otherwise only surfaces at
+      # release time, when the publish is already one-way.
+      - name: publishability pre-flight
+        run: python3 .github/scripts/check_publishable.py
+
+      # The tarball has to build from its own contents, not from the working
+      # tree around it. `--allow-dirty` only waives the clean-checkout
+      # requirement; the verify build still runs.
+      - name: the packaged crate builds from its own tarball
+        run: cargo package -p blip25-vocoder --allow-dirty
+
+  # The shipped library is clippy-clean; every suppression in the tree is
+  # scoped to a test module and carries its reason. Gating at `-D warnings`
+  # keeps that true — an ungated lint job is one nobody reads.
+  clippy:
+    name: clippy (warnings-as-errors)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+  docs:
+    name: rustdoc (warnings-as-errors)
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo doc
+        run: cargo doc --no-deps -p blip25-vocoder --all-features
+
+  audit:
+    name: cargo deny (advisories + licenses)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  semver:
+    name: semver compatibility vs published
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # cargo-semver-checks compares against the last release on crates.io, so
+      # it has nothing to compare against until the first publish lands. Probe
+      # the registry first and skip rather than fail on an unpublished crate.
+      - id: published
+        run: |
+          if curl -sfA blip25-ci https://crates.io/api/v1/crates/blip25-vocoder \
+               | grep -q '"name":"blip25-vocoder"'; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::blip25-vocoder is not on crates.io yet; no semver baseline to check against."
+          fi
+      # Fails if the version bump does not cover the API changes. At 1.x a
+      # breaking change requires a major bump; minor and patch stay compatible.
+      - if: steps.published.outputs.exists == 'true'
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: blip25-vocoder
+
+  fuzz:
+    name: fuzz (${{ matrix.target }}, 60s)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decode_bits, decode_soft, encode_pcm, transcode]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      # A short smoke run per PR — enough to catch a newly introduced panic on
+      # malformed input, not a substitute for a long soak. This crate decodes
+      # untrusted over-the-air data, so every public entry point is fuzzed.
+      - name: fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60

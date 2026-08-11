@@ -1,0 +1,69 @@
+name: Publish
+
+# Publishes `blip25-vocoder` to crates.io when a version tag is pushed.
+#
+# One crate is published. The other workspace members (`conformance/roundtrip`,
+# `conformance/no-std-guard`) are development-only and carry `publish = false`.
+#
+# Release flow:
+#   1. Bump `version` in the root `Cargo.toml` — `[package]`, `[workspace.package]`
+#      and the `blip25-vocoder` entry under `[workspace.dependencies]` all carry
+#      it — update CHANGELOG, commit to main.
+#   2. Tag the release commit: `git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z`.
+#   3. This workflow verifies, then publishes.
+#
+# The published version is whatever `Cargo.toml` says at the tagged commit — the
+# tag name is for the git side. A mismatch (tag vX.Y.Z but Cargo.toml ≠ X.Y.Z)
+# fails the guard below before anything is uploaded.
+#
+# Requires repo secret CARGO_REGISTRY_TOKEN (Settings → Secrets → Actions), a
+# crates.io API token scoped to publish-update for an owner of the crate.
+#
+# Publishing is NOT reversible. A version can be yanked but never deleted.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  publish:
+    name: cargo publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify the tag matches the crate version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(cargo metadata --format-version 1 --no-deps | python3 -c \
+            "import sys,json;print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='blip25-vocoder'))")
+          echo "  blip25-vocoder = $ver (tag $tag)"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag v$tag does not match blip25-vocoder version $ver"
+            exit 1
+          fi
+
+      # The reference-vocoder captures (`tests/dvsi_gold.bin`,
+      # `tests/engine_golden.bin`) are not ours to redistribute and are absent
+      # here; the tests that read them print what is missing and pass.
+      - name: Build + test
+        run: cargo test --workspace --release
+
+      - name: Publishability pre-flight
+        run: python3 .github/scripts/check_publishable.py
+
+      - name: Verify the crate packages and builds from its own tarball
+        run: cargo package -p blip25-vocoder
+
+      - name: Publish blip25-vocoder
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p blip25-vocoder
