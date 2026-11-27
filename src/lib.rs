@@ -15,12 +15,12 @@
 //!             (bit-exact)                             priority, packing
 //! ```
 //!
-//! The codec core is codec-only — it performs no error correction; the one
-//! channel-quality input it takes is the [`vocoder::FrameStatus`] the wire
-//! layers derive, which drives its concealment. Everything else between the
-//! payload bits and the air interface
-//! is the rest of the crate: framing, FEC, de-interleaving, bit prioritization,
-//! erasure marking, and parameter-domain rate conversion.
+//! The codec core performs no error correction. Its one channel-quality input
+//! is a [`vocoder::FrameStatus`] per frame, which drives its concealment and
+//! which the wire layers derive from their FEC decode. Everything between the
+//! payload bits and the air interface is the rest of the crate: framing, FEC,
+//! de-interleaving, bit prioritization, erasure marking, and parameter-domain
+//! rate conversion.
 //!
 //! The core is a private module: it is not published separately, is not a
 //! dependency, and is not part of the public API. The only thing it contributes
@@ -33,53 +33,60 @@
 //!
 //! ## Quick start
 //!
-//! Most consumers should use the [`vocoder::Vocoder`] façade:
+//! Most consumers want the [`vocoder::Vocoder`] façade: one handle per
+//! channel, the same calls at every rate.
 //!
 //! ```rust
 //! use blip25_vocoder::vocoder::{Rate, Vocoder};
 //!
-//! // Open a P25 Phase 1 full-rate channel.
+//! // A P25 Phase 1 full-rate channel: 160 samples in, 18 bytes out.
 //! let mut tx = Vocoder::new(Rate::FullRate7200x4400);
-//! let pcm: [i16; 160] = [0; 160];
-//! let bits = tx.encode_pcm(&pcm).unwrap();
+//! let pcm = [0i16; 160];
+//! let bits = tx.encode_pcm(&pcm)?;
 //! assert_eq!(bits.len(), 18);
 //!
+//! // Decoding is a separate channel with its own state.
 //! let mut rx = Vocoder::new(Rate::FullRate7200x4400);
-//! let out = rx.decode_bits(&bits).unwrap();
+//! let out = rx.decode_bits(&bits)?;
 //! assert_eq!(out.len(), 160);
+//! # Ok::<(), blip25_vocoder::vocoder::VocoderError>(())
 //! ```
 //!
-//! Three conveniences around the per-frame primitive:
+//! Around that per-frame primitive:
 //!
-//! - [`vocoder::Vocoder::encode_stream`] / [`vocoder::Vocoder::decode_stream`]
-//!   — slice → `Iterator<Item = Result<…>>`, drops trailing partial frames.
-//! - [`vocoder::LiveEncoder`] / [`vocoder::LiveDecoder`] — chunk-driven
-//!   with internal residue buffer for audio-callback / socket use.
-//! - [`vocoder::VocoderBuilder`] — fluent configuration of the optional
-//!   post-decode enhancement chain.
+//! - **Caller-supplied buffers.** [`vocoder::Vocoder::encode_into`],
+//!   [`vocoder::Vocoder::decode_into`] and the other `_into` methods do the
+//!   same work without allocating; the methods above are wrappers over them.
+//! - **Chunked input.** [`vocoder::LiveEncoder`] and [`vocoder::LiveDecoder`]
+//!   take audio-callback or socket-sized pieces and emit whole frames.
+//! - **Whole buffers.** [`vocoder::Vocoder::encode_stream`] and
+//!   [`vocoder::Vocoder::decode_stream`] iterate a slice frame by frame.
+//! - **Rate bridging.** [`vocoder::Transcoder`] converts wire frames between
+//!   rates without going through audio.
+//! - **Post-processing.** [`vocoder::VocoderBuilder`] configures the optional
+//!   [`enhancement`] chain on decoded audio.
 //!
-//! See [`vocoder`] for the full API and [`INTEGRATION.md`] for the
-//! layer boundaries a consumer is expected to own.
+//! [`INTEGRATION.md`] describes the layer boundaries a consumer is expected
+//! to own.
 //!
 //! ## Module organization
 //!
-//! See [`DESIGN.md`] at the repository root for the architectural
-//! model. The public API is a façade over three orthogonal axes joined
-//! at a common parameter type:
+//! [`DESIGN.md`] at the repository root gives the architectural model. In
+//! brief, the public API is a façade over three independent layers that meet
+//! at one parameter type:
 //!
-//! - [`vocoder`] — the per-channel façade. **Recommended entry point.**
-//! - [`mbe_params`] — the parameter model, the interchange type used by
+//! - [`vocoder`] — the per-channel façade. **The recommended entry point.**
+//! - [`mbe_params`] — the MBE model parameters, the interchange type between
 //!   the wire and rate-conversion layers.
-//! - **Wire formats**, one module per protocol-rate combination:
-//!   [`fullrate`] (P25 Phase 1, 144-bit) and [`halfrate`] (P25 Phase 2,
-//!   72-bit). Future protocols become sibling modules; DMR and NXDN already
-//!   carry the same half-rate codec frame under a different interleave and
-//!   enter through [`halfrate::frame`].
-//! - [`rate_conversion`] — parameter-domain bits-to-bits conversion,
-//!   a peer of the codec and wire layers, not a sub-concern of either.
+//! - [`fullrate`] (P25 Phase 1, 144-bit frames) and [`halfrate`] (P25
+//!   Phase 2, 72-bit frames) — the wire formats, one module per rate. DMR and
+//!   NXDN carry the same half-rate codec frame under a different interleave
+//!   and enter through [`halfrate::frame`].
+//! - [`rate_conversion`] — parameter-domain conversion between the two
+//!   codecs' frames.
 //!
-//! FEC primitives shared across the wire layers live in [`fec`], and the
-//! optional post-decode filter chain in [`enhancement`]. `src/generated/` is
+//! [`fec`] holds the FEC primitives the wire formats share, and
+//! [`enhancement`] the optional post-decode filter chain. `src/generated/` is
 //! not a module: it holds the Annex tables (B–T), transcribed from the
 //! standard and `include!`d by the wire layers that index them.
 //!

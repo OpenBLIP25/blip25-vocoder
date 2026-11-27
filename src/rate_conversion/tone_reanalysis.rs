@@ -60,7 +60,7 @@ use core::f32::consts::PI;
 use crate::engine::{Mode, SpectrumProbe, LOG_MAG_Q_SHIFT};
 
 use crate::halfrate::frame::{ToneParams, ANNEX_T};
-use crate::mbe_params::{MbeParams, L_MAX};
+use crate::mbe_params::{MbeParams, L_MAX, SAMPLE_RATE_HZ};
 
 /// Peak amplitude, in PCM counts, of each component of the synthesised probe
 /// signal.
@@ -98,7 +98,7 @@ fn probe_of(row: ToneParams) -> SpectrumProbe {
     let mut freqs = [f0 * f64::from(l1), f0 * f64::from(l2)];
     let n_comp = if l1 == l2 { 1 } else { 2 };
     for f in freqs.iter_mut() {
-        *f *= 2.0 * f64::from(PI) / 8000.0;
+        *f *= 2.0 * f64::from(PI) / f64::from(SAMPLE_RATE_HZ);
     }
 
     let mut probe = SpectrumProbe::new(Mode::FullRate);

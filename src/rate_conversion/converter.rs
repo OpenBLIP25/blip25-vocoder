@@ -1,69 +1,68 @@
 //! Cross-rate conversion — parse at rate A, requantize, pack at rate B.
 //!
-//! Parameters flow through:
-//!
 //! ```text
 //!   A-rate frame bits
-//!     → parse via the source rate's wire module (decode + dequantize)
+//!     → the source rate's wire module (FEC decode + dequantize)
 //!     → MbeParams
-//!     → quantize at the destination rate
-//!     → pack via the destination rate's wire module (prioritize + encode)
+//!     → the destination rate's quantizer
+//!     → the destination rate's wire module (prioritize + FEC encode)
 //!     → B-rate frame bits
 //! ```
 //!
-//! Each converter holds two state objects: the source-rate decoder
-//! state (which advances as input frames are consumed) and the
-//! destination-rate encoder state (which advances as output frames are
-//! produced). They are independent because the upstream radio's encoder
-//! and the downstream radio's decoder evolve in lockstep with the
-//! converter's encoder and decoder respectively, not with each other.
+//! Each converter holds three pieces of state: the source rate's dequantizer
+//! state, which advances as input frames are consumed; the destination rate's
+//! quantizer state, which advances as output frames are produced; and the
+//! cross-rate predictor's (see [`super::predictor`]). The first two are
+//! separate because they track different peers — the upstream radio's encoder
+//! and the downstream radio's decoder — and those do not evolve together.
 //!
-//! ## Boundary behaviour
+//! ## Frame kinds
 //!
-//! The full-rate grid (b̂₀ ∈ [0, 207] → ω̃₀ ∈ [4π/246.5, 4π/39.5] ≈
-//! [0.05098, 0.31819]) and the half-rate Annex L grid (120 entries,
-//! ω̃₀ ∈ [0.05105, 0.31398]) almost but don't quite coincide at the
-//! edges — full-rate extends ~0.14% past half-rate's minimum and
-//! ~1.3% past its maximum. A half-rate frame at the grid endpoint,
-//! round-tripped through full-rate and back, can pick up enough drift
-//! at the first hop to fall outside half-rate's grid at the second.
-//! The source parameters' ω̃₀ is therefore snapped to the destination
-//! grid's representable range (keeping L unchanged — the boundary
-//! entries share L across rates) before the destination quantizer runs,
-//! so boundary frames encode to the nearest grid endpoint instead of
-//! rejecting.
+//! The half-rate wire defines four pitch-index regions (§13.1 Table 14): voice
+//! `[0, 119]`, erasure `[120, 123]`, silence `[124, 125]` and tone
+//! `[126, 127]`. The full-rate wire has no tone or silence signalling; any
+//! `b̂₀` outside `[0, 207]` makes the decoder repeat its previous frame
+//! (§1.11). The converters map between the two like this:
 //!
-//! ## Frame-kind handling
+//! | Source frame | Emitted frame | Quantizer and predictor state |
+//! |---|---|---|
+//! | Voice | Voice at the destination rate | advance |
+//! | Full-rate voice with its energy on one or two harmonics — a tone | Half-rate tone frame | do **not** advance |
+//! | Half-rate tone | Full-rate voice carrying the tone as one or two voiced harmonics | advance |
+//! | Half-rate silence or erasure | Full-rate erasure (`b̂₀ = 208`) | do **not** advance |
+//! | Full-rate reserved pitch | Half-rate erasure (`b̂₀ = 120`) | do **not** advance |
 //!
-//! Half-rate defines four pitch-index regions (§13.1 Table 14):
-//! voice `[0, 119]`, erasure `[120, 123]`, silence `[124, 125]`, and
-//! tone `[126, 127]`. Full-rate IMBE has no tone/silence signaling —
-//! any `b̂₀ ∉ [0, 207]` is a frame-repeat trigger at the decoder
-//! (§1.11). Converters map between these worlds as follows:
+//! State holds still on an erasure because the receiver holds still too: it
+//! repeats or mutes from its previous parameters (§1.11, §2.8), and a
+//! quantizer that moved on without it would predict from a frame the receiver
+//! never saw. It holds still on a full → half tone because a tone frame
+//! carries no spectral envelope for the quantizer or the predictor to track.
 //!
-//! | Source kind            | Emitted frame               | Encoder state |
-//! |------------------------|-----------------------------|---------------|
-//! | Voice                  | Voice at destination rate   | advances      |
-//! | Half-rate tone         | Full-rate voice from Eq. 206–209 MBE bridge params (tone rendered as a 1–2 harmonic voiced sinusoid) | advances |
-//! | Half-rate silence      | Destination-rate erasure signal | does **not** advance |
-//! | Half-rate erasure      | Destination-rate erasure signal | does **not** advance |
-//! | Full-rate erasure/reserved | Half-rate erasure (b̂₀=120) | does **not** advance |
+//! The half → full tone arm is the one place a conversion is not purely
+//! parametric; see the `tone_reanalysis` module for why its magnitudes are
+//! measured.
 //!
-//! The "does not advance" rule matches §1.11 / §2.8: repeat and mute
-//! preserve prior-frame parameters in the receiver, and the encoder
-//! has nothing new to quantize, so its predictor state must not
-//! drift.
+//! ## Pitch at the grid edges
 //!
-//! ## Not implemented
+//! The full-rate pitch grid (`b̂₀ ∈ [0, 207]`, `ω̃₀ ∈ [4π/246.5, 4π/39.5]` ≈
+//! `[0.05098, 0.31819]`) and the half-rate Annex L table (120 entries,
+//! `ω̃₀ ∈ [0.05105, 0.31398]`) nearly coincide but not quite: the full-rate
+//! grid reaches about 0.14% below the half-rate minimum and 1.3% above its
+//! maximum. A frame at a half-rate grid endpoint, converted to full rate and
+//! back, can drift far enough on the first hop to fall off the half-rate grid
+//! on the second. Each converter therefore snaps the source `ω̃₀` into the
+//! destination grid's range before quantizing — `L` is left alone, since the
+//! boundary entries share it across rates — so a boundary frame encodes to the
+//! nearest endpoint instead of being rejected.
 //!
-//! - **Voicing-band normalization** and **magnitude interpolation across
-//!   L mismatches** described in US7634399. This path relies on
-//!   the destination quantizer's own pitch table to pick a representable
-//!   `(ω₀, L)` and resamples per-harmonic amplitudes only via that
-//!   choice. Bridging IMBE full-rate (L = 9..56 from a 208-entry table)
-//!   to AMBE+2 half-rate (L = 9..56 from a 120-entry Annex L table) is
-//!   well-behaved in practice because both share the same `(ω₀, L)`
-//!   relationship; large excursions are rare.
+//! ## Harmonic count mismatches
+//!
+//! Magnitudes and voicing are carried across harmonic for harmonic. Where the
+//! destination grid assigns the pitch more harmonics than the source frame
+//! has, the extra ones repeat the source's last magnitude and voicing; where
+//! it assigns fewer, the surplus is dropped. The current frame is not
+//! resampled in frequency, as US7634399 describes doing. The two rates derive
+//! `L` from `ω₀` by nearly the same rule, so the grids seldom disagree.
 
 use core::f32::consts::PI;
 
@@ -73,7 +72,7 @@ use crate::fullrate::dequantize::{
     EncodeError, PITCH_INDEX_MAX,
 };
 use crate::fullrate::frame::{decode_frame as decode_full, encode_frame as encode_full};
-use crate::fullrate::priority::{prioritize as prioritize_full, L_MIN as FULL_L_MIN, PARAM_MAX};
+use crate::fullrate::priority::prioritize as prioritize_full;
 use crate::halfrate::dequantize::{
     decode_to_params, encode_pitch as half_encode_pitch, encode_tone_frame_info, params_to_tone,
     quantize as quantize_half, Decoded, DecoderState as HalfDecoderState,
@@ -81,52 +80,37 @@ use crate::halfrate::dequantize::{
 use crate::halfrate::frame::{
     decode_frame as decode_half, encode_frame as encode_half, AMBE_PITCH_TABLE, DIBITS_PER_FRAME,
 };
-use crate::halfrate::priority::{prioritize as prioritize_half, PARAM_COUNT};
 use crate::mbe_params::{MbeParams, L_MAX};
-use crate::rate_conversion::predictor::{
-    blend_with as cross_rate_blend_with, CrossRateBlend, CrossRatePredictorState,
-};
+use crate::rate_conversion::predictor::{blend_with, CrossRateBlend, CrossRatePredictorState};
 use crate::rate_conversion::tone_reanalysis::ToneEnvelopes;
 
-/// Lowest ω̃₀ in the half-rate Annex L table (entry 119, L = 56).
-/// Used to clamp source parameters to the half-rate grid's range
-/// before handing them to the half-rate quantizer.
-fn ambe_plus2_omega_min() -> f32 {
+/// Lowest `ω̃₀` in the half-rate Annex L table (entry 119, `L = 56`).
+fn half_rate_omega_min() -> f32 {
     AMBE_PITCH_TABLE[AMBE_PITCH_TABLE.len() - 1].omega_0
 }
 
-/// Highest ω̃₀ in the half-rate Annex L table (entry 0, L = 9).
-fn ambe_plus2_omega_max() -> f32 {
+/// Highest `ω̃₀` in the half-rate Annex L table (entry 0, `L = 9`).
+fn half_rate_omega_max() -> f32 {
     AMBE_PITCH_TABLE[0].omega_0
 }
 
-/// Lowest ω̃₀ emittable by the full-rate encoder (b̂₀ = 207): `4π/246.5`.
-fn imbe_omega_min() -> f32 {
+/// Lowest `ω̃₀` the full-rate quantizer can emit (`b̂₀ = 207`): `4π/246.5`.
+fn full_rate_omega_min() -> f32 {
     4.0 * PI / (f32::from(PITCH_INDEX_MAX) + 39.5)
 }
 
-/// Highest ω̃₀ emittable by the full-rate encoder (b̂₀ = 0): `4π/39.5`.
-fn imbe_omega_max() -> f32 {
+/// Highest `ω̃₀` the full-rate quantizer can emit (`b̂₀ = 0`): `4π/39.5`.
+fn full_rate_omega_max() -> f32 {
     4.0 * PI / 39.5
 }
 
-/// If `params.omega_0()` falls outside `[min, max]`, return a copy with
-/// ω̃₀ snapped to the nearest boundary — L, voicing, and amplitudes
-/// unchanged. Returns the input cloned otherwise. Cheap; avoids an
-/// allocation path on the common in-range case.
-fn clamp_omega_to(params: &MbeParams, min: f32, max: f32) -> MbeParams {
-    let w = params.omega_0();
-    if w >= min && w <= max {
-        return params.clone();
+/// Snap `params`' fundamental into `[min, max]`, leaving `L`, voicing and
+/// amplitudes as they are.
+fn clamp_omega(params: &mut MbeParams, min: f32, max: f32) {
+    let omega_0 = params.omega_0();
+    if omega_0 < min || omega_0 > max {
+        params.set_omega_0(omega_0.clamp(min, max));
     }
-    let clamped = w.clamp(min, max);
-    MbeParams::new(
-        clamped,
-        params.harmonic_count(),
-        params.voiced_slice(),
-        params.amplitudes_slice(),
-    )
-    .expect("clamped ω₀ stays inside (0, π)")
 }
 
 /// Widen `params`' per-harmonic voicing to whole full-rate V/UV bands: a band
@@ -135,96 +119,76 @@ fn clamp_omega_to(params: &MbeParams, min: f32, max: f32) -> MbeParams {
 ///
 /// Full-rate `b̂₁` carries one bit per band of up to three harmonics, and
 /// [`collapse_vuv`] reads each band's **first** harmonic as that band's vote.
-/// Per-harmonic flags that are not already band-uniform therefore do not
-/// survive the trip: [`expand_vuv`] hands the decoder band-uniform flags
-/// whatever went in, so any flag on a harmonic that is not its band's first
-/// one is simply discarded.
+/// Voicing that is not already uniform across a band does not survive: a flag
+/// on any harmonic but its band's first is discarded.
 ///
-/// That discard is silent for a voiced spectrum, where neighbouring harmonics
-/// agree anyway. It is not silent for the Eq. 206–209 tone bridge, which flags
-/// `l₁`/`l₂` and nothing else: whenever `l₁` is not its band's first harmonic
-/// the band votes on an unvoiced neighbour, `b̂₁` comes out zero, and the whole
-/// tone is transmitted as unvoiced. The receiver then synthesises it as band
-/// noise rather than as a sinusoid, which on the reference corpus reads about
-/// 5.6 dB **hotter** than the tone asked for.
+/// For a voiced spectrum that loses nothing, since neighbouring harmonics
+/// agree. For the Eq. 206–209 tone bridge it loses the tone: the bridge flags
+/// `l₁` and `l₂` and nothing else, so whenever `l₁` is not the first harmonic
+/// of its band the band votes on an unvoiced neighbour, `b̂₁` comes out zero,
+/// and the receiver synthesises the tone as band noise — about 5.6 dB hotter
+/// than the tone asked for, on the reference corpus.
 ///
-/// Widening carries no threshold and no constant. It states the bridge's own
-/// voicing intent — "there is a voiced component in this band" — in the only
-/// resolution `b̂₁` has.
+/// Widening has no threshold and no constant. It restates the bridge's own
+/// intent — there is a voiced component in this band — at the only resolution
+/// `b̂₁` has.
 ///
 /// [`collapse_vuv`]: crate::fullrate::dequantize::collapse_vuv
-/// [`expand_vuv`]: crate::fullrate::dequantize::expand_vuv
-fn widen_voicing_to_bands(params: &MbeParams) -> MbeParams {
+fn widen_voicing_to_bands(params: &mut MbeParams) {
     let l = params.harmonic_count();
-    let k = vuv_band_count(l);
-    let src = params.voiced_slice();
-    let mut voiced = [false; L_MAX as usize];
-    for band in 1..=k {
-        let members = (1..=l).filter(|&h| band_for_harmonic(h, k) == band);
-        if members.clone().any(|h| src[usize::from(h) - 1]) {
-            for h in members {
-                voiced[usize::from(h) - 1] = true;
-            }
-        }
+    let bands = vuv_band_count(l);
+    let voiced = params.voiced_slice_mut();
+    // Indexed by band number, which starts at 1 and never exceeds `L`.
+    let mut band_voiced = [false; L_MAX as usize + 1];
+    for (harmonic, &flag) in (1..=l).zip(voiced.iter()) {
+        band_voiced[usize::from(band_for_harmonic(harmonic, bands))] |= flag;
     }
-    MbeParams::new(
-        params.omega_0(),
-        l,
-        &voiced[..usize::from(l)],
-        params.amplitudes_slice(),
-    )
-    .expect("only the voicing flags changed")
+    for (harmonic, flag) in (1..=l).zip(voiced.iter_mut()) {
+        *flag = band_voiced[usize::from(band_for_harmonic(harmonic, bands))];
+    }
 }
 
-/// First `b̂₀` value in the half-rate erasure range (§13.1 Table 14,
-/// `[120, 123]`). Emitted by converters when the source-rate frame
-/// signals an erasure / silence / reserved pitch condition.
-const HALFRATE_ERASURE_B0: u16 = 120;
+/// The half-rate erasure frame the converter emits: the dibits of a frame
+/// whose pitch index is `b̂₀ = 120`, the first of the erasure range `[120, 123]`
+/// (§13.1 Table 14), with every other parameter zero. A receiver classifies it
+/// as [`FrameKind::Erasure`](crate::halfrate::dequantize::FrameKind::Erasure).
+///
+/// Written out because it never changes; `erasure_frames_are_what_the_wire_layer_encodes`
+/// rebuilds it through the prioritizer and FEC encoder and compares.
+const HALF_RATE_ERASURE: [u8; DIBITS_PER_FRAME] = [
+    2, 2, 3, 0, 2, 2, 2, 2, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+    2, 0, 0, 0,
+];
 
-/// First `b̂₀` value in the full-rate reserved range (§6.1,
-/// `[208, 255]`). The full-rate decoder treats any `b̂₀ ∉ [0, 207]`
-/// as a frame-repeat trigger (§1.11), so a single sentinel is
-/// sufficient.
-const FULLRATE_ERASURE_B0: u16 = PITCH_INDEX_MAX as u16 + 1;
+/// The full-rate erasure frame the converter emits: the dibits of a frame
+/// whose pitch index is `b̂₀ = 208`, the first reserved value (§6.1), with
+/// every other parameter zero. The full-rate decoder answers any reserved
+/// pitch by repeating its previous frame (§1.11), so one value is enough.
+///
+/// Written out for the same reason as [`HALF_RATE_ERASURE`], and checked by
+/// the same test.
+const FULL_RATE_ERASURE: [u8; 72] = [
+    2, 2, 1, 1, 2, 1, 1, 0, 1, 3, 3, 0, 1, 3, 1, 2, 1, 2, 1, 0, 1, 0, 0, 1, 1, 0, 0, 2, 2, 3, 1, 3,
+    0, 0, 0, 1, 2, 0, 2, 1, 0, 2, 1, 2, 1, 3, 3, 0, 3, 2, 2, 1, 0, 1, 2, 2, 0, 3, 2, 0, 3, 2, 0, 2,
+    1, 0, 3, 1, 0, 3, 0, 0,
+];
 
-/// Emit a half-rate erasure frame: 36 dibits whose deprioritized
-/// `b̂₀ = 120` (other parameters zero). After the channel codec pass
-/// these will round-trip through `classify_frame` as
-/// [`crate::halfrate::dequantize::FrameKind::Erasure`].
-fn ambe_plus2_erasure_dibits() -> [u8; DIBITS_PER_FRAME] {
-    let mut b = [0u16; PARAM_COUNT];
-    b[0] = HALFRATE_ERASURE_B0;
-    let u = prioritize_half(&b);
-    encode_half(&u)
-}
-
-/// Emit a full-rate erasure frame: 72 dibits whose deprioritized
-/// `b̂₀ = 208` (just past `PITCH_INDEX_MAX`). The full-rate decoder's
-/// §1.11 repeat logic will substitute the previous voice frame.
-fn imbe_erasure_dibits() -> [u8; 72] {
-    let mut b = [0u16; PARAM_MAX];
-    b[0] = FULLRATE_ERASURE_B0;
-    // Prioritize uses the L-indexed map; at L=L_MIN only the fixed
-    // b̂₀/b̂₁ positions receive bits (the rest of b̂ is zero), which is
-    // what we want — the decoder rejects on pitch before the rest
-    // matters.
-    let u = prioritize_full(&b, FULL_L_MIN);
-    encode_full(&u)
-}
-
-/// Error from a cross-rate conversion.
+/// Why a frame could not be converted or repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConvertError {
-    /// The source-rate dequantizer rejected the input frame.
+    /// The source frame could not be dequantized. The converters handle the
+    /// frames that carry no voice themselves, so from them this means the
+    /// reconstructed parameters were invalid; the repeaters also return it,
+    /// with [`DecodeError::BadPitch`], for an erasure or tone frame.
+    ///
+    /// The half-rate quantizer shares this error type, so a half-rate
+    /// quantizer failure other than an out-of-table pitch arrives here too.
     Decode(DecodeError),
-    /// The destination-rate quantizer rejected the parameters. Only
-    /// the full-rate encoder produces this; the half-rate encoder
-    /// uses [`DecodeError`] for its own pitch-out-of-range case.
+    /// The full-rate quantizer rejected the parameters.
     Encode(EncodeError),
-    /// Parameters fell outside the half-rate pitch table when packing
-    /// to half rate. Re-uses [`DecodeError::BadPitch`] for symmetry
-    /// with the half-rate encoder's signature.
+    /// The half-rate quantizer rejected the parameters because their
+    /// fundamental lies outside the Annex L pitch table.
     HalfPitchOutOfRange,
 }
 
@@ -262,295 +226,286 @@ impl From<EncodeError> for ConvertError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// P25 Phase 1 full-rate (IMBE) → P25 Phase 2 half-rate (AMBE+2)
-// ---------------------------------------------------------------------------
-
-/// Full-rate (144-bit IMBE) → half-rate (72-bit AMBE+2) converter.
-///
-/// Holds the source decoder state, the destination encoder state, and
-/// the cross-rate magnitude predictor state (AMBE-3000 rate-converter
-/// spec §4.5). Call [`Self::convert`] once per 20 ms frame.
+/// The cross-rate magnitude predictor and its two switches — what both
+/// directions carry besides the two rates' quantizer states.
 #[derive(Clone, Debug)]
-pub struct FullToHalfConverter {
-    decoder: DecoderState,
-    encoder: HalfDecoderState,
-    predictor: CrossRatePredictorState,
-    /// Controls whether [`Self::convert`] applies the §4.5 blend. On
-    /// (spec-conformant) by default. Off for A/B validation of the
-    /// predictor's smoothing effect against an unpredicted baseline.
-    predictor_enabled: bool,
-    /// How the §4.5 mix combines the prior frame with this one. Ships at
-    /// [`CrossRateBlend::default`], which is inert.
+struct CrossRateStage {
+    state: CrossRatePredictorState,
+    /// Whether [`Self::apply`] does anything at all.
+    enabled: bool,
     blend: CrossRateBlend,
 }
 
-impl Default for FullToHalfConverter {
+impl Default for CrossRateStage {
     fn default() -> Self {
         Self {
-            decoder: DecoderState::default(),
-            encoder: HalfDecoderState::default(),
-            predictor: CrossRatePredictorState::default(),
-            predictor_enabled: true,
+            state: CrossRatePredictorState::default(),
+            enabled: true,
             blend: CrossRateBlend::default(),
         }
     }
 }
 
+impl CrossRateStage {
+    /// Move `params` onto the destination grid and run the §4.5 blend.
+    ///
+    /// `target` is the `(ω̂₀, L)` the destination quantizer will commit to for
+    /// these parameters. The predictor has to work on that pair, not on the
+    /// source's: the quantizer snaps the pitch to its own grid and takes `L`
+    /// from the snapped value. With no target — the pitch has no index at the
+    /// destination — the parameters pass through untouched and the quantizer
+    /// is left to report the failure, so the predictor never advances on a
+    /// frame that is not emitted.
+    fn apply(&mut self, params: MbeParams, target: Option<(f32, u8)>) -> MbeParams {
+        match target {
+            Some((omega_0, l)) if self.enabled => {
+                blend_with(&params, omega_0, l, &mut self.state, self.blend)
+            }
+            _ => params,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full rate (IMBE) → half rate (AMBE+2)
+// ---------------------------------------------------------------------------
+
+/// Full-rate (144-bit IMBE) → half-rate (72-bit AMBE+2) converter.
+///
+/// Call [`Self::convert`] once per 20 ms frame, in order: the converter
+/// carries the source dequantizer's state, the destination quantizer's and
+/// the cross-rate predictor's from frame to frame.
+#[derive(Clone, Debug, Default)]
+pub struct FullToHalfConverter {
+    decoder: DecoderState,
+    encoder: HalfDecoderState,
+    cross_rate: CrossRateStage,
+}
+
 impl FullToHalfConverter {
-    /// Cold-start converter.
+    /// A converter in its cold-start state.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Convert one full-rate frame (72 dibits) into one half-rate
-    /// frame (36 dibits). On a full-rate erasure / reserved pitch
-    /// (`b̂₀ ∈ [208, 255]`) the output is a half-rate erasure signal
-    /// and encoder state is preserved (§2.8 frame-repeat semantics).
+    /// Convert one full-rate frame (72 dibits) to one half-rate frame
+    /// (36 dibits).
     ///
-    /// Voice frames pass through the cross-rate predictor (§4.5): the
-    /// target-grid magnitudes are blended with the prior target-rate
-    /// frame's magnitudes before handing to the half-rate quantizer.
+    /// - A voice frame is requantized on the half-rate grid, through the
+    ///   cross-rate predictor.
+    /// - A voice frame that is really a tone — full rate has no tone
+    ///   signalling, so a tone arrives as a voiced frame with its energy on
+    ///   one or two harmonics — becomes a half-rate tone frame. The quantizer
+    ///   and predictor state are left alone.
+    /// - A frame with a reserved pitch (`b̂₀ ∈ [208, 255]`) becomes a
+    ///   half-rate erasure, again leaving the quantizer and predictor state
+    ///   alone.
+    ///
+    /// # Errors
+    ///
+    /// [`ConvertError::Decode`] if the frame dequantizes to invalid
+    /// parameters, and [`ConvertError::HalfPitchOutOfRange`] or
+    /// [`ConvertError::Decode`] if the half-rate quantizer rejects them.
     pub fn convert(&mut self, dibits: &[u8; 72]) -> Result<[u8; DIBITS_PER_FRAME], ConvertError> {
         let frame = decode_full(dibits);
-        let params = match dequantize(&frame.info, &mut self.decoder) {
-            Ok(p) => p,
-            Err(DecodeError::BadPitch) => return Ok(ambe_plus2_erasure_dibits()),
+        let mut params = match dequantize(&frame.info, &mut self.decoder) {
+            Ok(params) => params,
+            Err(DecodeError::BadPitch) => return Ok(HALF_RATE_ERASURE),
             Err(other) => return Err(ConvertError::Decode(other)),
         };
-        // Full-rate IMBE has no tone signalling, so a tone arrives here as an
-        // ordinary voiced frame with its energy piled onto one or two
-        // harmonics. The half-rate wire does have tone frames, and re-encoding
-        // a tone as a voiced spectrum instead of using one costs real spectral
-        // accuracy — see [`params_to_tone`]. Emit the tone frame and leave both
-        // the predictor and the encoder state untouched: a tone carries no
-        // spectral envelope for them to track, and advancing them on one
-        // poisons the prediction for the voice frames around it.
+        // The half-rate wire has tone frames, and a tone re-encoded as a
+        // voiced spectrum instead of as one loses real spectral accuracy —
+        // see `params_to_tone`. Advancing the quantizer or the predictor on a
+        // frame with no envelope would also poison their prediction for the
+        // voice frames around it.
         if let Some((id, amplitude)) = params_to_tone(&params) {
             return Ok(encode_half(&encode_tone_frame_info(id, amplitude)));
         }
-        let clamped = clamp_omega_to(&params, ambe_plus2_omega_min(), ambe_plus2_omega_max());
-        // Pre-compute the target-committed (ω̂₀, L) so the predictor
-        // sees what the half-rate encoder will actually emit — the
-        // encoder snaps ω̂₀ to the Annex L grid, and L derives from
-        // that snap. If the pitch is out of range, fall through the
-        // encoder error path rather than advancing predictor state on
-        // a non-committed frame.
-        let blended = if self.predictor_enabled {
-            match half_encode_pitch(clamped.omega_0()) {
-                Some(b0) => {
-                    let target_entry = AMBE_PITCH_TABLE[b0 as usize];
-                    cross_rate_blend_with(
-                        &clamped,
-                        target_entry.omega_0,
-                        target_entry.l,
-                        &mut self.predictor,
-                        self.blend,
-                    )
-                }
-                None => clamped,
-            }
-        } else {
-            clamped
-        };
-        let u = quantize_half(&blended, &mut self.encoder).map_err(|e| match e {
+        clamp_omega(&mut params, half_rate_omega_min(), half_rate_omega_max());
+        let target = half_encode_pitch(params.omega_0()).map(|b0| {
+            let entry = AMBE_PITCH_TABLE[usize::from(b0)];
+            (entry.omega_0, entry.l)
+        });
+        let params = self.cross_rate.apply(params, target);
+        let u = quantize_half(&params, &mut self.encoder).map_err(|e| match e {
             DecodeError::BadPitch => ConvertError::HalfPitchOutOfRange,
             other => ConvertError::Decode(other),
         })?;
         Ok(encode_half(&u))
     }
 
-    /// Borrow the source decoder state.
+    /// The source (full-rate) dequantizer state.
+    #[must_use]
     pub fn decoder_state(&self) -> &DecoderState {
         &self.decoder
     }
 
-    /// Borrow the destination encoder state.
+    /// The destination (half-rate) quantizer state.
+    #[must_use]
     pub fn encoder_state(&self) -> &HalfDecoderState {
         &self.encoder
     }
 
-    /// Borrow the cross-rate predictor state.
+    /// The cross-rate predictor state.
+    #[must_use]
     pub fn predictor_state(&self) -> &CrossRatePredictorState {
-        &self.predictor
+        &self.cross_rate.state
     }
 
-    /// Enable or disable the §4.5 cross-rate magnitude blend. `true`
-    /// (default, spec-conformant) applies the predictor on every
-    /// voice / tone frame; `false` routes parameters straight from
-    /// source decoder to target encoder without the log-domain blend.
-    /// Intended for A/B validation against an unpredicted baseline.
+    /// Switch the cross-rate predictor stage on or off. On by default.
+    ///
+    /// Switched off, voice parameters go from the source dequantizer to the
+    /// destination quantizer directly: the predictor does not run and its
+    /// state does not advance. That skips more than the mix — the stage is
+    /// also what moves the parameters onto the destination grid's `(ω̂₀, L)`
+    /// and fills harmonics the source does not have — so this is for A/B
+    /// measurement against an unpredicted baseline, not for production use.
+    /// To keep the stage and change only how it mixes, use
+    /// [`Self::set_cross_rate_blend`].
+    ///
+    /// Frames that bypass the stage anyway (erasures, and tones in this
+    /// direction) are unaffected.
     pub fn set_predictor_enabled(&mut self, enabled: bool) {
-        self.predictor_enabled = enabled;
+        self.cross_rate.enabled = enabled;
     }
 
-    /// Select how the §4.5 mix combines the prior frame with this one.
+    /// Select how the cross-rate predictor mixes the previous frame into the
+    /// current one.
     ///
-    /// Distinct from [`Self::set_predictor_enabled`]: the predictor still runs
-    /// at [`CrossRateBlend::Level`]`(0.0)` — it holds the extension band at the
-    /// source's edge magnitude and advances its state — it just does not mix.
-    /// Disabling the predictor skips all of that.
-    ///
-    /// Ships at [`CrossRateBlend::default`]. Intended for A/B measurement; see
+    /// The default, [`CrossRateBlend::default`], mixes nothing in; the stage
+    /// still moves the parameters onto the destination grid and advances its
+    /// state. The other modes exist for A/B measurement; see
     /// `conformance/roundtrip/examples/cross_rate_stability.rs`.
     pub fn set_cross_rate_blend(&mut self, blend: CrossRateBlend) {
-        self.blend = blend;
+        self.cross_rate.blend = blend;
     }
 
-    /// The §4.5 mix mode currently selected.
+    /// The mix mode currently selected.
+    #[must_use]
     pub fn cross_rate_blend(&self) -> CrossRateBlend {
-        self.blend
+        self.cross_rate.blend
     }
 }
 
 // ---------------------------------------------------------------------------
-// P25 Phase 2 half-rate (AMBE+2) → P25 Phase 1 full-rate (IMBE)
+// Half rate (AMBE+2) → full rate (IMBE)
 // ---------------------------------------------------------------------------
 
 /// Half-rate (72-bit AMBE+2) → full-rate (144-bit IMBE) converter.
 ///
-/// Holds the source decoder state, the destination encoder state, and
-/// the cross-rate magnitude predictor state (AMBE-3000 rate-converter
-/// spec §4.5).
-#[derive(Clone, Debug)]
+/// Call [`Self::convert`] once per 20 ms frame, in order: the converter
+/// carries the source dequantizer's state, the destination quantizer's and
+/// the cross-rate predictor's from frame to frame.
+#[derive(Clone, Debug, Default)]
 pub struct HalfToFullConverter {
     decoder: HalfDecoderState,
     encoder: DecoderState,
-    predictor: CrossRatePredictorState,
-    /// Controls whether [`Self::convert`] applies the §4.5 blend. See
-    /// [`FullToHalfConverter::set_predictor_enabled`] for semantics.
-    predictor_enabled: bool,
-    /// How the §4.5 mix combines the prior frame with this one. Ships at
-    /// [`CrossRateBlend::default`], which is inert.
-    blend: CrossRateBlend,
-    /// The last few tone identities' measured magnitude envelopes. Pure cache —
-    /// it carries no cross-frame signal, so it never affects a voice frame and
-    /// re-measuring instead would give bit-identical output.
+    cross_rate: CrossRateStage,
+    /// Measured magnitude envelopes of the last few tones converted. A cache
+    /// and nothing more: measuring again would give the same output.
     tone_envelopes: ToneEnvelopes,
 }
 
-impl Default for HalfToFullConverter {
-    fn default() -> Self {
-        Self {
-            decoder: HalfDecoderState::default(),
-            encoder: DecoderState::default(),
-            predictor: CrossRatePredictorState::default(),
-            predictor_enabled: true,
-            blend: CrossRateBlend::default(),
-            tone_envelopes: ToneEnvelopes::default(),
-        }
-    }
-}
-
 impl HalfToFullConverter {
-    /// Cold-start converter.
+    /// A converter in its cold-start state.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Convert one half-rate frame (36 dibits) into one full-rate
-    /// frame (72 dibits). Handles all four half-rate frame kinds:
+    /// Convert one half-rate frame (36 dibits) to one full-rate frame
+    /// (72 dibits).
     ///
-    /// - Voice → full-rate voice (normal requantize path; §4.5 blend applied).
-    /// - Tone → full-rate voice encoded from the Eq. 206–209 MBE bridge
-    ///   parameters with their magnitude envelope measured through the
-    ///   engine's amplitude stage (§4.5 blend applied so state stays coherent
-    ///   across voice/tone transitions). Eq. 209 leaves every harmonic but
-    ///   `l₁`/`l₂` at exactly zero, which is `−∞` to the full-rate quantiser's
-    ///   log-magnitude DCT and pins the gain to the codebook floor; the
-    ///   substitution keeps the bridge's `ω̃₀`, `L`, voicing and Eq. 209 level
-    ///   and takes only the shape around the tone from the measurement. See
-    ///   the `tone_reanalysis` module.
-    /// - Silence / Erasure → full-rate erasure signal. Encoder and
-    ///   predictor state both preserved so the downstream receiver's
-    ///   §1.11 repeat logic stays consistent.
+    /// - A voice frame is requantized on the full-rate grid, through the
+    ///   cross-rate predictor.
+    /// - A tone frame becomes a full-rate voice frame, also through the
+    ///   predictor, so its state stays coherent across voice/tone
+    ///   transitions. The frame keeps the `ω̃₀`, `L`, voicing and level of the
+    ///   Eq. 206–209 tone parameters, but its magnitudes around the tone are
+    ///   measured, not taken from Eq. 209: those are exactly zero off the
+    ///   tone's own harmonics, which the full-rate log-magnitude quantizer
+    ///   cannot represent. See the `tone_reanalysis` module.
+    /// - A silence or erasure frame, or one that cannot be dequantized,
+    ///   becomes a full-rate erasure. The quantizer and predictor state are
+    ///   left alone.
+    ///
+    /// # Errors
+    ///
+    /// [`ConvertError::Encode`] if the full-rate quantizer rejects the
+    /// parameters.
     pub fn convert(&mut self, dibits: &[u8; DIBITS_PER_FRAME]) -> Result<[u8; 72], ConvertError> {
         let frame = decode_half(dibits);
-        let (params, is_tone) = match decode_to_params(&frame.info, &mut self.decoder) {
-            Ok(Decoded::Voice(p)) => (p, false),
+        let (mut params, is_tone) = match decode_to_params(&frame.info, &mut self.decoder) {
+            Ok(Decoded::Voice(params)) => (params, false),
             Ok(Decoded::Tone { fields, params }) => (
                 self.tone_envelopes
                     .substitute_magnitudes(fields.id, &params)
                     .unwrap_or(params),
                 true,
             ),
-            Ok(Decoded::Erasure) => return Ok(imbe_erasure_dibits()),
-            Err(_) => return Ok(imbe_erasure_dibits()),
+            Ok(Decoded::Erasure) | Err(_) => return Ok(FULL_RATE_ERASURE),
         };
-        let clamped = clamp_omega_to(&params, imbe_omega_min(), imbe_omega_max());
-        // Pre-compute the target-committed (ω̂₀, L) so the predictor
-        // sees what the full-rate encoder will actually emit. The
-        // full-rate encoder snaps ω̂₀ onto the Eq. 47 grid, where
-        // L = ⌊4π/ω̃₀⌋ − 39.
-        let blended = if self.predictor_enabled {
-            match full_encode_pitch(clamped.omega_0()) {
-                Some(b0) => match full_pitch_decode(b0) {
-                    Some(target_entry) => cross_rate_blend_with(
-                        &clamped,
-                        target_entry.omega_0,
-                        target_entry.l,
-                        &mut self.predictor,
-                        self.blend,
-                    ),
-                    None => clamped,
-                },
-                None => clamped,
-            }
-        } else {
-            clamped
-        };
-        // The tone bridge flags `l₁`/`l₂` and nothing else, which `b̂₁`'s
-        // one-bit-per-band resolution cannot carry. Widen on the *destination*
-        // grid, after the blend has committed (ω̂₀, L) and therefore the band
-        // count K.
-        let blended = if is_tone {
-            widen_voicing_to_bands(&blended)
-        } else {
-            blended
-        };
-        let l = blended.harmonic_count();
-        let b = quantize(&blended, &mut self.encoder)?;
-        let u = prioritize_full(&b, l);
-        Ok(encode_full(&u))
+        clamp_omega(&mut params, full_rate_omega_min(), full_rate_omega_max());
+        let target = full_encode_pitch(params.omega_0())
+            .and_then(full_pitch_decode)
+            .map(|pitch| (pitch.omega_0, pitch.l));
+        let mut params = self.cross_rate.apply(params, target);
+        // Only now is the band count known: it follows from the `L` the stage
+        // above committed to.
+        if is_tone {
+            widen_voicing_to_bands(&mut params);
+        }
+        let b = quantize(&params, &mut self.encoder)?;
+        Ok(encode_full(&prioritize_full(&b, params.harmonic_count())))
     }
 
-    /// Borrow the source decoder state.
+    /// The source (half-rate) dequantizer state.
+    #[must_use]
     pub fn decoder_state(&self) -> &HalfDecoderState {
         &self.decoder
     }
 
-    /// Borrow the destination encoder state.
+    /// The destination (full-rate) quantizer state.
+    #[must_use]
     pub fn encoder_state(&self) -> &DecoderState {
         &self.encoder
     }
 
-    /// Borrow the cross-rate predictor state.
+    /// The cross-rate predictor state.
+    #[must_use]
     pub fn predictor_state(&self) -> &CrossRatePredictorState {
-        &self.predictor
+        &self.cross_rate.state
     }
 
-    /// Enable or disable the §4.5 cross-rate magnitude blend. See
-    /// [`FullToHalfConverter::set_predictor_enabled`] for semantics.
+    /// Switch the cross-rate predictor stage on or off. On by default.
+    ///
+    /// As [`FullToHalfConverter::set_predictor_enabled`], except that in this
+    /// direction tone frames go through the stage too, so switching it off
+    /// changes them as well as voice.
     pub fn set_predictor_enabled(&mut self, enabled: bool) {
-        self.predictor_enabled = enabled;
+        self.cross_rate.enabled = enabled;
     }
 
-    /// Select how the §4.5 mix combines the prior frame with this one. See
-    /// [`FullToHalfConverter::set_cross_rate_blend`] for semantics.
+    /// Select how the cross-rate predictor mixes the previous frame into the
+    /// current one. See [`FullToHalfConverter::set_cross_rate_blend`].
     pub fn set_cross_rate_blend(&mut self, blend: CrossRateBlend) {
-        self.blend = blend;
+        self.cross_rate.blend = blend;
     }
 
-    /// The §4.5 mix mode currently selected.
+    /// The mix mode currently selected.
+    #[must_use]
     pub fn cross_rate_blend(&self) -> CrossRateBlend {
-        self.blend
+        self.cross_rate.blend
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mbe_params::MbeParams;
+    use crate::fullrate::priority::{L_MIN as FULL_L_MIN, PARAM_MAX};
+    use crate::halfrate::dequantize::{classify_frame, dequantize as dequantize_half, FrameKind};
+    use crate::halfrate::priority::{prioritize as prioritize_half, PARAM_COUNT};
 
     /// Build a valid voice MbeParams that lies inside both pitch tables.
     fn sample_params(omega_0: f32) -> MbeParams {
@@ -577,36 +532,65 @@ mod tests {
         encode_half(&u)
     }
 
-    fn assert_valid_dibits<const N: usize>(dibits: &[u8; N]) {
-        for (i, d) in dibits.iter().enumerate() {
-            assert!(*d < 4, "dibit {i} = {d} is out of range");
+    /// A voice frame converts to a voice frame at the other rate with its
+    /// pitch on the nearest point of that rate's grid and its level intact.
+    #[test]
+    fn voice_converts_to_voice_at_the_same_pitch_and_level() {
+        let level = |p: &MbeParams| {
+            let energy: f32 = p.amplitudes_slice().iter().map(|m| m * m).sum();
+            10.0 * energy.log10()
+        };
+        for omega_0 in [0.08f32, 0.12, 0.18, 0.20, 0.26] {
+            let params = sample_params(omega_0);
+
+            let mut source = DecoderState::new();
+            let mut sink = HalfDecoderState::new();
+            let mut conv = FullToHalfConverter::new();
+            let mut got = None;
+            // A few frames, so both quantizers' predictors have settled.
+            for _ in 0..6 {
+                let out = conv
+                    .convert(&imbe_dibits_from(&params, &mut source))
+                    .expect("full → half");
+                let info = decode_half(&out).info;
+                assert_eq!(classify_frame(&info), FrameKind::Voice, "ω₀ = {omega_0}");
+                got = Some(dequantize_half(&info, &mut sink).expect("half-rate decode"));
+            }
+            let got = got.expect("converted six frames");
+            let drift = (got.omega_0() - omega_0).abs() / omega_0;
+            assert!(
+                drift < 0.02,
+                "full → half at ω₀ = {omega_0}: pitch moved {drift}"
+            );
+            let change = level(&got) - level(&params);
+            assert!(
+                change.abs() < 3.0,
+                "full → half at ω₀ = {omega_0}: {change} dB"
+            );
+
+            let mut source = HalfDecoderState::new();
+            let mut sink = DecoderState::new();
+            let mut conv = HalfToFullConverter::new();
+            let mut got = None;
+            for _ in 0..6 {
+                let out = conv
+                    .convert(&ambe_plus2_dibits_from(&params, &mut source))
+                    .expect("half → full");
+                got =
+                    Some(dequantize(&decode_full(&out).info, &mut sink).expect("full-rate decode"));
+            }
+            let got = got.expect("converted six frames");
+            let drift = (got.omega_0() - omega_0).abs() / omega_0;
+            assert!(
+                drift < 0.02,
+                "half → full at ω₀ = {omega_0}: pitch moved {drift}"
+            );
+            let change = level(&got) - level(&params);
+            assert!(
+                change.abs() < 3.0,
+                "half → full at ω₀ = {omega_0}: {change} dB"
+            );
         }
-    }
-
-    #[test]
-    fn converters_construct() {
-        let _ = FullToHalfConverter::new();
-        let _ = HalfToFullConverter::new();
-    }
-
-    #[test]
-    fn full_to_half_emits_valid_dibits() {
-        let mut src_state = DecoderState::new();
-        let mut conv = FullToHalfConverter::new();
-        let params = sample_params(0.20);
-        let input = imbe_dibits_from(&params, &mut src_state);
-        let out = conv.convert(&input).expect("convert");
-        assert_valid_dibits(&out);
-    }
-
-    #[test]
-    fn half_to_full_emits_valid_dibits() {
-        let mut src_state = HalfDecoderState::new();
-        let mut conv = HalfToFullConverter::new();
-        let params = sample_params(0.18);
-        let input = ambe_plus2_dibits_from(&params, &mut src_state);
-        let out = conv.convert(&input).expect("convert");
-        assert_valid_dibits(&out);
     }
 
     #[test]
@@ -647,7 +631,7 @@ mod tests {
         let amps: Vec<f32> = (1..=l)
             .map(|h| 100.0 * (-(h as f32) * 0.05).exp())
             .collect();
-        let params = MbeParams::new(ambe_plus2_omega_min(), l, &voiced, &amps).unwrap();
+        let params = MbeParams::new(half_rate_omega_min(), l, &voiced, &amps).unwrap();
 
         let mut a_to_b = HalfToFullConverter::new();
         let mut b_to_a = FullToHalfConverter::new();
@@ -673,35 +657,62 @@ mod tests {
     }
 
     #[test]
-    fn clamp_is_no_op_for_in_range_omega() {
-        let params = sample_params(0.20);
-        let clamped = clamp_omega_to(&params, 0.1, 0.3);
-        assert_eq!(clamped.omega_0(), params.omega_0());
-        assert_eq!(clamped.harmonic_count(), params.harmonic_count());
+    fn clamp_moves_only_an_out_of_range_pitch() {
+        let original = sample_params(0.20);
+        let mut inside = original.clone();
+        clamp_omega(&mut inside, 0.1, 0.3);
+        assert_eq!(inside, original);
+
+        for (omega_0, snapped) in [(0.10, 0.15), (0.30, 0.25)] {
+            let original = sample_params(omega_0);
+            let mut outside = original.clone();
+            clamp_omega(&mut outside, 0.15, 0.25);
+            assert_eq!(outside.omega_0(), snapped);
+            // Nothing but the pitch moves.
+            assert_eq!(outside.harmonic_count(), original.harmonic_count());
+            assert_eq!(outside.voiced_slice(), original.voiced_slice());
+            assert_eq!(outside.amplitudes_slice(), original.amplitudes_slice());
+        }
     }
 
+    /// Widening against its definition, band by band, for every `L` and a
+    /// spread of voicing patterns.
     #[test]
-    fn clamp_snaps_to_the_nearest_boundary() {
-        let below = sample_params(0.10);
-        let snapped = clamp_omega_to(&below, 0.15, 0.25);
-        assert!((snapped.omega_0() - 0.15).abs() < 1e-6);
-        assert_eq!(snapped.harmonic_count(), below.harmonic_count());
-
-        let above = sample_params(0.30);
-        let snapped = clamp_omega_to(&above, 0.15, 0.25);
-        assert!((snapped.omega_0() - 0.25).abs() < 1e-6);
+    fn widening_voices_exactly_the_bands_that_hold_a_voiced_harmonic() {
+        let mut seed = 0x2545_F491u32;
+        for l in crate::mbe_params::L_MIN..=L_MAX {
+            let bands = vuv_band_count(l);
+            for pattern in 0..40 {
+                let voiced: Vec<bool> = (0..l)
+                    .map(|h| match pattern {
+                        0 => false,
+                        1 => true,
+                        // One harmonic alone, as the tone bridge leaves it.
+                        2..=10 => u32::from(h) == (pattern * 7) % u32::from(l),
+                        _ => {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 17;
+                            seed ^= seed << 5;
+                            seed % 5 == 0
+                        }
+                    })
+                    .collect();
+                let amps = vec![1.0f32; usize::from(l)];
+                let mut params = MbeParams::new(0.1, l, &voiced, &amps).expect("params");
+                widen_voicing_to_bands(&mut params);
+                for band in 1..=bands {
+                    let members = || (1..=l).filter(|&h| band_for_harmonic(h, bands) == band);
+                    let any_voiced = members().any(|h| voiced[usize::from(h) - 1]);
+                    for h in members() {
+                        assert_eq!(params.voiced(h), any_voiced, "L = {l}, band {band}");
+                    }
+                }
+                assert_eq!(params.amplitudes_slice(), &amps[..]);
+            }
+        }
     }
 
     // ---- Tone / silence / erasure handling -----------------------------
-
-    use crate::halfrate::dequantize::{classify_frame, FrameKind};
-
-    /// Build a half-rate erasure frame's 36 dibits by deliberately
-    /// prioritizing `b̂₀ = 120` with everything else zero — same path
-    /// the converter uses to emit erasure on its output side.
-    fn ambe_plus2_erasure_input() -> [u8; DIBITS_PER_FRAME] {
-        ambe_plus2_erasure_dibits()
-    }
 
     /// Build a half-rate tone frame's 36 dibits for tone ID 5 (first
     /// valid Annex T entry, 156.25 Hz with l₁=l₂=1). Tone frames use
@@ -718,31 +729,36 @@ mod tests {
         encode_half(&u)
     }
 
-    /// Build a full-rate "erasure" frame by prioritizing `b̂₀ = 208`
-    /// into û and encoding. The decoder will reject with
-    /// `DecodeError::BadPitch`, which the converter maps to a
-    /// half-rate erasure on its output.
-    fn imbe_erasure_input() -> [u8; 72] {
-        imbe_erasure_dibits()
+    /// The two erasure frames are written out as constants; this is where
+    /// they come from.
+    #[test]
+    fn erasure_frames_are_what_the_wire_layer_encodes() {
+        let mut b = [0u16; PARAM_COUNT];
+        b[0] = 120;
+        assert_eq!(HALF_RATE_ERASURE, encode_half(&prioritize_half(&b)));
+
+        let mut b = [0u16; PARAM_MAX];
+        b[0] = u16::from(PITCH_INDEX_MAX) + 1;
+        // At the smallest L only the pitch and voicing fields have positions,
+        // which is all an erasure needs: the decoder rejects on pitch.
+        assert_eq!(
+            FULL_RATE_ERASURE,
+            encode_full(&prioritize_full(&b, FULL_L_MIN))
+        );
     }
 
     #[test]
-    fn ambe_plus2_erasure_dibits_round_trip_as_erasure() {
-        // Self-check: the dibits we emit must classify as Erasure
-        // after the channel codec pass (otherwise receivers would
-        // interpret the converter's output as voice).
-        let dibits = ambe_plus2_erasure_dibits();
-        let frame = decode_half(&dibits);
+    fn half_rate_erasure_classifies_as_an_erasure() {
+        // A receiver must not take the converter's erasure for voice.
+        let frame = decode_half(&HALF_RATE_ERASURE);
         assert_eq!(classify_frame(&frame.info), FrameKind::Erasure);
     }
 
     #[test]
-    fn imbe_erasure_dibits_round_trip_as_bad_pitch() {
-        // Self-check: the dibits we emit must decode to a reserved
-        // `b̂₀`, which the full-rate dequantizer rejects as BadPitch —
-        // the §1.11 frame-repeat trigger at the receiver.
-        let dibits = imbe_erasure_dibits();
-        let frame = decode_full(&dibits);
+    fn full_rate_erasure_decodes_to_a_reserved_pitch() {
+        // A reserved `b̂₀` is what the full-rate dequantizer rejects as
+        // BadPitch — the §1.11 frame-repeat trigger at the receiver.
+        let frame = decode_full(&FULL_RATE_ERASURE);
         let mut state = DecoderState::new();
         match dequantize(&frame.info, &mut state) {
             Err(DecodeError::BadPitch) => {}
@@ -756,7 +772,7 @@ mod tests {
         // classify as Erasure at the receiver (not Voice, which would
         // play garbage, or Tone, which would mis-interpret the frame).
         let mut conv = FullToHalfConverter::new();
-        let input = imbe_erasure_input();
+        let input = FULL_RATE_ERASURE;
         let out = conv.convert(&input).expect("convert");
         let frame = decode_half(&out);
         assert_eq!(classify_frame(&frame.info), FrameKind::Erasure);
@@ -767,7 +783,7 @@ mod tests {
         // Half-rate erasure input → full-rate erasure output that
         // triggers frame repeat at the receiver.
         let mut conv = HalfToFullConverter::new();
-        let input = ambe_plus2_erasure_input();
+        let input = HALF_RATE_ERASURE;
         let out = conv.convert(&input).expect("convert");
         let frame = decode_full(&out);
         let mut sink = DecoderState::new();
@@ -782,8 +798,6 @@ mod tests {
     /// this pins that a broad spectrum stays voice.
     #[test]
     fn full_to_half_does_not_mistake_voice_for_a_tone() {
-        use crate::halfrate::dequantize::{classify_frame, FrameKind};
-
         let mut enc = DecoderState::new();
         let mut conv = FullToHalfConverter::new();
         for seed in 0..24u32 {
@@ -1067,7 +1081,7 @@ mod tests {
                 continue;
             }
             let input = encode_half(&encode_tone_frame_info(id, 110));
-            let packed_half = pack_dibits_9(&input);
+            let packed_half: [u8; 9] = pack_dibits(&input);
             let mut half_rx = Vocoder::new(Rate::HalfRate3600x2450);
             let mut conv = HalfToFullConverter::new();
             let mut full_rx = Vocoder::new(Rate::FullRate7200x4400);
@@ -1077,7 +1091,7 @@ mod tests {
                 let half_pcm = half_rx.decode_bits(&packed_half).expect("half-rate decode");
                 let full = conv.convert(&input).expect("half → full on a tone");
                 let full_pcm = full_rx
-                    .decode_bits(&pack_dibits_18(&full))
+                    .decode_bits(&pack_dibits::<72, 18>(&full))
                     .expect("full-rate decode");
                 a = level_db(&half_pcm);
                 b = level_db(&full_pcm);
@@ -1122,30 +1136,12 @@ mod tests {
         );
     }
 
-    /// MSB-first pack of 36 dibits into the 9 bytes the half-rate `Vocoder`
-    /// wants.
-    fn pack_dibits_9(dibits: &[u8; DIBITS_PER_FRAME]) -> [u8; 9] {
-        let mut out = [0u8; 9];
+    /// Pack dibits four to a byte, first dibit in the top bits — the layout a
+    /// `Vocoder` takes its FEC frames in.
+    fn pack_dibits<const N: usize, const BYTES: usize>(dibits: &[u8; N]) -> [u8; BYTES] {
+        let mut out = [0u8; BYTES];
         for (i, &d) in dibits.iter().enumerate() {
-            for bit in 0..2u32 {
-                let v = (d >> (1 - bit)) & 1;
-                let pos = 2 * i + bit as usize;
-                out[pos / 8] |= v << (7 - (pos % 8));
-            }
-        }
-        out
-    }
-
-    /// MSB-first pack of 72 dibits into the 18 bytes the full-rate `Vocoder`
-    /// wants.
-    fn pack_dibits_18(dibits: &[u8; 72]) -> [u8; 18] {
-        let mut out = [0u8; 18];
-        for (i, &d) in dibits.iter().enumerate() {
-            for bit in 0..2u32 {
-                let v = (d >> (1 - bit)) & 1;
-                let pos = 2 * i + bit as usize;
-                out[pos / 8] |= v << (7 - (pos % 8));
-            }
+            out[i / 4] |= d << (6 - 2 * (i % 4));
         }
         out
     }
@@ -1158,89 +1154,68 @@ mod tests {
         // advance would produce different predictor residuals even
         // with identical inputs.
         let mut conv = HalfToFullConverter::new();
-        let a = conv.convert(&ambe_plus2_erasure_input()).unwrap();
-        let b = conv.convert(&ambe_plus2_erasure_input()).unwrap();
+        let a = conv.convert(&HALF_RATE_ERASURE).unwrap();
+        let b = conv.convert(&HALF_RATE_ERASURE).unwrap();
         assert_eq!(a, b, "erasure output should be deterministic");
     }
 
     #[test]
     fn full_to_half_erasure_is_idempotent() {
         let mut conv = FullToHalfConverter::new();
-        let a = conv.convert(&imbe_erasure_input()).unwrap();
-        let b = conv.convert(&imbe_erasure_input()).unwrap();
+        let a = conv.convert(&FULL_RATE_ERASURE).unwrap();
+        let b = conv.convert(&FULL_RATE_ERASURE).unwrap();
         assert_eq!(a, b, "erasure output should be deterministic");
     }
 
     // ---- Cross-rate predictor integration (§4.5) -----------------------
 
+    /// After every voice frame the predictor holds the pitch the half-rate
+    /// quantizer committed to — a point of the Annex L grid, not the source's
+    /// pitch — and an erasure leaves it where it was.
+    ///
+    /// Run under the shipped mix, which is inert, and under a non-zero one,
+    /// which takes the resampling path on the frame whose pitch moved: the
+    /// state has to track the target either way.
     #[test]
-    fn cross_rate_predictor_state_tracks_target_across_frames() {
-        // Analogue of quantize_multi_frame_predictor_state_tracks_decoder
-        // in fullrate::dequantize::tests, but for the rate-converter
-        // predictor. After each frame, the converter's predictor state
-        // should hold exactly the post-§4.5 magnitudes and the
-        // target-committed (ω̂₀_B, L̂_B). Feeding a varying-pitch voice
-        // sequence exercises both fast and slow paths.
-        let mut src_state = DecoderState::new();
-        let mut conv = FullToHalfConverter::new();
-        // Start: predictor at cold-start init (Annex L row 30).
-        let initial_omega_prev = conv.predictor_state().omega_0_prev();
-        let initial_l_prev = conv.predictor_state().l_prev();
-        assert_eq!(initial_l_prev, 30);
+    fn predictor_state_tracks_the_committed_pitch() {
+        for blend in [CrossRateBlend::default(), CrossRateBlend::Level(0.65)] {
+            let mut src_state = DecoderState::new();
+            let mut conv = FullToHalfConverter::new();
+            conv.set_cross_rate_blend(blend);
+            let committed = |conv: &FullToHalfConverter| {
+                let state = conv.predictor_state();
+                (state.omega_0_prev(), state.l_prev())
+            };
+            let on_the_grid = |(omega_0, l): (f32, u8)| {
+                AMBE_PITCH_TABLE
+                    .iter()
+                    .any(|entry| entry.omega_0 == omega_0 && entry.l == l)
+            };
+            // Cold start: the pitch of Annex L row 30 and a harmonic count of
+            // 30, which is not that row's own L.
+            let cold = committed(&conv);
+            assert_eq!(cold, (AMBE_PITCH_TABLE[30].omega_0, 30));
 
-        // Frame 1: a voice frame. Predictor should advance.
-        let p1 = sample_params(0.20);
-        let a1 = imbe_dibits_from(&p1, &mut src_state);
-        let _ = conv.convert(&a1).unwrap();
-        // After frame 1, state's ω_prev / l_prev match the half-rate
-        // encoder's committed values (not the input's ω₀).
-        assert_ne!(
-            conv.predictor_state().omega_0_prev(),
-            initial_omega_prev,
-            "predictor ω_prev should have advanced from cold-start init"
-        );
-        let omega_after_f1 = conv.predictor_state().omega_0_prev();
-        let _l_after_f1 = conv.predictor_state().l_prev();
+            let mut previous = cold;
+            for omega_0 in [0.20, 0.25] {
+                let frame = imbe_dibits_from(&sample_params(omega_0), &mut src_state);
+                conv.convert(&frame).expect("convert");
+                let now = committed(&conv);
+                assert_ne!(now, previous, "{blend:?}: ω₀ = {omega_0} did not advance");
+                assert!(
+                    on_the_grid(now),
+                    "{blend:?}: {now:?} is not an Annex L entry"
+                );
+                assert!(
+                    (now.0 - omega_0).abs() / omega_0 < 0.02,
+                    "{blend:?}: {now:?}"
+                );
+                previous = now;
+            }
 
-        // Frame 2: different pitch — forces slow path and further advance.
-        let p2 = sample_params(0.25);
-        let a2 = imbe_dibits_from(&p2, &mut src_state);
-        let _ = conv.convert(&a2).unwrap();
-        let omega_after_f2 = conv.predictor_state().omega_0_prev();
-        assert!(
-            (omega_after_f2 - omega_after_f1).abs() > 1e-4,
-            "frame 2 should shift predictor ω_prev (observed Δ = {})",
-            (omega_after_f2 - omega_after_f1).abs()
-        );
-
-        // The stored omega_0_prev must equal an Annex L grid entry
-        // (the half-rate encoder snaps to that grid) — i.e. be
-        // exactly representable, not drifted.
-        let found = AMBE_PITCH_TABLE.iter().any(|entry| {
-            (entry.omega_0 - omega_after_f2).abs() < 1e-6
-                && entry.l == conv.predictor_state().l_prev()
-        });
-        assert!(
-            found,
-            "predictor ω_prev/l_prev = ({omega_after_f2}, {}) must be an AMBE_PITCH_TABLE entry",
-            conv.predictor_state().l_prev(),
-        );
-
-        // Erasure frame: should not advance predictor state (§6.3).
-        let e = imbe_erasure_input();
-        let before_omega = conv.predictor_state().omega_0_prev();
-        let before_l = conv.predictor_state().l_prev();
-        let _ = conv.convert(&e).unwrap();
-        assert_eq!(
-            conv.predictor_state().omega_0_prev(),
-            before_omega,
-            "erasure must not advance predictor ω_prev"
-        );
-        assert_eq!(
-            conv.predictor_state().l_prev(),
-            before_l,
-            "erasure must not advance predictor l_prev"
-        );
+            conv.convert(&FULL_RATE_ERASURE).expect("convert");
+            assert_eq!(committed(&conv), previous, "{blend:?}: an erasure advanced");
+        }
     }
 
     #[test]
@@ -1351,23 +1326,5 @@ mod tests {
             run(CrossRateBlend::ShapeOnly(0.65)),
             "ShapeOnly(0.65) did not reach the emitted frames"
         );
-    }
-
-    #[test]
-    fn cross_rate_predictor_is_state_separate_from_decoder_and_encoder() {
-        // Regression guard for the state-separation invariant.
-        // After a frame, the converter's three predictor states
-        // (source decoder's, cross-rate's, target encoder's) must
-        // have distinct addresses — we only own one of each via the
-        // three accessor methods, but confirming they're independent
-        // structs is enough: the borrow-checker + type system already
-        // enforce that.
-        let conv = FullToHalfConverter::new();
-        let _decoder = conv.decoder_state();
-        let _encoder = conv.encoder_state();
-        let _predictor = conv.predictor_state();
-        // If this test compiles, the three accessors exist and
-        // return distinct types. Runtime invariant is enforced by
-        // each state's update rule not touching the others.
     }
 }
