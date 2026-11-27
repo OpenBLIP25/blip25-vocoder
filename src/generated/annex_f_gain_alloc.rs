@@ -4,7 +4,7 @@
 // published standard. Read verbatim: do not reformat, "clean up", or
 // reconstruct these values from a formula.
 
-pub(crate) const IMBE_GAIN_ALLOC: [[GainAlloc; 5]; 48] = [
+pub(crate) static IMBE_GAIN_ALLOC: [[GainAlloc; 5]; 48] = [
     // L = 9
     [
         GainAlloc { b_m: 10, delta_m: 0.003100 },

@@ -9,7 +9,7 @@
 //! TIA-102 Annex data. Do not hand-edit it; the tests below enforce its
 //! coverage invariants.
 
-use crate::bits::BitMap;
+use crate::bits::{total_width, BitMap};
 
 include!("../generated/ambe_bit_priority.rs");
 
@@ -21,47 +21,33 @@ pub const PARAM_COUNT: usize = 9;
 /// `b̂₀=7, b̂₁=5, b̂₂=5, b̂₃=9, b̂₄=7, b̂₅=5, b̂₆=4, b̂₇=4, b̂₈=3`; sum = 49.
 pub const PARAM_WIDTHS: [u8; PARAM_COUNT] = [7, 5, 5, 9, 7, 5, 4, 4, 3];
 
-/// Half-rate info vector widths. Sum = 49. The spec's §2.3 table lists these
-/// as 12/12/12/13, which contradicts the §16.7 bit map; 12/12/11/14 is what
-/// the map actually covers, so do not "correct" them back to §2.3.
-pub const VECTOR_WIDTHS: [u8; 4] = [12, 12, 11, 14];
+/// Half-rate info vector widths: the same table as
+/// [`super::frame::INFO_WIDTHS`], under the name this module has always
+/// exported.
+pub use super::frame::INFO_WIDTHS as VECTOR_WIDTHS;
+
+const _: () = assert!(total_width(&PARAM_WIDTHS) == total_width(&VECTOR_WIDTHS));
 
 /// Prioritize a quantized half-rate parameter array `b̂₀..b̂₈`
 /// into the 4 info vectors `û₀..û₃`.
 pub fn prioritize(b: &[u16; PARAM_COUNT]) -> [u16; 4] {
-    let mut u = [0u16; 4];
-    for m in &AMBE_BIT_MAP {
-        let bit = (b[m.src_param as usize] >> m.src_bit) & 1;
-        u[m.dst_vec as usize] |= bit << m.dst_bit;
-    }
-    u
+    crate::bits::prioritize(&AMBE_BIT_MAP, b)
 }
 
 /// Deprioritize 4 info vectors `û₀..û₃` into a quantized parameter
 /// array `b̂₀..b̂₈`.
 pub fn deprioritize(u: &[u16; 4]) -> [u16; PARAM_COUNT] {
-    let mut b = [0u16; PARAM_COUNT];
-    for m in &AMBE_BIT_MAP {
-        let bit = (u[m.dst_vec as usize] >> m.dst_bit) & 1;
-        b[m.src_param as usize] |= bit << m.src_bit;
-    }
-    b
+    crate::bits::deprioritize(&AMBE_BIT_MAP, u)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bits::low_bits;
+    use crate::bits::testutil::sample_words;
 
     fn sample_b(seed: u32) -> [u16; PARAM_COUNT] {
-        let mut b = [0u16; PARAM_COUNT];
-        let mut state = seed;
-        for i in 0..PARAM_COUNT {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            let w = PARAM_WIDTHS[i] as u32;
-            let mask = ((1u32 << w) - 1) as u16;
-            b[i] = (state as u16) & mask;
-        }
-        b
+        sample_words(seed, &PARAM_WIDTHS)
     }
 
     #[test]
@@ -70,9 +56,8 @@ mod tests {
             let b = sample_b(seed);
             let u = prioritize(&b);
             for (i, &w) in VECTOR_WIDTHS.iter().enumerate() {
-                let mask = (1u16 << w) - 1;
                 assert_eq!(
-                    u[i] & !mask,
+                    u[i] & !low_bits(w),
                     0,
                     "seed 0x{seed:08x}: û{i} has bits beyond width {w}"
                 );
@@ -99,11 +84,5 @@ mod tests {
             let b2 = deprioritize(&u);
             assert_eq!(b2, b);
         }
-    }
-
-    #[test]
-    fn widths_sum_to_49() {
-        assert_eq!(PARAM_WIDTHS.iter().map(|&w| u16::from(w)).sum::<u16>(), 49);
-        assert_eq!(VECTOR_WIDTHS.iter().map(|&w| u16::from(w)).sum::<u16>(), 49);
     }
 }

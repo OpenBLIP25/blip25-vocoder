@@ -10,9 +10,10 @@
 //! deprioritization and dequantization — which turn those 88 bits into
 //! `MbeParams` — live downstream.
 
+use crate::bits::{mask_to_widths, total_width};
 use crate::fec::{
     golay_23_12_decode, golay_23_12_decode_soft, golay_23_12_encode, hamming_15_11_decode,
-    hamming_15_11_decode_soft, hamming_15_11_encode,
+    hamming_15_11_decode_soft, hamming_15_11_encode, hard_decisions,
 };
 
 use super::fec::{
@@ -26,8 +27,11 @@ pub const INFO_WIDTHS: [u8; 8] = [12, 12, 12, 12, 11, 11, 11, 7];
 /// Width in bits of each code vector `c̃₀..c̃₇`. BABA-A §1.2.
 pub const CODE_WIDTHS: [u8; 8] = [23, 23, 23, 23, 15, 15, 15, 7];
 
-/// Sum of info widths — must equal 88.
+/// Sum of the info widths.
 pub const INFO_BITS_TOTAL: u16 = 88;
+
+const _: () = assert!(total_width(&INFO_WIDTHS) == INFO_BITS_TOTAL as usize);
+const _: () = assert!(total_width(&CODE_WIDTHS) == SOFT_BITS);
 
 /// Decoded 88-bit information layer of a full-rate IMBE frame.
 ///
@@ -148,14 +152,8 @@ pub fn decode_frame_soft(soft: &[i8; SOFT_BITS]) -> Frame {
     let d5 = hamming_15_11_decode_soft(&c.hamming[1]);
     let d6 = hamming_15_11_decode_soft(&c.hamming[2]);
 
-    // Step 5: û₇ — project the 7-bit uncoded soft vector to hard bits,
-    // MSB-first in element `k` at bit `k` order.
-    let mut u7 = 0u16;
-    for (i, &s) in c.uncoded.iter().enumerate() {
-        if s > 0 {
-            u7 |= 1u16 << (7 - 1 - i);
-        }
-    }
+    // Step 5: û₇ — hard decisions of the 7-bit uncoded soft vector.
+    let u7 = hard_decisions(&c.uncoded) as u16;
 
     Frame {
         info: [
@@ -181,15 +179,7 @@ pub fn decode_frame_soft(soft: &[i8; SOFT_BITS]) -> Frame {
 pub fn encode_frame(info: &[u16; 8]) -> [u8; 72] {
     // Mask each input to its declared width so a caller that stuffs
     // stray high bits can't silently corrupt the frame.
-    let u: [u16; 8] = core::array::from_fn(|i| {
-        let w = INFO_WIDTHS[i] as u32;
-        let m = if w == 16 {
-            u16::MAX
-        } else {
-            ((1u32 << w) - 1) as u16
-        };
-        info[i] & m
-    });
+    let u = mask_to_widths(info, &INFO_WIDTHS);
 
     let v0 = golay_23_12_encode(u[0]);
     let v1 = golay_23_12_encode(u[1]);
@@ -217,28 +207,14 @@ pub fn encode_frame(info: &[u16; 8]) -> [u8; 72] {
 
 #[cfg(test)]
 mod tests {
-    // These tests walk two arrays in step and name the position in their
-    // assertion messages, so the index is the point rather than an artefact
-    // of the loop. Iterator form would make the failure output worse.
-    #![allow(clippy::needless_range_loop)]
+    use super::super::fec::ANNEX_H;
     use super::*;
+    use crate::bits::low_bits;
+    use crate::bits::testutil::{dibits_to_soft, sample_words};
 
-    /// Produce an arbitrary-but-valid info bundle with each vector
-    /// masked to its declared width.
+    /// An arbitrary-but-valid info bundle, each vector within its width.
     fn sample_info(seed: u32) -> [u16; 8] {
-        let mut state = seed;
-        let mut out = [0u16; 8];
-        for i in 0..8 {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            let w = INFO_WIDTHS[i] as u32;
-            let m = if w == 16 {
-                u16::MAX
-            } else {
-                ((1u32 << w) - 1) as u16
-            };
-            out[i] = (state as u16) & m;
-        }
-        out
+        sample_words(seed, &INFO_WIDTHS)
     }
 
     #[test]
@@ -268,17 +244,8 @@ mod tests {
     fn high_bits_are_masked_off() {
         // Stuffing bits beyond the declared widths must not corrupt the
         // frame — they get masked before FEC encoding.
-        let mut u = [0u16; 8];
-        for i in 0..8 {
-            u[i] = 0xFFFF; // all ones; high bits must be ignored
-        }
-        let f = encode_frame(&u);
-        let back = decode_frame(&f);
-        for i in 0..8 {
-            let w = INFO_WIDTHS[i] as u32;
-            let m = ((1u32 << w) - 1) as u16;
-            assert_eq!(back.info[i], m, "vector {i} width mask failed");
-        }
+        let back = decode_frame(&encode_frame(&[0xFFFF; 8]));
+        assert_eq!(back.info, INFO_WIDTHS.map(low_bits));
     }
 
     #[test]
@@ -350,27 +317,7 @@ mod tests {
         assert_eq!(out.error_total(), 3);
     }
 
-    #[test]
-    fn widths_sum_to_88_and_144() {
-        assert_eq!(INFO_WIDTHS.iter().map(|&w| w as u16).sum::<u16>(), 88);
-        assert_eq!(CODE_WIDTHS.iter().map(|&w| w as u16).sum::<u16>(), 144);
-        assert_eq!(INFO_BITS_TOTAL, 88);
-    }
-
     // ---- Soft-decision path --------------------------------------------
-
-    /// Inflate a 72-dibit hard stream into 144 soft bits at uniform
-    /// confidence. Dibit order: `hi = (d >> 1) & 1`, `lo = d & 1`.
-    fn dibits_to_soft(dibits: &[u8; 72], confidence: i8) -> [i8; 144] {
-        let mut out = [0i8; 144];
-        for (sym, &d) in dibits.iter().enumerate() {
-            let hi = (d >> 1) & 1;
-            let lo = d & 1;
-            out[2 * sym] = if hi == 1 { confidence } else { -confidence };
-            out[2 * sym + 1] = if lo == 1 { confidence } else { -confidence };
-        }
-        out
-    }
 
     #[test]
     fn soft_decode_matches_hard_on_clean_input() {
@@ -405,24 +352,11 @@ mod tests {
         // We perturb the soft stream directly rather than the dibit
         // stream: find each target soft index via the Annex H reverse
         // lookup and weaken+flip it.
-        use super::super::fec::ANNEX_H;
         let targets = [(1u8, 0u8), (1, 4), (1, 10), (1, 18)]; // (vec_idx, msb_pos)
         for (vi, msb_pos) in targets {
             let lsb_pos = CODE_WIDTHS[vi as usize] - 1 - msb_pos;
             // Find the dibit symbol + hi/lo role covering (vi, lsb_pos).
-            let (sym, is_hi) = (0..ANNEX_H.len())
-                .find_map(|s| {
-                    let e = ANNEX_H[s];
-                    if e.bit1_vec == vi && e.bit1_idx == lsb_pos {
-                        Some((s, true))
-                    } else if e.bit0_vec == vi && e.bit0_idx == lsb_pos {
-                        Some((s, false))
-                    } else {
-                        None
-                    }
-                })
-                .expect("annex H covers every (vec, idx)");
-            let soft_idx = 2 * sym + if is_hi { 0 } else { 1 };
+            let soft_idx = crate::fec::soft_index(&ANNEX_H, vi, lsb_pos);
             soft[soft_idx] = -soft[soft_idx].signum() * 4;
         }
         let frame = decode_frame_soft(&soft);
