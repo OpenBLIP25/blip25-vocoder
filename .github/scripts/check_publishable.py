@@ -3,20 +3,19 @@
 
 `blip25-vocoder` is the only publishable crate in this workspace; the
 conformance members carry `publish = false`. Its `Cargo.toml` lists `include`
-file by file rather than globbing, because the reference-vocoder captures under
-`tests/` are not ours to redistribute and several examples hard-code paths to a
-corpus nobody else has. A hand-maintained include list is exactly the kind of
-thing that goes stale silently: the mistake does not degrade the published
-crate, it stops it compiling, and it is only visible after an upload that
-cannot be taken back.
+file by file, because one test under `tests/` depends on a reference-vocoder
+capture that cannot be redistributed. A hand-maintained list can go stale, and
+a missing file stops the published crate compiling, which is only visible after
+an upload that cannot be taken back.
 
 What this checks, none of which needs the registry:
 
   1. exactly one publishable crate, and it is `blip25-vocoder`
   2. `cargo package --list` succeeds (manifest parses, include globs resolve)
   3. every path dependency declares a version
-  4. every packaged .rs file's include_bytes!/include_str! targets are packaged
-  5. the crate ships LICENSE and README.md
+  4. every packaged .rs file's include_bytes!/include_str! targets and
+     `#[path]` modules are packaged
+  5. the crate ships its licence, readme, changelog and legal notices
 
 Run: python3 .github/scripts/check_publishable.py
 """
@@ -98,10 +97,10 @@ def main() -> int:
             ok(f"{CRATE} -> {d['name']} = {d['req']}")
 
     print("\n[4/5] every packaged file's compile-time includes are packaged too")
-    # `include_bytes!` / `include_str!` resolve at compile time, so a shipped
-    # source file whose fixture was left out does not degrade — it fails to
-    # compile the crate.
-    include_re = re.compile(r'include_(?:bytes|str)!\s*\(\s*"([^"]+)"\s*\)')
+    # `include_bytes!`, `include_str!` and `#[path = "..."]` resolve at compile
+    # time, so a shipped source file whose target was left out fails to compile.
+    include_re = re.compile(
+        r'(?:include_(?:bytes|str)!\s*\(\s*|#\[path\s*=\s*)"([^"]+)"')
     shipped_sources = [f for f in listed if f.endswith(".rs")]
     missing = []
     for rel in shipped_sources:
@@ -127,10 +126,9 @@ def main() -> int:
         ok(f"{len(shipped_sources)} shipped source file(s), all compile-time "
            f"includes present")
 
-    print("\n[5/5] the crate ships its license and readme")
-    # PATENT_NOTICE.md and ATTRIBUTION.md live at the repository root only — the
-    # crate description points readers there rather than into the tarball.
-    for n in ("LICENSE", "README.md"):
+    print("\n[5/5] the crate ships its licence, readme, changelog and notices")
+    for n in ("LICENSE", "README.md", "CHANGELOG.md", "PATENT_NOTICE.md",
+              "ATTRIBUTION.md"):
         if n not in listed:
             fail(f"{n} is not in the package — the published crate must carry it")
         elif not (crate_dir / n).exists():
