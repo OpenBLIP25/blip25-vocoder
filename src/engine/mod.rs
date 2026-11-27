@@ -25,6 +25,17 @@
 //! e.encode(&pcm, &mut bits);      // one frame of encoder delay
 //! ```
 //!
+//! # Layout
+//!
+//! Shared kernels sit beside this file: [`fixed`] (scalar fixed-point
+//! primitives), [`bfp`] (block-floating-point arithmetic), [`math`] (log,
+//! exponential, arctangent, cosine), [`vector`], [`fft`], [`bitpack`] (payload
+//! fields, bit allocation, interleaving), [`params`] (the frame parameter
+//! block both directions agree on), [`quant`] and [`amplitudes`] (the
+//! quantisers, each of which runs in either direction), and [`tables`].
+//! [`decode`] and [`encode`] hold the two pipelines, each with a `state`
+//! module naming the offsets into its state block.
+//!
 //! # `no_std` and the standalone build
 //!
 //! Nothing here touches `std`, and `conformance/no-std-guard` compiles this
@@ -38,10 +49,17 @@
 
 pub mod tables;
 
+mod amplitudes;
+mod bfp;
+mod bitpack;
 mod decode;
-mod dsp;
 mod encode;
+mod fft;
 mod fixed;
+mod math;
+mod params;
+mod quant;
+mod vector;
 
 // Host-only harnesses: both use `std` for file and process I/O. `no_std_guard`
 // is set by `conformance/no-std-guard`, which mounts this file as the root of a
@@ -51,17 +69,20 @@ mod golden;
 #[cfg(all(test, not(no_std_guard)))]
 mod stack;
 
-use decode::{dec_init, dec_synth, DecTables, FrameTables};
-use dsp::dec_ctrl;
-use encode::{
-    enc_frame, enc_init, front_end, spectrum_harmonic_log_mags, Bases, FrontEndTables, PackTables,
-    ToneTables, ENC_STATE_WORDS,
-};
+use decode::frame::FrameTables;
+use decode::state::{CTRL_WORDS, C_ERROR_RATE, C_FORCE};
+use decode::{dec_ctrl, dec_init, dec_synth, DecTables};
+use encode::front_end::{front_end, FrontEndTables};
+use encode::pack::PackTables;
+use encode::slot::spectrum_harmonic_log_mags;
+use encode::state::ENC_STATE_WORDS;
+use encode::tone::ToneTables;
+use encode::{enc_frame, enc_init};
 
 /// Binary-point position of the log-magnitudes [`SpectrumProbe`] reports.
-pub use encode::LOG_MAG_Q_SHIFT;
+pub use encode::slot::LOG_MAG_Q_SHIFT;
 
-/// Words of decoder state (`0x800` bytes). The highest field the closure
+/// Words of decoder state (`0x800` bytes). The highest field the decoder
 /// touches is the signalling tracker at `+0x7c4..+0x7e8`.
 const DEC_STATE_WORDS: usize = 0x400;
 
@@ -209,9 +230,9 @@ impl FrameStatus {
 
     /// The 26-word control block the engine expects.
     #[inline]
-    fn to_ctrl(self) -> [i16; 26] {
-        let mut c = [0i16; 26];
-        c[0x24 / 2] = self.error_rate.min(15) as i16;
+    fn to_ctrl(self) -> [i16; CTRL_WORDS] {
+        let mut c = [0i16; CTRL_WORDS];
+        c[C_ERROR_RATE] = self.error_rate.min(15) as i16;
         // Forcing word: bit 2 repeat, bit 3 mute. Writing 4 for "mute" would
         // request a repeat instead — a fade over four frames, not silence.
         let mut force = 0i16;
@@ -221,7 +242,7 @@ impl FrameStatus {
         if self.mute {
             force |= 8;
         }
-        c[0x32 / 2] = force;
+        c[C_FORCE] = force;
         c
     }
 }
@@ -435,10 +456,6 @@ fn enc_pack_tables() -> PackTables<'static> {
 /// stack in the reference implementation and are zeroed here every frame.
 const BLK_WORDS: usize = 0x48;
 
-/// The `unit` argument the shipped wrappers pass to `enc_frame`. It reaches
-/// only the packer's sink, which no shipped path enables.
-const ENC_UNIT: i16 = 0x2000;
-
 /// A vocoder encoder instance.
 ///
 /// Roughly 6.4 KB, all inline — no allocation, no interior pointers.
@@ -494,10 +511,9 @@ impl Encoder {
         self.bits.fill(0);
         let fe = enc_front_tables();
         let pk = enc_pack_tables();
-        let bases = Bases { state: 0 };
 
         // The frame tail's two parameter blocks are locals of the reference's
-        // `0x1030ff60`; a fresh (zeroed) pair every frame is what the scrubbed
+        // `frame_tail`; a fresh (zeroed) pair every frame is what the scrubbed
         // reference produces.
         let mut blk0 = [0i16; BLK_WORDS];
         let mut blk1 = [0i16; BLK_WORDS];
@@ -511,15 +527,12 @@ impl Encoder {
                 HALF as i16,
                 0,
                 half,
-                ENC_UNIT,
                 &mut self.state,
                 &mut blk0,
                 &mut blk1,
-                bases,
                 &fe,
                 &pk,
-            )
-            .0;
+            );
             if half == 1 {
                 payload[..nb].copy_from_slice(&self.bits[..nb]);
                 return Frame::from_code(code as i16);
