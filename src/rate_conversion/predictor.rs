@@ -1,90 +1,68 @@
-// index loops are deliberate: the index is the bin/harmonic/tap/band/bit number
-#![allow(clippy::needless_range_loop)]
-
 //! Cross-rate magnitude predictor (US7634399 / AMBE-3000 rate-converter §4.5).
 //!
-//! The rate converter maintains a dedicated prior-frame magnitude
-//! predictor state, distinct from both the source decoder's intra-rate
-//! predictor and the target encoder's intra-rate predictor. Each frame,
-//! the converter blends `0.65 · resampled_prior + 0.35 · current`
-//! before handing the magnitudes to the target encoder. When
-//! `|R_prev − 1| ≤ 0.01` (the target pitch hasn't shifted more than 1%
-//! frame-to-frame), the fast path passes `current` through unchanged.
+//! A rate converter keeps a record of the previous frame's magnitudes on the
+//! *destination* rate's grid, separate from both the source dequantizer's
+//! predictor and the destination quantizer's. Each frame, [`blend`] moves the
+//! current magnitudes onto the destination grid, optionally mixes the previous
+//! frame's into them, and stores the result for the next frame.
 //!
-//! Source: the AMBE-3000 rate-converter description, §4.5 (blend rule)
-//! and §5 (state table). The separation is load-bearing: sharing this
-//! state with the source decoder's or the target encoder's own predictor
-//! would feed each rate's prediction residual into the other's.
+//! The separation matters: sharing this state with either rate's own predictor
+//! would feed one rate's prediction residual into the other's.
 //!
-//! ## Why this matters
+//! ## The mix
 //!
-//! Without the cross-rate predictor, long sustained transcoded vowels
-//! pick up frame-to-frame magnitude instability on the order of 50
-//! frames per US7634399 col. 7 — the AR loop between source decoder
-//! and target encoder is undamped. The 0.65 blend is a first-order
-//! low-pass filter applied at the rate-boundary seam.
+//! The patent mixes `0.65 · previous + 0.35 · current`, with the previous
+//! frame's magnitudes resampled onto the current pitch — unless the
+//! destination pitch has moved by 1% or less since the previous frame, in
+//! which case the current frame passes through (the *fast path*).
+//!
+//! **This crate ships with the mix weight at zero** ([`RHO_CROSS_RATE`]), so
+//! in the default configuration the current frame always passes through and
+//! the resampling never runs. What the stage still does on every frame is put
+//! the parameters on the destination grid's `(ω̂₀, L)`, fill any harmonics the
+//! source lacks, and advance its state. The resampling path is kept, and
+//! tested at a non-zero weight, for the alternative mixes [`CrossRateBlend`]
+//! offers.
+
+// Index loops are deliberate here: the index is the harmonic number.
+#![allow(clippy::needless_range_loop)]
 
 use crate::halfrate::frame::AMBE_PITCH_TABLE;
 use crate::mbe_params::{MbeParams, L_MAX};
 
-/// Weight the cross-rate magnitude blend gives the **previous** frame's
-/// absolute level. **Zero: the blend is off, deliberately.**
+/// Weight the cross-rate mix gives the **previous** frame's magnitudes.
+/// **Zero: the mix is off, deliberately.**
 ///
-/// US7634399 col. 7 line 10 specifies 0.65 here. That weight is disabled
-/// because it measures as the dominant source of conversion error, not because
-/// the spec is misread. The blend
-/// state stores its own output, so mixing 65% of the prior frame's level into
-/// each frame put loudness through a feedback loop and compressed the dynamic
-/// range: regressing our gain target on the reference converter's gave a slope
-/// of 0.84 instead of 1.0, making quiet frames up to +9.7 dB loud and loud
-/// frames up to −1.6 dB quiet. At 0.0 the slope is 0.997 (R² 0.994), speech
-/// log-spectral distortion from a native encode falls 8.54 → 6.50 dB
-/// (full→half) and 8.35 → 6.44 dB (half→full) against a 6.19 dB floor, and the
-/// gain field's disagreement with the reference converter falls from 77.9% of
-/// frames to 35.2%. Per this project's oracle-over-spec rule, the measurement
-/// wins.
+/// US7634399 (col. 7 line 10) specifies 0.65. Measured against the reference
+/// converter, that weight is the largest single source of conversion error:
+/// the predictor stores its own output, so mixing the previous level into
+/// each frame puts loudness through a feedback loop and compresses dynamic
+/// range. Regressing this crate's gain against the reference converter's
+/// gives a slope of 0.84 at 0.65 and 0.997 at zero, and speech log-spectral
+/// distortion against a native encode falls from 8.5 dB to 6.5 dB in both
+/// directions, against a floor of 6.2 dB.
 ///
-/// **Zero is also safe on sustained material**, which the numbers above cannot
-/// show on their own — they are short-clip distortion plus a three-stem oracle,
-/// and neither instrument can see a slow instability. Measured by
-/// `conformance/roundtrip/examples/cross_rate_stability.rs` on five sustained
-/// stimuli (held vowel, slow vibrato, ±10 dB swell, 100→200 Hz sweep, long tone)
-/// in both directions at 12.8 s, 40 s and 100 s: no divergence anywhere, worst
-/// slow level wander 3.8 dB, and the ratio of last-quarter to first-quarter
-/// wander at or below 1.05 in every run — error shrinks over a long note rather
-/// than growing.
+/// Zero is also stable on sustained material — held vowels, vibrato, level
+/// swells, pitch sweeps and long tones, out to 100 s — which
+/// `conformance/roundtrip/examples/cross_rate_stability.rs` measures.
 ///
-/// The blend cannot run away at any weight below 1, so no weight in range —
-/// zero included — is itself an instability risk. Its recursion carries the §4.3.3
-/// energy-preserving `+ 0.5·log₂(R_prev)` offset, so the level it converges on
-/// telescopes to `√(ω̂₀(k)/ω̂₀(0))` — bounded by the pitch grid — and every
-/// fast-path frame re-anchors the state to the current frame outright. The same
-/// harness confirms this directly: a ρ = 0.99 control, near-pure feedback, does
-/// not diverge either.
-///
-/// What a nonzero weight does buy is a small reduction in frame-to-frame
-/// envelope jitter — excess envelope jitter 0.96 → 0.73 dB half→full on slow
-/// vibrato, over the harness's 40 s run. [`CrossRateBlend::ShapeOnly`] delivers
-/// that same reduction while leaving level tracking where ρ = 0 leaves it; the
-/// level blend degrades it, giving excess level jitter −0.91 dB against
-/// shape-only's +0.18 dB on the swell, where 0.36 dB is the ρ = 0 value and
-/// negative means the conversion is smoother than the audio it is tracking. So a
-/// shape-only weight is the form to reach for if envelope jitter ever needs
-/// damping; a return to 0.65 as a *level* blend is not.
+/// What a non-zero weight buys is a little less frame-to-frame envelope
+/// jitter. [`CrossRateBlend::ShapeOnly`] buys the same without touching the
+/// level, so that is the mode to reach for if jitter ever needs damping; a
+/// return to 0.65 as a level weight is not.
 pub const RHO_CROSS_RATE: f64 = 0.0;
 
 /// How the cross-rate predictor mixes the prior frame into the current one.
 ///
 /// The two variants differ in what the mix is allowed to move. [`Self::Level`]
-/// is the US7634399 form: a weight on the prior frame's resampled magnitudes,
-/// absolute level included, which is what put loudness through a feedback loop
-/// and is why [`RHO_CROSS_RATE`] ships at 0. [`Self::ShapeOnly`] mixes the
-/// prior frame's spectral *shape* and then restores the frame's own level, so it
-/// can damp envelope jitter without touching the gain the target quantizer
-/// encodes.
+/// is the US7634399 form: a weight on the previous frame's resampled
+/// magnitudes, absolute level included. [`Self::ShapeOnly`] mixes in the
+/// previous frame's spectral *shape* and then restores the frame's own level,
+/// so it can damp envelope jitter without touching the gain the destination
+/// quantizer encodes.
 ///
-/// Shipped behaviour is [`Self::default`], which is `Level(RHO_CROSS_RATE)` —
-/// inert. The non-default variants exist so a harness can A/B them; see
+/// The default is `Level(RHO_CROSS_RATE)`, a weight of zero, which mixes
+/// nothing. The other settings exist so a harness can compare them; see
 /// `conformance/roundtrip/examples/cross_rate_stability.rs`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -105,9 +83,10 @@ pub enum CrossRateBlend {
 }
 
 impl CrossRateBlend {
-    /// Weight this mode puts on the prior frame. Zero means the mix is inert
-    /// and the slow path is skipped entirely.
+    /// Weight this mode puts on the previous frame. At zero nothing is mixed
+    /// in and the resampling is skipped.
     #[inline]
+    #[must_use]
     pub fn rho(self) -> f64 {
         match self {
             Self::Level(rho) | Self::ShapeOnly(rho) => rho,
@@ -147,7 +126,9 @@ pub struct CrossRatePredictorState {
 }
 
 impl CrossRatePredictorState {
-    /// Cold-start per §5 init column.
+    /// The cold-start state: unit magnitudes, a harmonic count of 30 and the
+    /// pitch of Annex L row 30 (§5, init column).
+    #[must_use]
     pub fn new() -> Self {
         Self {
             m_tilde_prev: [1.0; L_MAX as usize + 1],
@@ -174,10 +155,11 @@ impl CrossRatePredictorState {
         self.omega_0_prev
     }
 
-    /// Reset to cold-start values. Called on extended mute / invalid
-    /// sequences per §6.3 of the rate-converter spec — the spec says
-    /// "state is stale", but empirically resetting cleanly avoids
-    /// stuck-predictor artifacts when the source recovers.
+    /// Return to the cold-start state of [`Self::new`].
+    ///
+    /// For a caller driving [`blend`] itself that wants a clean start after a
+    /// long gap in the source. The converters in this crate do not call it:
+    /// they leave the state untouched across erasures.
     pub fn reset(&mut self) {
         *self = Self::new();
     }
@@ -203,21 +185,27 @@ fn mean_log2(m: &[f32]) -> f64 {
     sum / m.len() as f64
 }
 
-/// Apply the cross-rate magnitude blend per §4.5 in-place on
-/// `params.amplitudes_slice()` and advance `state` to reflect this
-/// frame as `(−1)` for next-frame blending.
+/// Move `params` onto the destination rate's grid, apply the default
+/// cross-rate mix, and record the result in `state` as the previous frame for
+/// the next call.
 ///
-/// `target_omega_0` and `target_l` are the post-pitch-snap fundamental
-/// and harmonic count the target encoder will actually commit to
-/// (i.e. the Annex-L-dequantized `ω̂₀_B(0)` for half-rate targets). The
-/// caller is responsible for supplying these — they differ from
-/// `params.omega_0()` / `params.harmonic_count()` when the pitch grid
-/// transform changes them.
+/// `target_omega_0` and `target_l` are the fundamental and harmonic count the
+/// destination quantizer will commit to for this frame — its own grid's
+/// nearest pitch and the `L` that goes with it — which the caller works out.
+/// They can differ from `params.omega_0()` and `params.harmonic_count()`.
 ///
-/// Returns an updated `MbeParams` carrying the blended amplitudes.
-/// Voicing passes through unchanged for harmonics the source carries;
-/// harmonics past the source's last one inherit the source edge
-/// harmonic's voicing, matching the magnitude the extension band holds.
+/// The returned parameters carry `target_omega_0` and `target_l`. Magnitudes
+/// and voicing are taken harmonic for harmonic from `params`; harmonics past
+/// its last one repeat that last harmonic's magnitude and voicing.
+///
+/// With the default mix ([`CrossRateBlend::default`], a weight of zero) the
+/// previous frame contributes nothing. [`FullToHalfConverter`] and
+/// [`HalfToFullConverter`] select other mixes through their
+/// `set_cross_rate_blend`.
+///
+/// [`FullToHalfConverter`]: super::FullToHalfConverter
+/// [`HalfToFullConverter`]: super::HalfToFullConverter
+#[must_use = "the blended parameters are the result; `state` alone is not"]
 pub fn blend(
     params: &MbeParams,
     target_omega_0: f32,
@@ -233,15 +221,11 @@ pub fn blend(
     )
 }
 
-/// [`blend`] with the mix mode injected.
+/// [`blend`] with the mix mode chosen by the caller.
 ///
-/// Exists so the slow path stays testable and so a stability harness can A/B a
-/// nonzero weight. [`RHO_CROSS_RATE`] ships at 0.0, which short-circuits that
-/// path entirely, so a test calling [`blend`] cannot distinguish correct
-/// resampling arithmetic from none at all — it would pass with the whole branch
-/// deleted. Tests drive this directly at a nonzero weight so the resample and
-/// its Eq. 186/187 edge holds stay guarded for whenever a nonzero weight is
-/// wanted.
+/// The default mode has a weight of zero, which skips the resampling path
+/// altogether, so a test that calls [`blend`] cannot tell correct resampling
+/// from none. Tests of that path call this at a non-zero weight.
 pub(crate) fn blend_with(
     params: &MbeParams,
     target_omega_0: f32,
@@ -819,35 +803,46 @@ mod tests {
 
     #[test]
     fn state_advances_every_frame_regardless_of_path() {
-        // Both fast and slow paths must update state so next-frame R is
-        // computed against this frame's ω.
-        let mut state = CrossRatePredictorState::new();
-        // Frame 1: fast path (target == init).
-        let omega_init = state.omega_0_prev;
-        let p1 = make_params(omega_init, state.l_prev, 50.0);
-        let _ = blend(&p1, omega_init, state.l_prev, &mut state);
-        assert_eq!(state.omega_0_prev, omega_init);
-        // Frame 2: slow path (20% pitch shift).
-        let p2 = make_params(omega_init * 1.2, 25, 80.0);
-        let _ = blend(&p2, omega_init * 1.2, 25, &mut state);
-        assert!((state.omega_0_prev - omega_init * 1.2).abs() < 1e-6);
-        assert_eq!(state.l_prev, 25);
+        // Whichever path a frame takes, the state must record it, so the next
+        // frame's pitch ratio is taken against this frame's ω. Run at the
+        // shipped weight and at one that really does resample.
+        for mode in [CrossRateBlend::default(), CrossRateBlend::Level(0.65)] {
+            let mut state = CrossRatePredictorState::new();
+            // Frame 1: the pitch has not moved, so nothing is mixed in.
+            let omega_init = state.omega_0_prev;
+            let p1 = make_params(omega_init, state.l_prev, 50.0);
+            let _ = blend_with(&p1, omega_init, state.l_prev, &mut state, mode);
+            assert_eq!(state.omega_0_prev, omega_init);
+            assert_eq!(state.m_tilde_prev[1], 50.0);
+            // Frame 2: a 20% pitch shift, which resamples at a non-zero weight.
+            let p2 = make_params(omega_init * 1.2, 25, 80.0);
+            let out = blend_with(&p2, omega_init * 1.2, 25, &mut state, mode);
+            assert_eq!(state.omega_0_prev, omega_init * 1.2);
+            assert_eq!(state.l_prev, 25);
+            // What is stored is what was returned.
+            assert_eq!(&state.m_tilde_prev[1..=25], out.amplitudes_slice());
+            let mixed = out.amplitudes_slice()[10] != 80.0;
+            assert_eq!(mixed, mode.rho() > 0.0, "{mode:?}");
+        }
     }
 
     #[test]
     fn voicing_is_preserved_across_blend() {
-        // Blend touches only amplitudes; voiced_slice must match input.
-        let mut state = CrossRatePredictorState::new();
-        state.omega_0_prev = 0.14;
-        state.l_prev = 10;
+        // The mix touches only amplitudes, on the pass-through path and on the
+        // resampling one alike.
         let l: u8 = 10;
-        let voiced = vec![
+        let voiced = [
             true, false, true, false, true, false, true, false, true, false,
         ];
         let amps = vec![100.0_f32; l as usize];
         let params = MbeParams::new(0.15, l, &voiced, &amps).unwrap();
-        let out = blend(&params, 0.15, l, &mut state);
-        assert_eq!(&out.voiced_slice()[..l as usize], &voiced[..]);
+        for mode in [CrossRateBlend::default(), CrossRateBlend::Level(0.65)] {
+            let mut state = CrossRatePredictorState::new();
+            state.omega_0_prev = 0.14;
+            state.l_prev = 10;
+            let out = blend_with(&params, 0.15, l, &mut state, mode);
+            assert_eq!(out.voiced_slice(), &voiced[..], "{mode:?}");
+        }
     }
 
     #[test]
@@ -864,34 +859,25 @@ mod tests {
     }
 
     #[test]
-    fn sustained_input_converges_toward_stable_output() {
-        // Multi-frame test: feed a constant MbeParams stream with
-        // varying pitch (to exercise slow path) and verify the blend
-        // output converges to a stable value, matching the first-order
-        // low-pass behavior the predictor implements.
+    fn a_steady_pitch_re_anchors_the_mix_after_one_frame() {
+        // A non-zero weight mixes the previous frame in only while the pitch
+        // is moving. Here it moves once, onto a steady 0.15: the first frame is
+        // the 0.65 / 0.35 mix against a silent prior, and every frame after it
+        // takes the pass-through path and is the input exactly — the state does
+        // not keep dragging the old level along.
         let mut state = CrossRatePredictorState::new();
-        // Start at a distinct ω from init.
         state.omega_0_prev = 0.20;
         state.l_prev = 15;
-        for l in 1..=15 {
-            state.m_tilde_prev[l] = 0.0; // start with a far-from-target prior
-        }
-        let mut last_l1 = 0.0_f64;
+        state.m_tilde_prev[1..=15].fill(0.0);
+        let params = make_params(0.15, 20, 500.0);
         for frame in 0..30 {
-            let p = make_params(0.15, 20, 500.0);
-            let out = blend(&p, 0.15, 20, &mut state);
-            let this_l1 = out.amplitudes_slice()[0] as f64;
-            if frame > 5 {
-                // After a few frames the blend output should be very
-                // close to the input (since the fast-path threshold
-                // kicks in once ω_prev == target).
-                assert!(
-                    (this_l1 - 500.0).abs() < 1.0,
-                    "frame {frame}: blended l=1 = {this_l1}, expected ~500"
-                );
+            let out = blend_with(&params, 0.15, 20, &mut state, CrossRateBlend::Level(0.65));
+            let first = out.amplitudes_slice()[0];
+            if frame == 0 {
+                assert!((first - 0.35 * 500.0).abs() < 0.01, "mixed frame: {first}");
+            } else {
+                assert_eq!(first, 500.0, "frame {frame}");
             }
-            last_l1 = this_l1;
         }
-        assert!((last_l1 - 500.0).abs() < 1.0);
     }
 }

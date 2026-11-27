@@ -22,6 +22,8 @@
 //! generation. Adding a new wire format or a new codec generation must
 //! not require any change here.
 
+// An empty placeholder that shipped in 1.0.0; kept so the path still resolves.
+#[doc(hidden)]
 pub mod quantize;
 
 use core::f32::consts::PI;
@@ -148,6 +150,10 @@ impl MbeParams {
     /// pair analytically from `b₀` (BABA-A §6.1 Eqs. 46–47); half-rate
     /// AMBE+2 derives them by lookup (Annex L). Either way the wire side
     /// owns the pairing, and the two are kept as supplied.
+    ///
+    /// # Errors
+    ///
+    /// An [`MbeParamsError`] naming the first invariant the inputs break.
     pub fn new(
         omega_0: f32,
         l: u8,
@@ -197,6 +203,7 @@ impl MbeParams {
     /// use [`Self::silence_half_rate`] instead. Mixing them silently fails
     /// at `halfrate::dequantize::quantize` with
     /// `DecodeError::BadPitch`.
+    #[must_use]
     pub fn silence() -> Self {
         Self {
             omega_0: 4.0 * PI / 39.5,
@@ -218,6 +225,7 @@ impl MbeParams {
     /// quantizer and wants a "no-content" placeholder frame
     /// (analysis-encoder silence dispatch, erasure substitution,
     /// preroll output, etc).
+    #[must_use]
     pub fn silence_half_rate() -> Self {
         // The b̂₀=0 row of the Annex L table gives the largest
         // half-rate ω₀ in canonical form. Hardcoded here to avoid a
@@ -236,12 +244,14 @@ impl MbeParams {
 
     /// Fundamental frequency in radians/sample.
     #[inline]
+    #[must_use]
     pub fn omega_0(&self) -> f32 {
         self.omega_0
     }
 
     /// Number of harmonics `L`.
     #[inline]
+    #[must_use]
     pub fn harmonic_count(&self) -> u8 {
         self.l
     }
@@ -251,6 +261,7 @@ impl MbeParams {
     /// Panics in debug builds if `l` is out of range; in release builds
     /// returns `false` for out-of-range indices.
     #[inline]
+    #[must_use]
     pub fn voiced(&self, l: u8) -> bool {
         debug_assert!(l >= 1 && l <= self.l, "harmonic index out of range");
         *self.voiced.get(l as usize - 1).unwrap_or(&false)
@@ -258,6 +269,7 @@ impl MbeParams {
 
     /// Spectral amplitude `M_l` for harmonic `l`. Indexed `1..=L`.
     #[inline]
+    #[must_use]
     pub fn amplitude(&self, l: u8) -> f32 {
         debug_assert!(l >= 1 && l <= self.l, "harmonic index out of range");
         *self.amplitudes.get(l as usize - 1).unwrap_or(&0.0)
@@ -265,14 +277,28 @@ impl MbeParams {
 
     /// Slice of voicing decisions `v_1..v_L`.
     #[inline]
+    #[must_use]
     pub fn voiced_slice(&self) -> &[bool] {
         &self.voiced[..self.l as usize]
     }
 
     /// Slice of spectral amplitudes `M_1..M_L`.
     #[inline]
+    #[must_use]
     pub fn amplitudes_slice(&self) -> &[f32] {
         &self.amplitudes[..self.l as usize]
+    }
+
+    /// Move the fundamental, keeping `L`, voicing and amplitudes. The caller
+    /// keeps `omega_0` inside `(0, π)`.
+    pub(crate) fn set_omega_0(&mut self, omega_0: f32) {
+        debug_assert!(omega_0 > 0.0 && omega_0 < PI, "ω₀ out of range");
+        self.omega_0 = omega_0;
+    }
+
+    /// The voicing decisions `v_1..v_L`, for rewriting in place.
+    pub(crate) fn voiced_slice_mut(&mut self) -> &mut [bool] {
+        &mut self.voiced[..self.l as usize]
     }
 
     /// Compute the harmonic count `L` implied by `ω₀` per BABA-A §6.1
@@ -285,6 +311,7 @@ impl MbeParams {
     /// Clamped to `[L_MIN, L_MAX]`. The inner floor rounds `π/ω₀` to
     /// the nearest integer with a 0.25 offset before the 0.9254 scale,
     /// so this is **not** the same as `floor(π/ω₀)` — do not simplify.
+    #[must_use]
     pub fn harmonic_count_for(omega_0: f32) -> u8 {
         // `!(omega_0 > 0.0)` deliberately also catches NaN (NaN <= 0.0 is false); do not rewrite
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
