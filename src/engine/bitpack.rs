@@ -2,7 +2,7 @@
 //! allocation descriptors, and the frame interleavers.
 use crate::engine::fixed::write_i32;
 use crate::engine::params::triads_capped;
-use crate::engine::vector::{copy16_batch3, copy16_batch4, fill16};
+use crate::engine::vector::{copy16, copy16_dir, fill16};
 
 /// `0x10310250` — fold `n` one-bit-per-word values into a single word, MSB
 /// first.
@@ -59,19 +59,10 @@ pub(crate) fn emit_bits_i16(bits: &mut [i16], pos: &mut i32, n: i16, word: i16) 
     *pos = c as i32;
 }
 
-/// [`read_field_l1_batch4`] (`0x103102e0`) over an `i16` bit array addressed by a word
-/// cursor. Only the `n` words the field occupies are ever touched.
-pub(crate) fn read_field_i16(bits: &[i16], pos: &mut i32, n: i16) -> u16 {
-    let r = pack_bits_i16(&bits[*pos as usize..], n);
-    *pos = pos.wrapping_add(n as i32);
-    r
-}
-
-/// `0x103102e0` in its `i16`-payload form: fold `n` one-bit-per-word values
-/// into a word and advance the cursor. The layer-1 port takes a `&[u16]`
-/// payload; the quantiser above holds the same buffer as `&mut [i16]`, so this
-/// adapts the slice rather than duplicating the logic of [`pack_bits`].
-pub(crate) fn read_field_al2b2(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
+/// `0x103102e0` — read an `n`-bit field: fold `n` one-bit-per-word values
+/// into a word, most significant first, and advance the cursor past them.
+/// Only the `n` words the field occupies are touched.
+pub(crate) fn read_field(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
     let at = *pos as usize;
     let v = pack_bits_i16(&payload[at..], n);
     *pos = pos.wrapping_add(n as i32);
@@ -249,7 +240,7 @@ pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
     let mut img = [0i16; 192];
     let st = store != 0;
     if !st {
-        copy16_batch3(&mut img, buf, cfg[2]);
+        copy16(&mut img, buf, cfg[2]);
     }
 
     let (b0, b1, b2, b3) = (cfg[4], cfg[5], cfg[6], cfg[7]);
@@ -297,12 +288,12 @@ pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
 
     let mut cur = 0usize;
     for &(off, n) in sched.iter() {
-        let moved = copy16_batch4(&mut buf[cur..], &mut img[off as usize..], n, st);
+        let moved = copy16_dir(&mut buf[cur..], &mut img[off as usize..], n, st);
         cur = cur.wrapping_add(moved as usize);
     }
 
     if st {
-        copy16_batch3(buf, &img, cfg[2]);
+        copy16(buf, &img, cfg[2]);
     }
 }
 
@@ -353,7 +344,7 @@ fn interleave_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i
     let f6 = alloc[6];
 
     if !store {
-        copy16_batch3(&mut scratch, chan, total);
+        copy16(&mut scratch, chan, total);
     }
 
     let mut o = copy_seg(chan, 0, &mut scratch, 0, 6, store);
@@ -430,7 +421,7 @@ fn interleave_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i
     );
 
     if store {
-        copy16_batch3(chan, &scratch, total);
+        copy16(chan, &scratch, total);
     }
 }
 
@@ -491,7 +482,7 @@ fn interleave_walk(
 /// `store`), and returns the advanced channel cursor. A non-positive `n` leaves
 /// the cursor alone.
 fn copy_seg(chan: &mut [i16], o: i32, scratch: &mut [i16], s: i32, n: i16, store: bool) -> i32 {
-    copy16_batch4(
+    copy16_dir(
         &mut chan[o as usize..],
         &mut scratch[s as usize..],
         n,
@@ -518,7 +509,7 @@ pub(crate) fn pack_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc
 ///
 /// A three-instruction wrapper: `interleave_imbe_frame(chan, nharm, hbits,
 /// alloc, store = false)` (`0x10312fe0`, SPEC §3.2). The `store` flag is the
-/// direction switch inside [`copy16_batch4`]; hard-wiring it to `false`
+/// direction switch inside [`copy16_dir`]; hard-wiring it to `false`
 /// makes this the **unpack** direction — the frame image is read into the
 /// routine's scratch and the parameter fields are written back out over `chan`.
 /// The encoder's packing side calls `0x10312fe0` directly with `store = true`.

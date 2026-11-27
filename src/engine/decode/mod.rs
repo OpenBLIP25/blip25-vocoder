@@ -20,7 +20,7 @@ use crate::engine::decode::state::{S_FRAME_PARAMS, S_NOMINAL_N};
 use crate::engine::decode::synth::dec_synth_subframe;
 use crate::engine::fixed::rand_step;
 use crate::engine::params::{frame_size_class, gain_for_rate, PARAM_WORDS};
-use crate::engine::vector::{copy16_batch3, fill16};
+use crate::engine::vector::{copy16, fill16};
 
 /// Every constant table `dec_synth` has to forward. `frame.blob` is the
 /// `0x1037f978` region, which doubles as the 512-entry cosine table the
@@ -118,11 +118,11 @@ fn init_level_tracker(s: &mut [i16]) {
 /// state base, so the destination is word `0x30a`.
 pub(crate) fn dec_ctrl(state: &mut [i16], ctrl: &[i16]) {
     const D: usize = 0x614 / 2;
-    copy16_batch3(&mut state[D..], &ctrl[..14], 14);
+    copy16(&mut state[D..], &ctrl[..14], 14);
     state[D + 14] = ctrl[14];
     state[D + 15] = ctrl[15];
     state[D + 16] = ctrl[16];
-    copy16_batch3(&mut state[D + 17..], &ctrl[17..24], 7);
+    copy16(&mut state[D + 17..], &ctrl[17..24], 7);
     state[D + 24] = ctrl[24];
     state[D + 25] = ctrl[25];
 }

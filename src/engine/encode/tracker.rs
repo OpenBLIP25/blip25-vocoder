@@ -6,7 +6,7 @@ use crate::engine::fixed::{
     sar64, shift32, shl64, shl_sat, up16, write_i32,
 };
 use crate::engine::math::{log2_q, pow2_scaled};
-use crate::engine::vector::copy16_batch3;
+use crate::engine::vector::copy16;
 
 /// `0x1031d810` — advance the encoder's frame-level trackers by one frame.
 ///
@@ -62,7 +62,7 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
     let mut sc = 0x9busize;
     for _ in 0..2 {
         let (lo, hi) = state.split_at_mut(blk);
-        copy16_batch3(hi, &lo[blk - 8..], 8);
+        copy16(hi, &lo[blk - 8..], 8);
         state[sc] = state[sc - 1];
         blk -= 8;
         sc -= 1;

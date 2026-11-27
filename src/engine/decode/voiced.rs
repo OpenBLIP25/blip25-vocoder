@@ -7,8 +7,8 @@ use crate::engine::bfp::{
 };
 use crate::engine::fft::inverse_real_fft;
 use crate::engine::fixed::{
-    high16, norm_bsr_or_zero, norm_scan, norm_scan_or_zero, read_i32, shift32,
-    shift_round16_batch2, shl_sat, up16, write_i32,
+    high16, norm_bsr_or_zero, norm_scan, norm_scan_or_zero, read_i32, shift32, shift_trunc_mag16,
+    shl_sat, up16, write_i32,
 };
 use crate::engine::math::cos_lookup;
 use crate::engine::vector::{fill16, norm_exp_max_tagged};
@@ -458,7 +458,7 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
 ///   fundamental times the harmonic number plus the cached per-lag residual,
 ///   both left-shifted by 10 as SPEC §7.1 describes;
 /// * that goes through [`frac_at_exp`] (`0x1030b230`, exponent 6) to keep only
-///   the fractional turn, then `<< 10` and [`shift_round16_batch2`] (`0x1030b3d0`,
+///   the fractional turn, then `<< 10` and [`shift_trunc_mag16`] (`0x1030b3d0`,
 ///   exponent 15), and the top nine bits index the 512-entry cosine table;
 /// * the imaginary index is the same one **minus 0x80**, formed as
 ///   `high16((i << 16) − 0x7f0001)`, i.e. a quarter period — sine and cosine
@@ -512,7 +512,7 @@ fn build_voiced_spectrum(
                     .wrapping_mul(0x400)
                     .wrapping_add(((phase_resid[idx] as i32) << 16) >> 6);
                 let f = high16(frac_at_exp(phase, 6)) as i32;
-                let r = shift_round16_batch2(f.wrapping_mul(0x400), 0xf);
+                let r = shift_trunc_mag16(f.wrapping_mul(0x400), 0xf);
                 let ci = (((r as i32) >> 16) & 0x1ff) as usize;
 
                 let m = mags[idx] as i32;

@@ -3,7 +3,7 @@
 use crate::engine::bfp::{add_norm, div_norm, mant_exp_gt, sub_norm};
 use crate::engine::fixed::{
     high16, norm_bsr, norm_bsr_or_zero, norm_clz_or_zero, norm_scan, norm_scan_or_zero, read_i32,
-    shift32, shift_round16_l1_batch4, shl_sat, up16,
+    shift32, shift_round16, shl_sat, up16,
 };
 use crate::engine::tables;
 use crate::engine::vector::{fill16, normalise_to_exp_inplace};
@@ -142,7 +142,7 @@ const LOG_FIXUP: [i16; 4] = [16977, 19484, 23170, 27554];
 fn log2_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
     let mut e = exp;
     let m = log2_transform(x, &mut e, &LOG_FIXUP) as i32;
-    shift_round16_l1_batch4(m, e.wrapping_sub(target_exp))
+    shift_round16(m, e.wrapping_sub(target_exp))
 }
 
 /// `0x10313d40` — take the base-2 logarithm of a 32-bit energy vector and

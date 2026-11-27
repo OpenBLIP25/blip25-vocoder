@@ -1,13 +1,13 @@
 //! Signalling tones on the decode side: tone-frame payloads, detecting a tone
 //! in decoded speech parameters, and forcing a parameter block to a pure tone.
 use crate::engine::bfp::{div32, div32_half, div_norm, sqrt_to_exp, sum_norm};
-use crate::engine::bitpack::read_field_i16;
+use crate::engine::bitpack::read_field;
 use crate::engine::fixed::{
     high16, norm_bsr_or_zero, popcount_low, read_i32, shift32, shift32_wide, up16,
 };
 use crate::engine::math::pow2_vector;
 use crate::engine::params::{
-    band_count_for_mode, copy_params_l1_batch3, frame_size_class, pitch_config_init,
+    band_count_for_mode, copy_params_spectrum, frame_size_class, pitch_config_init,
 };
 use crate::engine::vector::fill16;
 
@@ -37,7 +37,7 @@ use crate::engine::vector::fill16;
 /// > > both peaks of a dual-tone entry.
 ///
 /// On success (`pitch_config_init` returning 0) the freshly built 64-word
-/// config is also copied into `prev` by [`copy_params_l1_batch3`] (`0x1031f990`), so the
+/// config is also copied into `prev` by [`copy_params_spectrum`] (`0x1031f990`), so the
 /// interpolator sees the same spectrum on both half-frames. Returns the
 /// `pitch_config_init` status: 0 accepted, 4 rejected.
 ///
@@ -51,8 +51,8 @@ pub(crate) fn decode_tone_frame(
     alloc: &[i16],
     tbl: &[i16],
 ) -> i16 {
-    read_field_i16(bits, pos, 6);
-    let amp_hi = read_field_i16(bits, pos, 6) as i16;
+    read_field(bits, pos, 6);
+    let amp_hi = read_field(bits, pos, 6) as i16;
     // `add ax,ax`: the doubled field is kept as a 16-bit quantity.
     let amp2 = amp_hi.wrapping_mul(2);
 
@@ -62,7 +62,7 @@ pub(crate) fn decode_tone_frame(
     let n = (((alloc[2] as i32) - 0xd) >> 3) as i16;
     if n > 0 {
         for slot in rep.iter_mut().take(n as u16 as usize) {
-            *slot = read_field_i16(bits, pos, 8) as i16;
+            *slot = read_field(bits, pos, 8) as i16;
         }
     }
 
@@ -78,14 +78,14 @@ pub(crate) fn decode_tone_frame(
         tone = -1;
     }
 
-    let lsb = read_field_i16(bits, pos, 1) as i16;
+    let lsb = read_field(bits, pos, 1) as i16;
     let v = (lsb as i32) | (amp2 as i32);
     let r = ((v << 17).wrapping_sub(0x0010_0001) >> 16) as i16;
     let level = (((r as i32).wrapping_mul(0x0078_f200)) >> 16) as i16;
 
     let st = pitch_config_init(cfg, tone, level, level, 0, tbl) as u16 as i16;
     if st == 0 {
-        copy_params_l1_batch3(prev, cfg);
+        copy_params_spectrum(prev, cfg);
     }
     st
 }

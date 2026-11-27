@@ -218,7 +218,7 @@ pub(crate) fn shift32_wide(v: i32, s: i32) -> i32 {
 /// MSVC's `__allshl` / `__allshr` pair (`0x10305930` / `0x10320530`) as the
 /// callers here use them: a 64-bit value shifted by a small signed count, of
 /// which only the low 32 bits are ever consumed (SPEC §4.2).
-pub(crate) fn shift64(v: i64, s: i16) -> i64 {
+pub(crate) fn shift64_masked(v: i64, s: i16) -> i64 {
     let c = (s as i32).unsigned_abs() & 0x3f;
     if s < 0 {
         if c >= 64 {
@@ -237,7 +237,7 @@ pub(crate) fn shift64(v: i64, s: i16) -> i64 {
 /// to `__allshl`, a negative one is negated and goes to `__allshr`. Both take
 /// the count in `cl`, so only its low byte is significant.
 #[inline]
-pub(crate) fn shift64_l1_batch1(v: i64, c: i16) -> i64 {
+pub(crate) fn shift64_signed(v: i64, c: i16) -> i64 {
     if c < 0 {
         sar64(v, c.wrapping_neg() as u8)
     } else {
@@ -282,7 +282,7 @@ pub(crate) fn mul_round(a: i16, b: i16) -> i16 {
 /// Positive net shift is a left shift; negative is arithmetic-right (full sign
 /// fill below -30). The result keeps only the top 16 bits (`& 0xffff0000`),
 /// with `0x80000000` saturating to `0x7fffffff`.
-pub(crate) fn shift_round16_batch2(x: i32, sh: i16) -> u32 {
+pub(crate) fn shift_trunc_mag16(x: i32, sh: i16) -> u32 {
     let s = sh - 0xf;
     let mut u = shift32(x, s) as u32;
     if (u as i32) < 0 {
@@ -303,7 +303,7 @@ pub(crate) fn shift_round16_batch2(x: i32, sh: i16) -> u32 {
 /// (`+ 0x8000`, then `>> 16`). The original leaves the result in `eax`, so the
 /// full 32-bit value is returned; callers generally keep only `ax`.
 #[inline(never)]
-pub(crate) fn shift_round16_l1_batch4(v: i32, sh: i16) -> i32 {
+pub(crate) fn shift_round16(v: i32, sh: i16) -> i32 {
     shift32(v, sh).wrapping_add(0x8000) >> 16
 }
 

@@ -11,7 +11,7 @@ use crate::engine::encode::tone::{tone_class_half_frame, ToneTables, TONE_BANDS}
 use crate::engine::encode::voicing::{frame_band_voicing, pitch_voicing_frame};
 use crate::engine::fft::rfft_forward;
 use crate::engine::fixed::{high16, mul_q15, mul_round, read_i32, sat64, shl_sat, write_i32};
-use crate::engine::vector::{copy16_batch3, cplx_mag_sq_x2, fill16, normalise_to_exp_inplace};
+use crate::engine::vector::{copy16, cplx_mag_sq_x2, fill16, normalise_to_exp_inplace};
 
 /// Every constant table `0x1030a190`'s closure reaches as a global. They are
 /// arguments so a differential test can prove the port and the reference share them
@@ -338,7 +338,7 @@ fn analysis_fft(
     let mut scratch = [0i16; 256];
     let mut exp: i16 = 0;
 
-    copy16_batch3(&mut scratch, input, count);
+    copy16(&mut scratch, input, count);
     normalise_to_exp_inplace(&mut scratch, count as u16, &mut exp);
 
     let n = (1u16 << (log2n as u16 & 0x1f)) as i16;
@@ -628,7 +628,7 @@ fn analyse_frame_spectrum(
     let mut out_w = sp::FB;
     let mut exp_w = sp::FB_EXP;
     for _ in 0..2 {
-        copy16_batch3(work, &ring[at as i32 as usize..], 0x50);
+        copy16(work, &ring[at as i32 as usize..], 0x50);
         let e = subband_filterbank(&mut sp[out_w..], work, 0xf, fb_win, 0x28, fb_tbl);
         sp[exp_w] = e as i16;
         at = at.wrapping_add(0x28);

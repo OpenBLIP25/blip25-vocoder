@@ -2,8 +2,8 @@
 use crate::engine::amplitudes::{code_gain_and_amplitudes, code_log_mags_with_voicing};
 use crate::engine::bfp::div32;
 use crate::engine::bitpack::{
-    ambe_bit_alloc, frame_bit_permute, imbe_bit_alloc, pack_bits_i16, pack_imbe_frame,
-    read_field_i16, unpack_nibbles,
+    ambe_bit_alloc, frame_bit_permute, imbe_bit_alloc, pack_bits_i16, pack_imbe_frame, read_field,
+    unpack_nibbles,
 };
 use crate::engine::decode::conceal::{select_repeat_params, suppress_spectral_peaks};
 use crate::engine::decode::state::{
@@ -15,17 +15,17 @@ use crate::engine::decode::voicing::{
 };
 use crate::engine::fixed::{read_i32, shl16, write_i32};
 use crate::engine::params::{
-    copy_params_batch2, expand_dibits, fundamental_from_log2, gather_dibits, set_pitch_params,
+    copy_params_padded, expand_dibits, fundamental_from_log2, gather_dibits, set_pitch_params,
     split_voiced_freq_code, triads_capped, voicing_pattern, P_CLASS, P_L, P_OFFS, P_TAG, P_VOICE,
     P_W0,
 };
-use crate::engine::vector::copy16_batch3;
+use crate::engine::vector::copy16;
 
 /// `0x1030ba70` — decode one AMBE half-rate frame's payload into a parameter
 /// block.
 ///
 /// The 49-bit payload opens with a **6-bit frame-type code**, read *without*
-/// advancing the cursor (`pack_bits`, `0x10310250`), which sorts the frame into
+/// advancing the cursor (`pack_bits_i16`, `0x10310250`), which sorts the frame into
 /// four classes:
 ///
 /// | code | class | meaning |
@@ -65,7 +65,7 @@ use crate::engine::vector::copy16_batch3;
 /// frame. A non-zero status is returned straight to the caller.
 ///
 /// **Tail, common to every accepted frame.** [`select_repeat_params`]
-/// (`0x10314980`) decides what `synth` should actually play, [`copy_params_batch2`]
+/// (`0x10314980`) decides what `synth` should actually play, [`copy_params_padded`]
 /// (`0x10311a20`) promotes `cur` to `prev`, and the frame tracker
 /// `prev[0x44]` is stamped with `-3` — unconditionally, including on the
 /// rejected paths. The AMBE side never uses the tracker as a counter; it just
@@ -108,7 +108,7 @@ pub(crate) fn decode_frame_ambe(
     }
 
     let mut pos: i32 = 0;
-    // The frame-type code is a peek: `pack_bits` does not move the cursor.
+    // The frame-type code is a peek: `pack_bits_i16` does not move the cursor.
     let code = pack_bits_i16(bits, 6) as i16;
 
     let class: i16 = if code as u16 == 0x3f {
@@ -132,8 +132,8 @@ pub(crate) fn decode_frame_ambe(
 
         frame_bit_permute(bits, &alloc[..], 1);
 
-        let mut lag = read_field_i16(bits, &mut pos, alloc[5]) as i16;
-        let vidx = read_field_i16(bits, &mut pos, alloc[4]) as i16;
+        let mut lag = read_field(bits, &mut pos, alloc[5]) as i16;
+        let vidx = read_field(bits, &mut pos, alloc[4]) as i16;
 
         {
             let mut m_synth = read_i32(synth, P_VOICE) as u32;
@@ -197,7 +197,7 @@ pub(crate) fn decode_frame_ambe(
     }
 
     select_repeat_params(synth, cur, prev);
-    copy_params_batch2(prev, cur, 0);
+    copy_params_padded(prev, cur, 0);
     prev[S_TRACK] = -3;
     0
 }
@@ -206,7 +206,7 @@ pub(crate) fn decode_frame_ambe(
 ///
 /// The 88-bit payload has no frame-type code; instead its leading pitch field
 /// doubles as the sanity check. The **top 6 bits** are peeked first
-/// (`pack_bits`, `0x10310250`) and a value of `0x34` or more rejects the frame:
+/// (`pack_bits_i16`, `0x10310250`) and a value of `0x34` or more rejects the frame:
 /// `prev[0x48]` becomes `0xffff` and the call returns 4 without touching either
 /// parameter block.
 ///
@@ -256,7 +256,7 @@ pub(crate) fn decode_frame_ambe(
 /// `0x103153a0`, which updates the band mask in place), peak suppression, the
 /// signalling-tone detector ([`detect_tone_frame`], `0x103165e0`) over a
 /// three-word symbol history that is shifted down one place at the very top of
-/// the call, and the same `select_repeat_params` / `copy_params_batch2` tail as the
+/// the call, and the same `select_repeat_params` / `copy_params_padded` tail as the
 /// AMBE decoder. `cur[0]` is forced back to 1 after the tone detector, so a
 /// detected tone changes `cur[1]`/`cur[3]` but never the frame class.
 ///
@@ -292,11 +292,11 @@ pub(crate) fn decode_frame_imbe(
     let mut pos: i32 = 0;
     let coarse = pack_bits_i16(bits, 6);
 
-    // `copy16_batch3(prev+0x8c, prev+0x8e, 2)` — a two-word overlapping forward copy
+    // `copy16(prev+0x8c, prev+0x8e, 2)` — a two-word overlapping forward copy
     // that ages the tone-symbol history by one frame.
     {
         let src = [prev[S_TONE_HIST + 1], prev[S_TONE_HIST + 2]];
-        copy16_batch3(&mut prev[S_TONE_HIST..], &src, 2);
+        copy16(&mut prev[S_TONE_HIST..], &src, 2);
     }
 
     if (coarse as i16) >= 0x34 {
@@ -321,11 +321,11 @@ pub(crate) fn decode_frame_imbe(
     }
     pack_imbe_frame(bits, cur[P_L], &hbits_i, &alloc[..]);
 
-    let pitch = { read_field_i16(bits, &mut pos, alloc[5]) as u32 };
+    let pitch = { read_field(bits, &mut pos, alloc[5]) as u32 };
     set_pitch_params(cur, pitch as i16);
 
     let triads = triads_capped(cur[P_L]);
-    let vfield = { read_field_i16(bits, &mut pos, triads) };
+    let vfield = { read_field(bits, &mut pos, triads) };
 
     // The status word packs the pitch against the voicing field narrowed to a
     // byte. The narrowing is an arithmetic shift of the sign-extended field.
@@ -435,7 +435,7 @@ pub(crate) fn decode_frame_imbe(
     // only that this decoder resets the class the detector may have set to 3.
     cur[P_CLASS] = 1;
     select_repeat_params(synth, cur, prev);
-    copy_params_batch2(prev, cur, mask as i16);
+    copy_params_padded(prev, cur, mask as i16);
     0
 }
 

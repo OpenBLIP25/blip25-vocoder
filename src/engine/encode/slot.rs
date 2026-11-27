@@ -5,7 +5,7 @@ use crate::engine::encode::state::{EXP0, ROW_W, SPEC};
 use crate::engine::fixed::{high16, mul_q15, norm64, read_i32, sar64, shl64, shl_sat, up16};
 use crate::engine::math::{log2_at_q, log2_q};
 use crate::engine::quant::harmonic_dft;
-use crate::engine::vector::copy16_batch3;
+use crate::engine::vector::copy16;
 
 /// The pointer block the slot driver at `0x1030c3f0` is handed. Byte offsets
 /// into the original structure are given for traceability; the engine builds it
@@ -191,7 +191,7 @@ fn slot_band_weights(
         return;
     }
 
-    copy16_batch3(out, m, 8);
+    copy16(out, m, 8);
     harmonic_dft(out, 8, 2, cos_tbl);
 
     let t = ((out[0] as i32) << 16) >> 1;
@@ -410,7 +410,7 @@ pub(crate) fn slot_amplitudes_and_dispatch(
     if slot == 0 {
         if par[0] == 2 {
             let n = par[2];
-            copy16_batch3(&mut par[8..], &template[1..], n);
+            copy16(&mut par[8..], &template[1..], n);
         } else {
             let flags = ((par[5] as u16 as u32) << 16) | par[4] as u16 as u32;
             let (step, n) = (par[6], par[2]);

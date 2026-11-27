@@ -34,7 +34,7 @@ pub(crate) fn fill_at(buf: &mut [i16], base: isize, val: i16, n: i16) -> isize {
 /// `0x1030b5e0` — copy `n` words. Returns the number copied (the original
 /// returns `dst + n`, used to chain fills). `n` is signed: non-positive copies
 /// nothing.
-pub(crate) fn copy16_batch3(dst: &mut [i16], src: &[i16], n: i16) -> usize {
+pub(crate) fn copy16(dst: &mut [i16], src: &[i16], n: i16) -> usize {
     if n <= 0 {
         return 0;
     }
@@ -49,7 +49,7 @@ pub(crate) fn copy16_batch3(dst: &mut [i16], src: &[i16], n: i16) -> usize {
 /// out into `src`. One routine serves both the load and the save of a state
 /// vector. Returns the number of words moved (the original returns the `dst`
 /// cursor).
-pub(crate) fn copy16_batch4(dst: &mut [i16], src: &mut [i16], n: i16, store: bool) -> i16 {
+pub(crate) fn copy16_dir(dst: &mut [i16], src: &mut [i16], n: i16, store: bool) -> i16 {
     if n <= 0 {
         return 0;
     }
@@ -501,7 +501,7 @@ pub(crate) fn rebase_block_exp(dst: &mut [i16], src: &[i16], n: u16, exp_src: i3
 
 /// `0x103173e0` — copy `n` words while rescaling each by `2^sh`.
 ///
-/// A zero shift degenerates to a plain [`copy16_batch3`]. Otherwise each word is
+/// A zero shift degenerates to a plain [`copy16`]. Otherwise each word is
 /// promoted to Q31, shifted (right past −30 becoming a sign fill), and the high
 /// half stored. As everywhere in this library the count is signed, so a
 /// non-positive `n` writes nothing — and in the negative-shift arm the original

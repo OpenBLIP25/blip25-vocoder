@@ -3,7 +3,7 @@
 //! rebuilding them from the fields the decoder unpacked — so that both sides
 //! track the same prediction state.
 use crate::engine::bfp::div32;
-use crate::engine::bitpack::{emit_bits, read_field_i16};
+use crate::engine::bitpack::{emit_bits, read_field};
 use crate::engine::fixed::{high16, shl_sat};
 use crate::engine::math::{log2_at_q, log2_q};
 use crate::engine::params::{band_pair_mean, triads_capped, TAG_WORDS};
@@ -274,7 +274,7 @@ fn code_amplitudes(
         let avail = cfg[9 + k];
         if coeffs < 1 {
             if encode == 0 {
-                read_field_i16(bits, pos, avail);
+                read_field(bits, pos, avail);
             } else {
                 let mut cur_pos = *pos as usize;
                 emit_bits(&mut cur_pos, bits, avail, 0);
@@ -471,7 +471,7 @@ fn code_log_mag_residual(
     );
 
     if encode == 0 {
-        let idx = read_field_i16(bits, pos, 6) as i16;
+        let idx = read_field(bits, pos, 6) as i16;
         gain = gain_book[idx as usize];
     } else {
         if cur[0] == 3 {

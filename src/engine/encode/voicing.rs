@@ -7,7 +7,7 @@ use crate::engine::bfp::{
 use crate::engine::encode::pitch::{pick_pitch_by_band_ratio, pitch_track_frame};
 use crate::engine::fixed::{
     acc64, high16, mul_q15, norm64, norm64_align, norm_bsr, norm_bsr_or_zero, popcount_low,
-    read_i32, sar64, shift32, shift64_l1_batch1, shl64, shl_sat, up16,
+    read_i32, sar64, shift32, shift64_signed, shl64, shl_sat, up16,
 };
 use crate::engine::math::pow2_scaled;
 use crate::engine::vector::{align_block_exp, align_to_max_exp, snap32};
@@ -361,7 +361,7 @@ fn band_energy(mags: &mut [i32], exps: &mut [i16], step: i16, spec: &[i32]) -> i
         }
 
         let s = norm64(acc as u32, (acc >> 32) as u32) as i16;
-        let sh = shift64_l1_batch1(acc, s);
+        let sh = shift64_signed(acc, s);
         exps[k as usize] = s.wrapping_neg();
         mags[k as usize] = sh as i32;
         k = k.wrapping_add(1);

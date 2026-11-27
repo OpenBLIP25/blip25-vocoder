@@ -4,12 +4,12 @@
 use crate::engine::bfp::{div_norm, dot_norm64, sqrt_norm};
 use crate::engine::fft::{inverse_real_fft, rfft_forward};
 use crate::engine::fixed::{
-    acc64, high16, norm64, norm64_align, norm_bsr, norm_bsr_or_zero, read_i32, shift32, shift64,
-    shift64_l1_batch1, up16,
+    acc64, high16, norm64, norm64_align, norm_bsr, norm_bsr_or_zero, read_i32, shift32,
+    shift64_masked, shift64_signed, up16,
 };
 use crate::engine::math::{atan2_bfp, log2_at_q, log2_vector};
 use crate::engine::vector::{
-    align_block_exp, copy16_batch3, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
+    align_block_exp, copy16, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
 };
 
 /// `0x10314070` — build the frame's minimum-phase reference spectrum, align the
@@ -99,7 +99,7 @@ pub(crate) fn spectral_envelope_frame(
     st[8] = st[7];
     let mut row = [0i16; 8];
     row.copy_from_slice(&st[0x14..0x1c]);
-    copy16_batch3(&mut st[0x1c..], &row, 8);
+    copy16(&mut st[0x1c..], &row, 8);
     st[0x26] = st[0x25];
 
     st[1] = st[0];
@@ -107,7 +107,7 @@ pub(crate) fn spectral_envelope_frame(
     st[7] = st[6];
     let mut row = [0i16; 8];
     row.copy_from_slice(&st[0x0c..0x14]);
-    copy16_batch3(&mut st[0x14..], &row, 8);
+    copy16(&mut st[0x14..], &row, 8);
     st[0x25] = st[0x24];
 
     // -- minimum-phase reference and the analysis weight ---------------------
@@ -572,7 +572,7 @@ fn align_phase_and_score_bands(
     let acc = (y.wrapping_mul(y).wrapping_mul(2) as i64)
         .wrapping_add(x.wrapping_mul(x).wrapping_mul(2) as i64);
     let n = norm64(acc as u32, (acc >> 32) as u32) as u16;
-    let shifted = shift64(acc, n as i16) as i32;
+    let shifted = shift64_masked(acc, n as i16) as i32;
 
     let phasor_exp = if shifted < 1 {
         0u32
@@ -638,20 +638,20 @@ fn complex_correlate(
     }
 
     let s1 = norm64(acc1 as u32, (acc1 >> 32) as u32) as i16;
-    let sh1 = shift64_l1_batch1(acc1, s1);
+    let sh1 = shift64_signed(acc1, s1);
     let e1 = (exp_a as i32)
         .wrapping_sub(s1 as u16 as i32)
         .wrapping_add(exp_b as i32) as i16;
 
     let s2 = norm64(acc2 as u32, (acc2 >> 32) as u32) as i16;
-    let sh2 = shift64_l1_batch1(acc2, s2);
+    let sh2 = shift64_signed(acc2, s2);
     let e2 = (exp_a as i32)
         .wrapping_sub(s2 as u16 as i32)
         .wrapping_add(exp_b as i32) as i16;
 
     let mx = if e1 > e2 { e1 } else { e2 };
-    let r1 = shift64_l1_batch1(sh1, e1.wrapping_sub(mx));
-    let r2 = shift64_l1_batch1(sh2, e2.wrapping_sub(mx));
+    let r1 = shift64_signed(sh1, e1.wrapping_sub(mx));
+    let r2 = shift64_signed(sh2, e2.wrapping_sub(mx));
 
     out[0] = ((r1 as i32) >> 16) as i16;
     out[1] = ((r2 as i32) >> 16) as i16;

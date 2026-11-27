@@ -2,11 +2,11 @@
 //! quantisers for the higher-order coefficients, codebook search, and the
 //! small cosine transforms the amplitude coder is built on.
 use crate::engine::bfp::{div32, div32_half};
-use crate::engine::bitpack::{emit_bits, emit_bits_i16, read_field_al2b2, read_field_i16};
+use crate::engine::bitpack::{emit_bits, emit_bits_i16, read_field};
 use crate::engine::fixed::{high16, norm64, sar64, sat15, shift32, shl16, shl64, shl_sat, subc};
 use crate::engine::math::log2_at_q;
 use crate::engine::tables;
-use crate::engine::vector::{copy16_batch3, fill16, shift_copy16};
+use crate::engine::vector::{copy16, fill16, shift_copy16};
 
 /// `0x103813f0` — per-coefficient scale for the five scalar-quantised
 /// higher-order cepstral coefficients. Monotonically decreasing: the later
@@ -41,7 +41,7 @@ const HOC_STEP: [i16; 13] = [
 /// `2^b - 1`, which is the codec's *floor*-toward-negative-infinity quantiser
 /// (SPEC §4). The index is then emitted at the cursor with [`emit_bits`].
 /// With `encode` clear the index is read back from the cursor with
-/// [`read_field_l1_batch4`] instead.
+/// [`read_field`] instead.
 ///
 /// Either way the coefficient is **overwritten with the reconstruction**
 /// `(2*idx + 1 - 2^b) * step`, i.e. the centre of the selected cell, scaled by
@@ -75,7 +75,7 @@ pub(crate) fn code_higher_order_coeffs(
         let step = (prod >> 0x11) as i16;
 
         let idx: u16 = if !encode {
-            read_field_i16(bits, pos, b as i16)
+            read_field(bits, pos, b as i16)
         } else {
             let acc = ((params[1 + i] as i32) << 16).wrapping_add(((step as i32) << 16) >> 1);
             let v = if acc < 0 {
@@ -181,7 +181,7 @@ pub(crate) fn quantize_coeffs_six_blocks(
 /// `(x + step/2) / step` computed as `bits` [`subc`] steps, clamped to
 /// `[0, 2^bits − 1]`, and written to the payload by [`emit_bits`]
 /// (`0x10310310`). With `encode == 0` the index is read back instead
-/// ([`read_field_al2b2`], `0x103102e0`).
+/// ([`read_field`], `0x103102e0`).
 ///
 /// Either way the coefficient is then **reconstructed at the cell centre**,
 /// `(2·idx + 1 − 2^bits) · step`, and rescaled by `2^(14 − bits)` so every
@@ -229,7 +229,7 @@ fn quantize_coeff_blocks(
                     let step = (prod >> 0x11) as i16;
 
                     let idx: u16 = if encode == 0 {
-                        read_field_al2b2(payload, pos, bits as i16)
+                        read_field(payload, pos, bits as i16)
                     } else {
                         let acc = (((step as i32) << 16) >> 1)
                             .wrapping_add((vals[vi] as i32).wrapping_mul(0x10000));
@@ -275,7 +275,7 @@ fn quantize_coeff_blocks(
 /// With `encode != 0` the `nwords`-long vector already in `out` is matched
 /// against the codebook by [`vq_search`] (`0x1031fc50`) and the winning index
 /// is written to the bit stream through `emit_bits` (`0x10310310`); with
-/// `encode == 0` the index is read back out of the bit stream by `read_field_l1_batch4`
+/// `encode == 0` the index is read back out of the bit stream by `read_field`
 /// (`0x103102e0`). Either way `out` is then overwritten with the codebook
 /// entry, so the two directions leave the caller holding the same quantised
 /// vector.
@@ -325,7 +325,7 @@ pub(crate) fn codebook_field(
         *pos = cur as i32;
         found
     } else {
-        read_field_i16(bits, pos, nb) as i16
+        read_field(bits, pos, nb) as i16
     };
 
     if (nwords as i16) > 0 {
@@ -421,7 +421,7 @@ pub(crate) fn quantize_codebook64(x: &mut i16) -> i16 {
 pub(crate) fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16]) {
     let mut local = [0i16; 64];
     let ni = n as i16;
-    copy16_batch3(&mut local, buf, ni);
+    copy16(&mut local, buf, ni);
     let recip = tables::RECIP_N[ni as usize] as i32;
     let cnt = if ni <= count { ni } else { count };
     if cnt <= 0 {

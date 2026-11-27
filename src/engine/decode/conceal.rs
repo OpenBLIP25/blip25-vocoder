@@ -5,7 +5,7 @@ use crate::engine::bfp::{div_norm, dot_norm64, ratio_q16, sqrt_to_exp};
 use crate::engine::fixed::{
     high16, norm_scan_or_zero, read_i32, shift32, shl_sat, up16, write_i32,
 };
-use crate::engine::params::{copy_params_l1_batch3, harmonic_count};
+use crate::engine::params::{copy_params_spectrum, harmonic_count};
 
 /// `0x10314980` — decide which parameters a frame should be synthesised from
 /// when the payload said "repeat".
@@ -17,7 +17,7 @@ use crate::engine::params::{copy_params_l1_batch3, harmonic_count};
 ///
 /// A repeat tag of `0xff` on **both** blocks means the frame carried no new
 /// spectrum, and the four cases below decide what to play instead. Any other
-/// tag is an ordinary frame: `dst` is just [`copy_params_l1_batch3`] of `cur`.
+/// tag is an ordinary frame: `dst` is just [`copy_params_spectrum`] of `cur`.
 ///
 /// * `prev` is a silence frame (class 2): copy `cur` but keep `dst`'s own
 ///   voicing word and level, and — unless `cur` is silence too — halve the
@@ -36,7 +36,7 @@ use crate::engine::params::{copy_params_l1_batch3, harmonic_count};
 /// not read by it; the prototype simply has one parameter more than the body.
 pub(crate) fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
     if cur[1] as u16 != 0xff || prev[1] as u16 != 0xff {
-        copy_params_l1_batch3(dst, cur);
+        copy_params_spectrum(dst, cur);
         return;
     }
 
@@ -44,7 +44,7 @@ pub(crate) fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
         // The voicing mask and level survive the copy.
         let mask = read_i32(dst, 4) as u32;
         let lvl = dst[7];
-        copy_params_l1_batch3(dst, cur);
+        copy_params_spectrum(dst, cur);
         write_i32(dst, 4, mask as i32);
         dst[7] = lvl;
         if cur[0] != 2 {
@@ -69,7 +69,7 @@ pub(crate) fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
     } else {
         cur
     };
-    copy_params_l1_batch3(dst, src);
+    copy_params_spectrum(dst, src);
     if dst[7] > 0 {
         // `((x << 16) - 0x4fff0001) >> 16` is `x - 0x5000`: the constant is
         // `0x5000 << 16` less `0xffff`, so the low half never borrows.

@@ -11,7 +11,7 @@ use crate::engine::fixed::{
 use crate::engine::math::{log2_q, pow2_frac};
 use crate::engine::tables;
 use crate::engine::vector::{
-    acc_add_shifted, block_add_sat, block_normalise_to_q15, copy16_batch3, cplx_mag_sq_x2,
+    acc_add_shifted, block_add_sat, block_normalise_to_q15, copy16, cplx_mag_sq_x2,
     normalise_to_exp, rebase_block_exp, scale_block_exp, snap, vec_max,
 };
 
@@ -126,7 +126,7 @@ fn shift_band_history(buf: &mut [i16], src: &[i16], n: i16) {
             let off = n as usize;
             buf.copy_within(row + off..row + off + k, row);
         }
-        copy16_batch3(&mut buf[row + (0x31 - n as usize)..], &src[s..], n);
+        copy16(&mut buf[row + (0x31 - n as usize)..], &src[s..], n);
         row += 0x31;
         s += 0xb;
     }
@@ -194,7 +194,7 @@ fn subband_analysis_frame(
     // 116 words: the original's stack buffer. Only `nwords` of it is ever read.
     let mut inbuf = [0i16; 116];
     let start = (origin as i32) - (rem as i32) - (nwords as i16 as i32);
-    copy16_batch3(&mut inbuf, &pcm[start as usize..], nwords as i16);
+    copy16(&mut inbuf, &pcm[start as usize..], nwords as i16);
 
     // Age the six band hold counters, shifting them down one word.
     for i in 0..6usize {
@@ -310,7 +310,7 @@ fn subband_analysis(
     };
 
     if (exp as u16) == (*hist_exp as u16) {
-        copy16_batch3(work, hist, 0x50);
+        copy16(work, hist, 0x50);
     } else {
         scale_block_exp(work, hist, 0x50, *hist_exp as u16 as i32, exp as i32);
     }
@@ -356,7 +356,7 @@ fn subband_analysis(
             interp_filter(out, interp_coef, work, (hop16 - col + 1) as i16, col as i16);
             if hop == last {
                 let k = ((hop - (col as i16 as i32) + 1) * 0x20) as usize;
-                copy16_batch3(hist, &work[k..], 0x50);
+                copy16(hist, &work[k..], 0x50);
             } else {
                 work.copy_within(0x20..0x20 + 0x50, 0);
                 wp -= 0x20;
@@ -723,8 +723,8 @@ fn subband_power_spectrum(
     // `hist + 2*new_len - 0x12` — the history is read ending nine words before
     // the point the fresh samples take over.
     let start = (new_len as i32).wrapping_sub(9) as usize;
-    copy16_batch3(work, &hist[start..], keep);
-    copy16_batch3(&mut work[keep as u16 as usize..], fresh, new_len);
+    copy16(work, &hist[start..], keep);
+    copy16(&mut work[keep as u16 as usize..], fresh, new_len);
 
     for i in 0..6usize {
         let at = edges[i] as usize;

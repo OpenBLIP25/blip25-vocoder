@@ -5,8 +5,8 @@
 //! and take square roots of such numbers, renormalising as they go, and form
 //! the normalised sums and ratios the rest of the codec is built from.
 use crate::engine::fixed::{
-    high16, norm64, norm_bsr_or_zero, norm_scan, sar64, shift32, shift_round16_l1_batch4, shl64,
-    shr_neg, up16,
+    high16, norm64, norm_bsr_or_zero, norm_scan, sar64, shift32, shift_round16, shl64, shr_neg,
+    up16,
 };
 use crate::engine::vector::sum_i16;
 
@@ -497,7 +497,7 @@ pub(crate) fn ratio_q15(num: i16, den: i16) -> i32 {
 
     let mut e: i16 = 0;
     let q = div_norm(nv.wrapping_shl(nn as u32 & 0x1f), n_exp, dm, d_bias, &mut e);
-    shift_round16_l1_batch4((q as i32) << 16, e.wrapping_sub(0xf))
+    shift_round16((q as i32) << 16, e.wrapping_sub(0xf))
 }
 
 /// `0x103148e0` — the Q16 ratio `num / den`.

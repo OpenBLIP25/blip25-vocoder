@@ -6,7 +6,7 @@ use crate::engine::bfp::{div32, div32_half, div_norm, scale_ceil16};
 use crate::engine::fixed::{high16, norm_scan, read_i32, shift32, shl16, up16};
 use crate::engine::math::db_to_gain;
 use crate::engine::tables;
-use crate::engine::vector::{copy16_batch3, fill16};
+use crate::engine::vector::{copy16, fill16};
 
 /// Frame class (1 = speech, 2 = silence, 3 = tone).
 pub(crate) const P_CLASS: usize = 0;
@@ -40,7 +40,7 @@ pub(crate) const TAG_WORDS: usize = 0x38;
 /// `src[2]` harmonic amplitudes, and a tail padded up to 0x38 with the last
 /// amplitude are all copied; `p3` lands in `dst[0x45]`. Otherwise the block is
 /// cleared. `dst`/`src` must be ≥0x46 words.
-pub(crate) fn copy_params_batch2(dst: &mut [i16], src: &[i16], p3: i16) {
+pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], p3: i16) {
     dst[0] = src[0];
     dst[1] = src[1];
     dst[3] = src[3];
@@ -84,11 +84,11 @@ pub(crate) fn copy_params_batch2(dst: &mut [i16], src: &[i16], p3: i16) {
 /// Used when a frame's parameters are promoted to "previous frame" state.
 pub(crate) fn copy_params_reset_phase(dst: &mut [i16], src: &[i16]) {
     // The tail words 0x40..=0x42 are disjoint from the 0..0x40 that
-    // `copy_params_l1_batch3` writes, so the order of the two halves is free.
+    // `copy_params_spectrum` writes, so the order of the two halves is free.
     dst[0x40] = 0;
     dst[0x41] = 0;
     dst[0x42] = src[0x42];
-    copy_params_l1_batch3(dst, src);
+    copy_params_spectrum(dst, src);
 }
 
 /// `0x1031f990` — copy a decoder parameter block: the eight-word header plus
@@ -97,13 +97,13 @@ pub(crate) fn copy_params_reset_phase(dst: &mut [i16], src: &[i16]) {
 /// Same shape as [`copy_params_reset_phase`] without the phase reset or the
 /// word-0x42 tail, i.e. only the 0x40 words that describe the spectrum.
 #[inline(never)]
-pub(crate) fn copy_params_l1_batch3(dst: &mut [i16], src: &[i16]) {
+pub(crate) fn copy_params_spectrum(dst: &mut [i16], src: &[i16]) {
     dst[..4].copy_from_slice(&src[..4]);
     dst[4] = src[4];
     dst[5] = src[5];
     dst[6] = src[6];
     dst[7] = src[7];
-    copy16_batch3(&mut dst[8..], &src[8..], 0x38);
+    copy16(&mut dst[8..], &src[8..], 0x38);
 }
 
 /// `0x1030cdb0` — classify a channel-unit length into one of five frame

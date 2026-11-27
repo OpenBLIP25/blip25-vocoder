@@ -14,7 +14,7 @@ use crate::engine::fixed::{
 };
 use crate::engine::math::log2_q;
 use crate::engine::params::{
-    band_count_for_mode, copy_params_batch2, expand_dibits, frame_size_class,
+    band_count_for_mode, copy_params_padded, expand_dibits, frame_size_class,
     fundamental_from_log2, gather_dibits, pitch_config_init, set_pitch_params,
     split_voiced_freq_code, triads_capped, voicing_pattern,
 };
@@ -141,7 +141,7 @@ pub(crate) struct PackTables<'a> {
 ///      (`0x10311470`) writes the gain and harmonic fields and
 ///      [`frame_bit_permute`] (`0x10312cb0`) applies the two-pass AMBE bit
 ///      permutation of SPEC §3.1. Then, for **every** class,
-///      [`copy_params_batch2`] (`0x10311a20`) promotes `blk0` into `pblk` for the next
+///      [`copy_params_padded`] (`0x10311a20`) promotes `blk0` into `pblk` for the next
 ///      frame's prediction.
 ///
 /// The inline dispatch's `blk1[0] != 3` guard is **dead**: it sits inside the
@@ -297,7 +297,7 @@ pub(crate) fn pack_frame(
         );
         frame_bit_permute(bits, cfg, 0);
     }
-    copy_params_batch2(pblk, blk0, 0);
+    copy_params_padded(pblk, blk0, 0);
     sinks
 }
 
@@ -1093,7 +1093,7 @@ fn voicing_codebook_search(
 ///    routine serves both sides.
 ///
 /// Then `cur[0] = 1` — the frame is unconditionally marked *speech*, because
-/// only the speech path reaches this function — and [`copy_params_batch2`]
+/// only the speech path reaches this function — and [`copy_params_padded`]
 /// (`0x10311a20`) promotes `cur` into `prev` with `mask` landing in
 /// `prev[0x45]`, which is what makes the next frame's prediction work.
 ///
@@ -1101,7 +1101,7 @@ fn voicing_codebook_search(
 /// that the quantisation hub `0x1030bda0` left pointing into `chan`; here it is
 /// an index into `chan`, which is the same thing for every reachable call.
 ///
-/// The original also passes `alloc` to `copy_params_batch2` as a fourth argument that
+/// The original also passes `alloc` to `copy_params_padded` as a fourth argument that
 /// the callee never reads; it is not modelled.
 ///
 /// Domain: `alloc[0] == 0` (an IMBE allocation vector) — the interleave is
@@ -1135,5 +1135,5 @@ fn encode_frame_imbe_spectrum(
     imbe_frame_deinterleave(chan, cur[2], &hbits_i, alloc);
 
     cur[0] = 1;
-    copy_params_batch2(prev, cur, mask);
+    copy_params_padded(prev, cur, mask);
 }

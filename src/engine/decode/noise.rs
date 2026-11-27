@@ -4,8 +4,7 @@ use crate::engine::bfp::sqrt_norm;
 use crate::engine::fft::{inverse_real_fft, rfft_forward};
 use crate::engine::fixed::{high16, rand_step, shift32, shl_sat};
 use crate::engine::vector::{
-    copy16_batch3, fill16, fill_at, peak_exp_unflagged, resample_linear, scale_vec_shift,
-    vector_rms,
+    copy16, fill16, fill_at, peak_exp_unflagged, resample_linear, scale_vec_shift, vector_rms,
 };
 
 /// `0x103181f0` — the unvoiced half of one synthesis subframe.
@@ -379,7 +378,7 @@ fn correlate_and_shift(
         }
     }
     let n_us = n as u16 as usize;
-    copy16_batch3(hist, &src[n_us..], n);
+    copy16(hist, &src[n_us..], n);
     fill16(&mut hist[n_us..], 0, (0x54i32 - n as i32) as i16);
     *hist_exp = exp_new;
 }

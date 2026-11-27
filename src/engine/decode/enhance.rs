@@ -8,7 +8,7 @@ use crate::engine::fixed::{
 };
 use crate::engine::math::pow2_scaled;
 use crate::engine::vector::{
-    copy16_batch3, fill16, normalise_to_exp, rebase_block_exp, scale_block_exp, scale_vec,
+    copy16, fill16, normalise_to_exp, rebase_block_exp, scale_block_exp, scale_vec,
 };
 
 /// `0x103176b0` — turn a vector of log2-domain harmonic magnitudes into linear
@@ -686,7 +686,7 @@ pub(crate) fn spectral_slope(out: &mut [i16], src: &[i16], n: i16, taps: &[i16])
 /// Domain: `1 <= n <= 0x40`; the state must hold `0x68` words.
 fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
     state[0x13] = 0;
-    copy16_batch3(&mut state[0x14..], src, n);
+    copy16(&mut state[0x14..], src, n);
 
     let mut acc = up16(src[(n - 1) as usize]);
     let first = n.wrapping_add(1);
