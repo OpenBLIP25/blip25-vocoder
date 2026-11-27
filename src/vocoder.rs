@@ -22,6 +22,11 @@
 //! them. [`MAX_FRAME_BYTES`] and [`FRAME_SAMPLES`] size a buffer that fits any
 //! rate.
 //!
+//! Two qualifications. The wire layers build their transform tables on first
+//! use, once per process, so the first frame through a codec allocates and no
+//! later one does. And [`Vocoder::decode_soft_into`] is the exception to the
+//! rule: the soft-decision FEC decoder underneath it allocates per frame.
+//!
 //! ```rust
 //! use blip25_vocoder::vocoder::{Rate, Vocoder, FRAME_SAMPLES, MAX_FRAME_BYTES};
 //!

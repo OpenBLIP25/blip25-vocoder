@@ -22,8 +22,9 @@ use crate::{fullrate, halfrate};
 /// loses nothing.
 ///
 /// Every per-frame operation comes in two forms. The `_into` form writes to a
-/// buffer the caller owns and never touches the heap; the plain form returns a
-/// fresh `Vec` and is a thin wrapper over it.
+/// buffer the caller owns and does not allocate — soft-decision decode
+/// excepted, whose FEC decoder does. The plain form returns a fresh `Vec` and
+/// is a thin wrapper over the other.
 ///
 /// | Operation | Allocating | Caller's buffer |
 /// |---|---|---|
