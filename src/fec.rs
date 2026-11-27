@@ -1,6 +1,3 @@
-// index loops are deliberate: the index is the bin/harmonic/tap/band/bit number
-#![allow(clippy::needless_range_loop)]
-
 //! Forward-error-correction primitives shared across wire formats.
 //!
 //! The P25 IMBE wire uses Golay(23,12) and Hamming(15,11) per
@@ -23,13 +20,35 @@
 //! perfect code.
 
 /// Decoded result of a systematic FEC codeword.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FecDecoded {
     /// Information bits, LSB-aligned in a `u16`.
     pub info: u16,
     /// Number of bit errors corrected, or [`u8::MAX`] if uncorrectable.
     pub errors: u8,
+}
+
+/// Every XOR combination of up to six parity rows: `table[x]` is the XOR of
+/// the `rows[i]` selected by the bits of `x`, MSB-first (`rows[0]` is selected
+/// by bit `rows.len() - 1`, matching the generator matrices below).
+///
+/// Splitting an information word into two halves and looking each up here
+/// replaces the bit-serial parity sum with two table reads.
+const fn xor_combinations(rows: &[u16]) -> [u16; 64] {
+    assert!(rows.len() <= 6);
+    let mut table = [0u16; 64];
+    let mut x = 0;
+    while x < 1 << rows.len() {
+        let mut i = 0;
+        while i < rows.len() {
+            if (x >> (rows.len() - 1 - i)) & 1 == 1 {
+                table[x] ^= rows[i];
+            }
+            i += 1;
+        }
+        x += 1;
+    }
+    table
 }
 
 // ---------------------------------------------------------------------------
@@ -61,101 +80,104 @@ const GOLAY_23_12_GEN: [u32; 12] = [
     0b000000000001_10001110101,
 ];
 
+/// Parity contributed by the upper six information bits (`.0`, indexed by
+/// `info >> 6`) and by the lower six (`.1`, indexed by `info & 0x3F`).
+const GOLAY_PARITY: ([u16; 64], [u16; 64]) = {
+    let mut rows = [0u16; 12];
+    let mut i = 0;
+    while i < 12 {
+        rows[i] = (GOLAY_23_12_GEN[i] & 0x7FF) as u16;
+        i += 1;
+    }
+    let (upper, lower) = rows.split_at(6);
+    (xor_combinations(upper), xor_combinations(lower))
+};
+
+/// The 11 parity bits of a 12-bit information word.
+const fn golay_parity(info: u32) -> u32 {
+    (GOLAY_PARITY.0[(info >> 6) as usize & 0x3F] ^ GOLAY_PARITY.1[info as usize & 0x3F]) as u32
+}
+
 /// Encode 12 information bits into a 23-bit Golay codeword.
 ///
 /// `info` is interpreted as a 12-bit value (bits 11..0 used, higher bits
 /// ignored). The most significant information bit is `info[11]` and maps
 /// to codeword bit 22.
 pub fn golay_23_12_encode(info: u16) -> u32 {
-    let mut cw = 0u32;
     let info = u32::from(info) & 0xFFF;
-    for i in 0..12 {
-        if (info >> (11 - i)) & 1 == 1 {
-            cw ^= GOLAY_23_12_GEN[i];
-        }
-    }
-    cw
+    (info << 11) | golay_parity(info)
 }
 
 /// Compute the 11-bit syndrome of a 23-bit Golay codeword.
 ///
 /// The parity-check matrix `H = [Pᵀ | I₁₁]` is derived from the generator
-/// above; columns 0..11 of `H` are the transpose of the parity columns of
-/// `G`, columns 12..22 are the identity. We compute the syndrome by
-/// accumulating the generator's parity portion for each set information
-/// bit and XORing with the received parity bits.
-fn golay_23_12_syndrome(codeword: u32) -> u16 {
-    let cw = codeword & 0x7F_FFFF;
-    let info = (cw >> 11) & 0xFFF;
-    let received_parity = cw & 0x7FF;
-    let mut reconstructed_parity = 0u32;
-    for i in 0..12 {
-        if (info >> (11 - i)) & 1 == 1 {
-            reconstructed_parity ^= GOLAY_23_12_GEN[i] & 0x7FF;
-        }
-    }
-    (received_parity ^ reconstructed_parity) as u16
+/// above, so the syndrome is the received parity XORed with the parity
+/// recomputed from the received information bits.
+const fn golay_23_12_syndrome(codeword: u32) -> usize {
+    ((codeword & 0x7FF) ^ golay_parity((codeword >> 11) & 0xFFF)) as usize
 }
 
 /// Syndrome-to-error-pattern table for Golay [23, 12].
 ///
 /// The code is perfect: the 2¹¹ = 2048 syndromes are in bijection with
-/// the 2¹¹ error patterns of weight ≤ 3 (1 + 23 + 253 + 1771). We build
-/// the table once by enumerating those patterns in order of increasing
-/// weight and recording each one's syndrome. Syndrome 0 maps to the
-/// zero-error pattern; all other entries hold a pattern of weight 1, 2,
-/// or 3.
-fn golay_23_12_syndrome_table() -> &'static [u32; 2048] {
-    use std::sync::OnceLock;
-    static TABLE: OnceLock<[u32; 2048]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [0u32; 2048];
-        // Weight 1
-        for a in 0..23 {
-            let pat = 1u32 << a;
-            table[golay_23_12_syndrome(pat) as usize] = pat;
-        }
-        // Weight 2
-        for a in 0..23 {
-            for b in (a + 1)..23 {
-                let pat = (1u32 << a) | (1u32 << b);
-                table[golay_23_12_syndrome(pat) as usize] = pat;
+/// the 2¹¹ error patterns of weight ≤ 3 (1 + 23 + 253 + 1771), so recording
+/// each such pattern under its own syndrome fills every entry exactly once.
+/// Syndrome 0 maps to the zero-error pattern.
+static GOLAY_ERROR_PATTERN: [u32; 2048] = {
+    let mut table = [0u32; 2048];
+    let mut a = 0;
+    while a < 23 {
+        let one = 1u32 << a;
+        table[golay_23_12_syndrome(one)] = one;
+        let mut b = a + 1;
+        while b < 23 {
+            let two = one | (1u32 << b);
+            table[golay_23_12_syndrome(two)] = two;
+            let mut c = b + 1;
+            while c < 23 {
+                let three = two | (1u32 << c);
+                table[golay_23_12_syndrome(three)] = three;
+                c += 1;
             }
+            b += 1;
         }
-        // Weight 3
-        for a in 0..23 {
-            for b in (a + 1)..23 {
-                for c in (b + 1)..23 {
-                    let pat = (1u32 << a) | (1u32 << b) | (1u32 << c);
-                    table[golay_23_12_syndrome(pat) as usize] = pat;
-                }
-            }
-        }
-        table
-    })
+        a += 1;
+    }
+    table
+};
+
+/// Move a received 23-bit word to the nearest codeword. Returns the decoded
+/// result and the codeword itself.
+fn golay_23_12_correct(received: u32) -> (FecDecoded, u32) {
+    let received = received & 0x7F_FFFF;
+    let pattern = GOLAY_ERROR_PATTERN[golay_23_12_syndrome(received)];
+    let codeword = received ^ pattern;
+    let decoded = FecDecoded {
+        info: (codeword >> 11) as u16,
+        errors: pattern.count_ones() as u8,
+    };
+    (decoded, codeword)
 }
 
 /// Decode a 23-bit Golay codeword, correcting up to 3 bit errors.
 ///
 /// The [23, 12] Golay code is perfect, so every syndrome has a unique
-/// weight-≤3 error pattern. We precompute that syndrome → pattern map
-/// once and apply it to each decode. Against a received word with more
-/// than 3 bit errors the decoder produces a wrong but deterministic
-/// result — a property of any bounded-distance decoder on a perfect code.
+/// weight-≤3 error pattern, looked up in a precomputed table. Against a
+/// received word with more than 3 bit errors the decoder produces a wrong
+/// but deterministic result — a property of any bounded-distance decoder on
+/// a perfect code.
 pub fn golay_23_12_decode(codeword: u32) -> FecDecoded {
-    let cw = codeword & 0x7F_FFFF;
-    let syndrome = golay_23_12_syndrome(cw);
-    let pattern = golay_23_12_syndrome_table()[syndrome as usize];
-    let corrected = cw ^ pattern;
-    FecDecoded {
-        info: ((corrected >> 11) & 0xFFF) as u16,
-        errors: pattern.count_ones() as u8,
-    }
+    golay_23_12_correct(codeword).0
 }
 
 // ---------------------------------------------------------------------------
 // Extended Golay (24, 12), d = 8
 // ---------------------------------------------------------------------------
+
+/// Append the overall parity bit that extends a 23-bit Golay codeword to 24.
+fn golay_extend(cw23: u32) -> u32 {
+    (cw23 << 1) | (cw23.count_ones() & 1)
+}
 
 /// Encode 12 information bits into a 24-bit extended Golay codeword.
 ///
@@ -163,48 +185,40 @@ pub fn golay_23_12_decode(codeword: u32) -> FecDecoded {
 /// appended as the LSB (`bit 0`); the 23-bit Golay codeword occupies
 /// bits 23..1.
 pub fn golay_24_12_encode(info: u16) -> u32 {
-    let cw23 = golay_23_12_encode(info);
-    let parity = cw23.count_ones() & 1;
-    (cw23 << 1) | parity
+    golay_extend(golay_23_12_encode(info))
+}
+
+/// Move a received 24-bit word to the codeword the inner [23, 12] decoder
+/// settles on. Returns the decoded result and that 24-bit codeword.
+///
+/// The inner code always corrects to a pattern of weight ≤ 3. Comparing the
+/// corrected word's overall parity with the received parity bit then says
+/// whether the total error weight was even or odd: a mismatch means one more
+/// error than the inner decoder saw, and a mismatch on top of three inner
+/// errors means four — detected but not correctable.
+fn golay_24_12_correct(received: u32) -> (FecDecoded, u32) {
+    let received = received & 0xFF_FFFF;
+    let (inner, cw23) = golay_23_12_correct(received >> 1);
+    let codeword = golay_extend(cw23);
+    let parity_matches = (codeword ^ received) & 1 == 0;
+    let errors = match (parity_matches, inner.errors) {
+        (true, n) => n,
+        (false, 3) => u8::MAX,
+        (false, n) => n + 1,
+    };
+    let decoded = FecDecoded {
+        info: inner.info,
+        errors,
+    };
+    (decoded, codeword)
 }
 
 /// Decode a 24-bit extended Golay codeword. Corrects up to 3 errors
 /// and detects 4; when 4 errors are detected, [`FecDecoded::errors`]
 /// is [`u8::MAX`] (sentinel) and `info` holds the best-effort guess
 /// from the underlying [23, 12] decoder.
-///
-/// The underlying [23, 12] code is perfect (every syndrome maps to a
-/// weight-≤3 error). The extended parity bit lets us catch the case
-/// where the true error weight is 4 (or higher even multiples) by
-/// checking the parity consistency of the *corrected* 23-bit codeword
-/// against the received parity bit.
 pub fn golay_24_12_decode(codeword: u32) -> FecDecoded {
-    let cw = codeword & 0xFF_FFFF;
-    let cw23 = (cw >> 1) & 0x7F_FFFF;
-    let received_parity = cw & 1;
-    let d23 = golay_23_12_decode(cw23);
-    // After correction, the reconstructed [23,12] codeword:
-    let corrected23 = golay_23_12_encode(d23.info);
-    // Parity of corrected23 must match received_parity for even-error
-    // detection. If parity mismatches, an odd-weight error ≥ 1 occurred
-    // (captured by the [23, 12] decoder). If parity matches, an even-
-    // weight error ≥ 0 occurred. Since [23,12] always corrects to weight
-    // ≤ 3, mismatch with d23.errors == 3 indicates "true error = 4"
-    // (uncorrectable — flag as sentinel).
-    let reconstructed_parity = corrected23.count_ones() & 1;
-    let parity_matches = reconstructed_parity == received_parity;
-    let errors = if d23.errors == 3 && !parity_matches {
-        u8::MAX
-    } else if parity_matches {
-        d23.errors
-    } else {
-        // Parity mismatch with <3 inner errors → total is d23.errors + 1.
-        d23.errors + 1
-    };
-    FecDecoded {
-        info: d23.info,
-        errors,
-    }
+    golay_24_12_correct(codeword).0
 }
 
 // ---------------------------------------------------------------------------
@@ -221,13 +235,36 @@ pub fn golay_24_12_decode(codeword: u32) -> FecDecoded {
 /// yields another perfectly good [15, 11] Hamming code that round-trips against
 /// itself and corrects single errors — it is simply not the code P25 uses, so it
 /// reports a spurious error on almost every frame off the air and "corrects" a
-/// bit that was never wrong. Measured over 612 real off-air IMBE frames, the
-/// reversed order flags an error on 98.7 % of frames against 2.9 % on the Golay
-/// vectors of the same frames; this order brings the two rates into line.
-/// `hamming_parity_columns_are_in_the_p25_order` below holds it there.
-const HAMMING_15_11_PARITY: [u8; 11] = [
+/// bit that was never wrong. `hamming_parity_columns_are_in_the_p25_order` below
+/// holds the order in place and records the off-air measurement behind it.
+const HAMMING_15_11_PARITY: [u16; 11] = [
     0b1111, 0b1110, 0b1101, 0b1100, 0b1011, 0b1010, 0b1001, 0b0111, 0b0110, 0b0101, 0b0011,
 ];
+
+/// Parity contributed by the upper five information bits (`.0`, indexed by
+/// `info >> 6`) and by the lower six (`.1`, indexed by `info & 0x3F`).
+const HAMMING_PARITY: ([u16; 64], [u16; 64]) = {
+    let (upper, lower) = HAMMING_15_11_PARITY.split_at(5);
+    (xor_combinations(upper), xor_combinations(lower))
+};
+
+/// The information bit each syndrome says to flip: the bit whose parity
+/// column equals the syndrome. Zero for the zero syndrome (no error) and for
+/// the four unit-vector syndromes (the error is in a parity bit).
+const HAMMING_INFO_FLIP: [u16; 16] = {
+    let mut table = [0u16; 16];
+    let mut i = 0;
+    while i < 11 {
+        table[HAMMING_15_11_PARITY[i] as usize] = 1 << (10 - i);
+        i += 1;
+    }
+    table
+};
+
+/// The 4 parity bits of an 11-bit information word.
+fn hamming_parity(info: u16) -> u16 {
+    HAMMING_PARITY.0[usize::from(info >> 6) & 0x1F] ^ HAMMING_PARITY.1[usize::from(info) & 0x3F]
+}
 
 /// Encode 11 information bits into a 15-bit Hamming codeword.
 ///
@@ -236,13 +273,7 @@ const HAMMING_15_11_PARITY: [u8; 11] = [
 /// parity bits occupy codeword bits 3..0 (MSB = p₀).
 pub fn hamming_15_11_encode(info: u16) -> u16 {
     let info = info & 0x7FF;
-    let mut parity = 0u16;
-    for i in 0..11 {
-        if (info >> (10 - i)) & 1 == 1 {
-            parity ^= u16::from(HAMMING_15_11_PARITY[i]);
-        }
-    }
-    (info << 4) | (parity & 0xF)
+    (info << 4) | hamming_parity(info)
 }
 
 /// Decode a 15-bit Hamming codeword, correcting up to 1 bit error.
@@ -256,36 +287,14 @@ pub fn hamming_15_11_encode(info: u16) -> u16 {
 ///   `errors = 1`
 ///
 /// These 16 cases exhaust the syndrome space — [15, 11] Hamming is a
-/// perfect code — so no other branches are reachable.
+/// perfect code.
 pub fn hamming_15_11_decode(codeword: u16) -> FecDecoded {
-    let cw = codeword & 0x7FFF;
-    let info = (cw >> 4) & 0x7FF;
-    let received_parity = cw & 0xF;
-
-    let mut reconstructed_parity = 0u16;
-    for i in 0..11 {
-        if (info >> (10 - i)) & 1 == 1 {
-            reconstructed_parity ^= u16::from(HAMMING_15_11_PARITY[i]);
-        }
+    let info = (codeword >> 4) & 0x7FF;
+    let syndrome = (codeword & 0xF) ^ hamming_parity(info);
+    FecDecoded {
+        info: info ^ HAMMING_INFO_FLIP[usize::from(syndrome)],
+        errors: u8::from(syndrome != 0),
     }
-    let syndrome = (received_parity ^ reconstructed_parity) & 0xF;
-
-    if syndrome == 0 {
-        return FecDecoded { info, errors: 0 };
-    }
-
-    for i in 0..11 {
-        if u16::from(HAMMING_15_11_PARITY[i]) == syndrome {
-            let corrected = info ^ (1 << (10 - i));
-            return FecDecoded {
-                info: corrected,
-                errors: 1,
-            };
-        }
-    }
-
-    // Parity-bit error: syndrome is a unit vector.
-    FecDecoded { info, errors: 1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -313,34 +322,18 @@ const CHASE_HAMMING_DEPTH: usize = 3;
 /// each candidate, and returns the result with minimum soft distance
 /// to the received vector.
 pub fn golay_23_12_decode_soft(soft: &[i8; 23]) -> FecDecoded {
-    let weak = least_reliable_positions::<23>(soft, CHASE_GOLAY_DEPTH);
-    let hard_cw = soft_to_codeword_u32::<23>(soft);
-    chase_decode_u32::<23, 3>(soft, hard_cw, &weak, |cw| {
-        let d = golay_23_12_decode(cw);
-        let candidate_cw = golay_23_12_encode(d.info);
-        (d, candidate_cw)
-    })
+    chase_decode::<23, CHASE_GOLAY_DEPTH>(soft, 3, golay_23_12_correct)
 }
 
 /// Soft-decision extended Golay(24, 12) decoder. Chase-II over the
 /// `CHASE_GOLAY_DEPTH` least-reliable positions.
 ///
 /// Extended Golay corrects up to 3 errors and detects 4 (d_min = 8);
-/// the soft search flips weight-≤3 subsets. When the best candidate
-/// is itself uncorrectable under hard decode it propagates the
-/// sentinel [`u8::MAX`] in [`FecDecoded::errors`].
+/// the soft search flips weight-≤3 subsets. A candidate the hard decoder
+/// flags uncorrectable is still ranked by the codeword it settled on; if it
+/// wins, the sentinel [`u8::MAX`] propagates in [`FecDecoded::errors`].
 pub fn golay_24_12_decode_soft(soft: &[i8; 24]) -> FecDecoded {
-    let weak = least_reliable_positions::<24>(soft, CHASE_GOLAY_DEPTH);
-    let hard_cw = soft_to_codeword_u32::<24>(soft);
-    chase_decode_u32::<24, 3>(soft, hard_cw, &weak, |cw| {
-        let d = golay_24_12_decode(cw);
-        // Reconstruct the 24-bit candidate for soft distance. When the
-        // inner hard decode flagged uncorrectable (errors == u8::MAX),
-        // still emit the best-effort reconstruction so soft distance
-        // can rank it; caller sees the sentinel in `errors`.
-        let candidate_cw = golay_24_12_encode(d.info);
-        (d, candidate_cw)
-    })
+    chase_decode::<24, CHASE_GOLAY_DEPTH>(soft, 3, golay_24_12_correct)
 }
 
 /// Soft-decision Hamming(15, 11) decoder. Tries the hard decision
@@ -353,129 +346,69 @@ pub fn golay_24_12_decode_soft(soft: &[i8; 24]) -> FecDecoded {
 /// bounded-distance envelope; deeper flips cannot improve hard
 /// decodability and only risk miscorrection.
 pub fn hamming_15_11_decode_soft(soft: &[i8; 15]) -> FecDecoded {
-    let weak = least_reliable_positions::<15>(soft, CHASE_HAMMING_DEPTH);
-    let hard_cw = soft_to_codeword_u16::<15>(soft);
-    chase_decode_u16::<15, 1>(soft, hard_cw, &weak, |cw| {
-        let d = hamming_15_11_decode(cw);
-        let candidate_cw = hamming_15_11_encode(d.info);
-        (d, candidate_cw)
+    chase_decode::<15, CHASE_HAMMING_DEPTH>(soft, 1, |received| {
+        let decoded = hamming_15_11_decode(received as u16);
+        (decoded, u32::from(hamming_15_11_encode(decoded.info)))
     })
 }
 
-/// Return the `k` positions in `soft` with smallest `|soft[i]|`, in
-/// ascending-confidence order. The slice index *is* the bit position
-/// (MSB-first within the codeword).
-fn least_reliable_positions<const N: usize>(soft: &[i8; N], k: usize) -> Vec<usize> {
-    let mut ranked: [(usize, u8); N] = [(0, 0); N];
-    for (i, &s) in soft.iter().enumerate() {
-        ranked[i] = (i, s.unsigned_abs());
-    }
-    ranked.sort_unstable_by_key(|&(_, conf)| conf);
-    ranked.iter().take(k.min(N)).map(|&(pos, _)| pos).collect()
+/// The `DEPTH` positions in `soft` with the smallest `|soft[i]|`, least
+/// reliable first. The index *is* the bit position (MSB-first within the
+/// codeword).
+fn least_reliable_positions<const N: usize, const DEPTH: usize>(soft: &[i8; N]) -> [usize; DEPTH] {
+    let mut ranked: [(usize, u8); N] = core::array::from_fn(|i| (i, soft[i].unsigned_abs()));
+    ranked.sort_unstable_by_key(|&(_, confidence)| confidence);
+    core::array::from_fn(|i| ranked[i].0)
 }
 
-fn soft_to_codeword_u32<const N: usize>(soft: &[i8; N]) -> u32 {
-    let mut cw = 0u32;
-    for &s in soft {
-        cw = (cw << 1) | u32::from(s > 0);
-    }
-    cw
+/// Indices of the set bits of `word`, lowest first.
+fn set_bits(mut word: u32) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        (word != 0).then(|| {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            bit
+        })
+    })
 }
 
-fn soft_to_codeword_u16<const N: usize>(soft: &[i8; N]) -> u16 {
-    let mut cw = 0u16;
-    for &s in soft {
-        cw = (cw << 1) | u16::from(s > 0);
-    }
-    cw
-}
-
-/// Soft distance between `soft` and a candidate codeword. MSB-first:
-/// `soft[i]` lines up with `candidate` bit `(N-1-i)`.
-fn soft_distance_u32<const N: usize>(soft: &[i8; N], candidate: u32) -> u32 {
-    let mut dist = 0u32;
-    for (i, &s) in soft.iter().enumerate() {
-        let cb = ((candidate >> (N - 1 - i)) & 1) as i8;
-        let hard = i8::from(s > 0);
-        if cb != hard {
-            dist += u32::from(s.unsigned_abs());
-        }
-    }
-    dist
-}
-
-fn soft_distance_u16<const N: usize>(soft: &[i8; N], candidate: u16) -> u32 {
-    let mut dist = 0u32;
-    for (i, &s) in soft.iter().enumerate() {
-        let cb = ((candidate >> (N - 1 - i)) & 1) as i8;
-        let hard = i8::from(s > 0);
-        if cb != hard {
-            dist += u32::from(s.unsigned_abs());
-        }
-    }
-    dist
-}
-
-/// Chase-II core (u32 codeword). Flips every subset of `weak`
-/// positions with weight ≤ `T` (plus the zero-flip candidate),
-/// calls `hard_decode` on each, scores by soft distance, returns
-/// the minimum-distance result.
-fn chase_decode_u32<const N: usize, const T: u32>(
+/// Chase-II core. Flips every subset of at most `max_flips` of the `DEPTH`
+/// least-reliable positions (including the empty subset), runs `correct` on
+/// each candidate, and returns the decode whose codeword is closest to
+/// `soft`. Ties keep the earlier candidate.
+///
+/// `correct` maps a received word to its decoded result and the codeword the
+/// hard decoder settled on. The soft distance of a codeword is the summed
+/// magnitude of the positions where it disagrees with the hard decisions, so
+/// only the differing bits are visited.
+fn chase_decode<const N: usize, const DEPTH: usize>(
     soft: &[i8; N],
-    hard_cw: u32,
-    weak: &[usize],
-    hard_decode: impl Fn(u32) -> (FecDecoded, u32),
+    max_flips: u32,
+    correct: impl Fn(u32) -> (FecDecoded, u32),
 ) -> FecDecoded {
-    let mut best: Option<(FecDecoded, u32)> = None;
-    let num_patterns = 1u32 << weak.len();
-    for pattern in 0..num_patterns {
-        if pattern.count_ones() > T {
-            continue;
-        }
-        let mut candidate = hard_cw;
-        for (bit_idx, &pos) in weak.iter().enumerate() {
-            if (pattern >> bit_idx) & 1 == 1 {
-                candidate ^= 1u32 << (N - 1 - pos);
-            }
-        }
-        let (decoded, reencoded) = hard_decode(candidate);
-        let dist = soft_distance_u32::<N>(soft, reencoded);
-        match best {
-            Some((_, best_dist)) if dist >= best_dist => {}
-            _ => best = Some((decoded, dist)),
-        }
-    }
-    best.map(|(d, _)| d)
-        .expect("Chase search emits at least the zero-flip candidate")
-}
+    let hard = soft
+        .iter()
+        .fold(0u32, |word, &s| (word << 1) | u32::from(s > 0));
+    // `soft[i]` lines up with codeword bit `N - 1 - i`.
+    let weak = least_reliable_positions::<N, DEPTH>(soft).map(|pos| 1u32 << (N - 1 - pos));
 
-fn chase_decode_u16<const N: usize, const T: u32>(
-    soft: &[i8; N],
-    hard_cw: u16,
-    weak: &[usize],
-    hard_decode: impl Fn(u16) -> (FecDecoded, u16),
-) -> FecDecoded {
-    let mut best: Option<(FecDecoded, u32)> = None;
-    let num_patterns = 1u32 << weak.len();
-    for pattern in 0..num_patterns {
-        if pattern.count_ones() > T {
-            continue;
-        }
-        let mut candidate = hard_cw;
-        for (bit_idx, &pos) in weak.iter().enumerate() {
-            if (pattern >> bit_idx) & 1 == 1 {
-                candidate ^= 1u16 << (N - 1 - pos);
-            }
-        }
-        let (decoded, reencoded) = hard_decode(candidate);
-        let dist = soft_distance_u16::<N>(soft, reencoded);
-        match best {
-            Some((_, best_dist)) if dist >= best_dist => {}
-            _ => best = Some((decoded, dist)),
+    let score = |candidate: u32| {
+        let (decoded, codeword) = correct(candidate);
+        let distance: u32 = set_bits(codeword ^ hard)
+            .map(|bit| u32::from(soft[N - 1 - bit].unsigned_abs()))
+            .sum();
+        (distance, decoded)
+    };
+
+    let mut best = score(hard);
+    for subset in (1u32..1 << DEPTH).filter(|subset| subset.count_ones() <= max_flips) {
+        let flips = set_bits(subset).fold(0, |flips, i| flips ^ weak[i]);
+        let scored = score(hard ^ flips);
+        if scored.0 < best.0 {
+            best = scored;
         }
     }
-    best.map(|(d, _)| d)
-        .expect("Chase search emits at least the zero-flip candidate")
+    best.1
 }
 
 #[cfg(test)]
@@ -654,31 +587,22 @@ mod tests {
     // Soft-decision variants
     // -----------------------------------------------------------------
 
-    /// Render a 23-bit codeword as a high-confidence soft vector
-    /// (MSB-first).
-    fn codeword_u32_to_soft<const N: usize>(cw: u32, confidence: i8) -> [i8; N] {
-        let mut soft = [0i8; N];
-        for i in 0..N {
-            let bit = (cw >> (N - 1 - i)) & 1;
-            soft[i] = if bit == 1 { confidence } else { -confidence };
-        }
-        soft
-    }
-
-    fn codeword_u16_to_soft<const N: usize>(cw: u16, confidence: i8) -> [i8; N] {
-        let mut soft = [0i8; N];
-        for i in 0..N {
-            let bit = (cw >> (N - 1 - i)) & 1;
-            soft[i] = if bit == 1 { confidence } else { -confidence };
-        }
-        soft
+    /// Render a codeword as a soft vector of uniform confidence (MSB-first).
+    fn codeword_to_soft<const N: usize>(cw: u32, confidence: i8) -> [i8; N] {
+        core::array::from_fn(|i| {
+            if (cw >> (N - 1 - i)) & 1 == 1 {
+                confidence
+            } else {
+                -confidence
+            }
+        })
     }
 
     #[test]
     fn soft_golay_23_roundtrip_high_confidence() {
         for info in 0u16..(1 << 12) {
             let cw = golay_23_12_encode(info);
-            let soft: [i8; 23] = codeword_u32_to_soft(cw, 120);
+            let soft: [i8; 23] = codeword_to_soft(cw, 120);
             let d = golay_23_12_decode_soft(&soft);
             assert_eq!(d.info, info);
             assert_eq!(d.errors, 0);
@@ -692,7 +616,7 @@ mod tests {
         // exploring flips over the weakest positions.
         let info = 0b110011001100u16;
         let cw = golay_23_12_encode(info);
-        let mut soft: [i8; 23] = codeword_u32_to_soft(cw, 120);
+        let mut soft: [i8; 23] = codeword_to_soft(cw, 120);
         for pos in [0, 5, 10, 15] {
             soft[pos] = -soft[pos].signum() * 4;
         }
@@ -704,7 +628,7 @@ mod tests {
     fn soft_golay_23_matches_hard_on_strong_input() {
         let info = 0b101101010010u16;
         let cw = golay_23_12_encode(info);
-        let soft: [i8; 23] = codeword_u32_to_soft(cw, 127);
+        let soft: [i8; 23] = codeword_to_soft(cw, 127);
         let soft_d = golay_23_12_decode_soft(&soft);
         let hard_d = golay_23_12_decode(cw);
         assert_eq!(soft_d.info, hard_d.info);
@@ -715,7 +639,7 @@ mod tests {
     fn soft_golay_24_roundtrip_high_confidence() {
         for info in [0x000u16, 0x001, 0x555, 0xAAA, 0xFFF, 0xABC] {
             let cw = golay_24_12_encode(info);
-            let soft: [i8; 24] = codeword_u32_to_soft(cw, 120);
+            let soft: [i8; 24] = codeword_to_soft(cw, 120);
             let d = golay_24_12_decode_soft(&soft);
             assert_eq!(d.info, info);
             assert_eq!(d.errors, 0);
@@ -726,7 +650,7 @@ mod tests {
     fn soft_hamming_15_roundtrip_high_confidence() {
         for info in 0u16..(1 << 11) {
             let cw = hamming_15_11_encode(info);
-            let soft: [i8; 15] = codeword_u16_to_soft(cw, 120);
+            let soft: [i8; 15] = codeword_to_soft(u32::from(cw), 120);
             let d = hamming_15_11_decode_soft(&soft);
             assert_eq!(d.info, info);
             assert_eq!(d.errors, 0);
@@ -738,7 +662,7 @@ mod tests {
         let info = 0x2AAu16;
         let cw = hamming_15_11_encode(info);
         for bit in 0..15 {
-            let mut soft: [i8; 15] = codeword_u16_to_soft(cw, 120);
+            let mut soft: [i8; 15] = codeword_to_soft(u32::from(cw), 120);
             soft[bit] = -soft[bit];
             let d = hamming_15_11_decode_soft(&soft);
             assert_eq!(d.info, info, "bit {bit}");
@@ -754,7 +678,7 @@ mod tests {
         // at low confidence; all other bits at high confidence.
         let info = 0x555u16;
         let cw = hamming_15_11_encode(info);
-        let mut soft: [i8; 15] = codeword_u16_to_soft(cw, 127);
+        let mut soft: [i8; 15] = codeword_to_soft(u32::from(cw), 127);
         // Position 10 is info bit 0 (cw bit 4 is position 10 MSB-first:
         // N=15, bit index 4 corresponds to soft[15-1-4] = soft[10]).
         soft[10] = -soft[10].signum() * 3;
@@ -784,10 +708,10 @@ mod tests {
         );
         // Descending, and exactly the nonzero non-unit nibbles: the property
         // the order has to satisfy, stated independently of the literal above.
-        let mut seen: Vec<u8> = HAMMING_15_11_PARITY.to_vec();
+        let mut seen = HAMMING_15_11_PARITY.to_vec();
         assert!(seen.windows(2).all(|w| w[0] > w[1]), "must be descending");
         seen.sort_unstable();
-        let expect: Vec<u8> = (1u8..16).filter(|n| n.count_ones() > 1).collect();
+        let expect: Vec<u16> = (1u16..16).filter(|n| n.count_ones() > 1).collect();
         assert_eq!(seen, expect);
     }
 }
