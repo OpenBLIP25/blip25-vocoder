@@ -3,7 +3,9 @@
 use crate::engine::encode::pack::{pack_frame, FrameCtx, PackTables};
 use crate::engine::encode::slot::{SinkCall, SlotContext, SlotCtx};
 use crate::engine::encode::state::{
-    CFG, ENC_STATE_WORDS, EXP0, PBLK, SEQ, SEQ_W, SPEC, TONE_TRK, TONE_TRK_W, TRK, TRK_W,
+    ENC_STATE_WORDS, S_ACTIVE_MASK, S_ALLOC, S_BANDS, S_BAND_MAGS, S_ENERGIES, S_ENERGY_EXP,
+    S_ENVELOPE, S_PITCH_CAND, S_PITCH_ERR, S_PITCH_TARGET, S_PREV_PARAMS, S_SPEC, S_SPEC_EXP,
+    S_TONE_SEQ, S_TONE_SEQ_WORDS, S_TONE_TRK, S_TONE_TRK_WORDS, S_TRACKERS, S_TRACKERS_WORDS,
 };
 use crate::engine::fixed::{high16, read_i32, shift32, up16, write_i32};
 use crate::engine::math::log2_at_q;
@@ -129,7 +131,7 @@ pub(crate) fn frame_tail(
     tbl: &PackTables<'_>,
 ) -> (u16, [Option<SinkCall>; 2]) {
     // 1a. IMBE has no background-noise frame.
-    let flags = if st[CFG] == 0 {
+    let flags = if st[S_ALLOC] == 0 {
         flags & 0xffff_f7ff
     } else {
         flags
@@ -138,14 +140,14 @@ pub(crate) fn frame_tail(
     // 1b. the activity timer. Its `eax` is both a bit of the disposition and
     // the gate below, so the condition is formed here as well as inside the
     // call.
-    let sel = get_word1(&st[CFG..]);
-    let trk_flags = st[TRK + 0x44 / 2];
+    let sel = get_word1(&st[S_ALLOC..]);
+    let trk_flags = st[S_ACTIVE_MASK];
     let hit =
         3i32.wrapping_shl(((sel as u16 as u32).wrapping_add(2)) & 0x1f) & (trk_flags as i32) != 0;
     {
-        let mut timer = read_i32(st, TRK + 0x40 / 2);
+        let mut timer = read_i32(st, S_TRACKERS + 0x40 / 2);
         rearm_timer(trk_flags, sel as i8, &mut timer);
-        write_i32(st, TRK + 0x40 / 2, timer);
+        write_i32(st, S_TRACKERS + 0x40 / 2, timer);
     }
     let mut code: u16 = if hit { disposition::REARMED } else { 0 };
 
@@ -160,7 +162,7 @@ pub(crate) fn frame_tail(
         &mut unit,
         &mut peaks,
         flags,
-        &mut st[TONE_TRK..TONE_TRK + TONE_TRK_W],
+        &mut st[S_TONE_TRK..S_TONE_TRK + S_TONE_TRK_WORDS],
     );
 
     if tone {
@@ -170,7 +172,10 @@ pub(crate) fn frame_tail(
         vec_add_scalar(&mut peaks, &src, gain, 2);
     } else if code == 0 && (flags & 0x800) != 0 {
         class = 2;
-        code = band_level_floor(&mut template, &mut st[TRK..TRK + TRK_W]) as u16;
+        code = band_level_floor(
+            &mut template,
+            &mut st[S_TRACKERS..S_TRACKERS + S_TRACKERS_WORDS],
+        ) as u16;
         let src = template;
         vec_add_scalar(&mut template, &src, gain, 0x10);
     } else {
@@ -183,7 +188,11 @@ pub(crate) fn frame_tail(
 
     // 3. the signalling sequence tracker may rewrite the tag.
     {
-        tone_seq_track(&mut unit, &mut st[SEQ..SEQ + SEQ_W], 1);
+        tone_seq_track(
+            &mut unit,
+            &mut st[S_TONE_SEQ..S_TONE_SEQ + S_TONE_SEQ_WORDS],
+            1,
+        );
     }
 
     // 4. the packer. The context's pointer slots become value views over a
@@ -198,23 +207,23 @@ pub(crate) fn frame_tail(
     // — `cfg` was copied back last and therefore won — and here they are simply
     // adjacent, which is the same thing as long as the packer never reaches
     // past `S+0x138a` through `pblk`.
-    let (snap, tail) = st[..ENC_STATE_WORDS].split_at_mut(PBLK);
-    let (pblk, cfg) = tail.split_at_mut(CFG - PBLK);
+    let (snap, tail) = st[..ENC_STATE_WORDS].split_at_mut(S_PREV_PARAMS);
+    let (pblk, cfg) = tail.split_at_mut(S_ALLOC - S_PREV_PARAMS);
     let ctx = FrameCtx {
         slot: SlotCtx {
-            bands: &snap[0x64e / 2..],
-            mags: &snap[0x69e / 2..],
-            pitch_cand: &snap[0x63a / 2..0x644 / 2],
-            pitch_err: &snap[0x644 / 2..0x64e / 2],
-            pitch_target: snap[0x630 / 2],
-            energies: &snap[0x710 / 2..],
-            energy_exp: &snap[0x740 / 2..],
-            active_mask: snap[0x97c / 2] as i32,
+            bands: &snap[S_BANDS..],
+            mags: &snap[S_BAND_MAGS..],
+            pitch_cand: &snap[S_PITCH_CAND..S_PITCH_ERR],
+            pitch_err: &snap[S_PITCH_ERR..S_BANDS],
+            pitch_target: snap[S_PITCH_TARGET],
+            energies: &snap[S_ENERGIES..],
+            energy_exp: &snap[S_ENERGY_EXP..],
+            active_mask: snap[S_ACTIVE_MASK] as i32,
         },
         amp: SlotContext {
             sink_a: bases.state.wrapping_add(0x746),
             sink_b: bases.state.wrapping_add(0x926),
-            sink_arg0: snap[0x97c / 2] as u16,
+            sink_arg0: snap[S_ACTIVE_MASK] as u16,
             sink_enable: ((flags >> 6) & 1) as i16,
             sink_c: bases.state.wrapping_add(0xa2e),
             sink_d: bases.state.wrapping_add(0x122e),
@@ -222,9 +231,9 @@ pub(crate) fn frame_tail(
             level_bias,
             sink_arg9: p4 as u16,
         },
-        env: &snap[0x6f8 / 2..],
-        spec: &snap[SPEC..],
-        exps: &snap[EXP0..],
+        env: &snap[S_ENVELOPE..],
+        spec: &snap[S_SPEC..],
+        exps: &snap[S_SPEC_EXP..],
     };
 
     let sinks = pack_frame(

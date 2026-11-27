@@ -1,7 +1,7 @@
 //! Per-slot analysis for the packer: band weights and levels for one
 //! half-frame, and the harmonic log magnitudes the amplitude coder quantises.
 use crate::engine::encode::pitch::pitch_select;
-use crate::engine::encode::state::{EXP0, ROW_W, SPEC};
+use crate::engine::encode::state::{SPEC_ROW_WORDS, S_SPEC, S_SPEC_EXP};
 use crate::engine::fixed::{high16, mul_q15, norm64, read_i32, sar64, shl64, shl_sat, up16};
 use crate::engine::math::{log2_at_q, log2_q};
 use crate::engine::quant::harmonic_dft;
@@ -474,7 +474,14 @@ fn slot_harmonic_levels(
     slot: i16,
 ) {
     let si = slot as i32 as usize;
-    harmonic_log_mags(out, step, n as u16, &spec[si * ROW_W..], exps[si], offset);
+    harmonic_log_mags(
+        out,
+        step,
+        n as u16,
+        &spec[si * SPEC_ROW_WORDS..],
+        exps[si],
+        offset,
+    );
     bias_clamp(out, n);
     if flags & 1 != 0 {
         smooth_peak(out, &mut state[0x40], step);
@@ -700,6 +707,6 @@ pub(crate) fn spectrum_harmonic_log_mags(
     n: i16,
     offset: i16,
 ) {
-    harmonic_log_mags(out, step, n as u16, &st[SPEC..], st[EXP0], offset);
+    harmonic_log_mags(out, step, n as u16, &st[S_SPEC..], st[S_SPEC_EXP], offset);
     bias_clamp(out, n);
 }

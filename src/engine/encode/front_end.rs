@@ -3,8 +3,9 @@
 use crate::engine::encode::envelope::spectral_envelope_frame;
 use crate::engine::encode::filterbank::subband_filterbank;
 use crate::engine::encode::state::{
-    sp, EXP0, RING, RING_ANALYSIS, RING_W, ROW_W, SPEC, SPEC_ROW1, SPEC_ROW2, SPEC_W, SUB, SUB_W,
-    TONE_ENABLE, TONE_TRK, TONE_TRK_W, TRK, TRK_W,
+    sp, RING_ANALYSIS, SPEC_ROW_WORDS, S_RING, S_RING_WORDS, S_SPEC, S_SPEC_EXP, S_SPEC_ROW1,
+    S_SPEC_ROW2, S_SPEC_WORDS, S_SUBBAND, S_SUBBAND_WORDS, S_TONE_ENABLE, S_TONE_TRK,
+    S_TONE_TRK_WORDS, S_TRACKERS, S_TRACKERS_WORDS,
 };
 use crate::engine::encode::subband::subband_analysis_step;
 use crate::engine::encode::tone::{tone_class_half_frame, ToneTables, TONE_BANDS};
@@ -99,12 +100,12 @@ pub(crate) fn front_end(
     // count is signed, so a `nsamp` past the ring length copies nothing.
     let keep = (0x17fu16.wrapping_sub(nsamp as u16)) as i16;
     if keep > 0 {
-        let src = RING + (nsamp as usize);
-        st.copy_within(src..src + keep as usize, RING);
+        let src = S_RING + (nsamp as usize);
+        st.copy_within(src..src + keep as usize, S_RING);
     }
 
     // 1b. the new audio, filtered unless bit 0x100 says otherwise.
-    let at = RING + keep as usize;
+    let at = S_RING + keep as usize;
     if flags & 0x100 != 0 {
         if nsamp > 0 {
             st[at..at + nsamp as usize].copy_from_slice(&pcm[..nsamp as usize]);
@@ -124,10 +125,10 @@ pub(crate) fn front_end(
     }
 
     // 2. age the spectrum shift register, oldest row first.
-    st.copy_within(SPEC_ROW1..SPEC_ROW1 + ROW_W, SPEC_ROW2);
-    st[EXP0 + 2] = st[EXP0 + 1];
-    st.copy_within(SPEC..SPEC + ROW_W, SPEC_ROW1);
-    st[EXP0 + 1] = st[EXP0];
+    st.copy_within(S_SPEC_ROW1..S_SPEC_ROW1 + SPEC_ROW_WORDS, S_SPEC_ROW2);
+    st[S_SPEC_EXP + 2] = st[S_SPEC_EXP + 1];
+    st.copy_within(S_SPEC..S_SPEC + SPEC_ROW_WORDS, S_SPEC_ROW1);
+    st[S_SPEC_EXP + 1] = st[S_SPEC_EXP];
 
     // 3. the primary 199-tap Hamming analysis into the newest row.
     let mut work = [0i16; 258];
@@ -135,7 +136,7 @@ pub(crate) fn front_end(
         let mut mag = [0i32; 0x81];
         let e = analysis_fft(
             Some(&mut mag),
-            &st[RING + RING_ANALYSIS..RING + RING_ANALYSIS + 199],
+            &st[S_RING + RING_ANALYSIS..S_RING + RING_ANALYSIS + 199],
             t.hamming,
             -7,
             199,
@@ -145,9 +146,9 @@ pub(crate) fn front_end(
             1,
         );
         for (i, v) in mag.iter().enumerate() {
-            write_i32(st, SPEC + 2 * i, *v);
+            write_i32(st, S_SPEC + 2 * i, *v);
         }
-        st[EXP0] = e;
+        st[S_SPEC_EXP] = e;
     }
 
     // Stages 4 and 5a work directly on the state block, exactly as the original
@@ -155,14 +156,18 @@ pub(crate) fn front_end(
     // *adjacent* windows (`0x18 + 0x490 == 0x938`, `0x938 + 0x10c == 0xb50`),
     // so one `split_at_mut` chain hands out all three with their original
     // lengths, and the analysis ring sits above all of them.
-    const _: () = assert!(SPEC + SPEC_W == TRK && TRK + TRK_W == SUB && SUB + SUB_W <= RING);
+    const _: () = assert!(
+        S_SPEC + S_SPEC_WORDS == S_TRACKERS
+            && S_TRACKERS + S_TRACKERS_WORDS == S_SUBBAND
+            && S_SUBBAND + S_SUBBAND_WORDS <= S_RING
+    );
     {
-        let (lo, hi) = st.split_at_mut(RING);
-        let ring = &hi[..RING_W];
-        let (_, rest) = lo.split_at_mut(SPEC);
-        let (sp, rest) = rest.split_at_mut(SPEC_W);
-        let (trk, rest) = rest.split_at_mut(TRK_W);
-        let sub = &mut rest[..SUB_W];
+        let (lo, hi) = st.split_at_mut(S_RING);
+        let ring = &hi[..S_RING_WORDS];
+        let (_, rest) = lo.split_at_mut(S_SPEC);
+        let (sp, rest) = rest.split_at_mut(S_SPEC_WORDS);
+        let (trk, rest) = rest.split_at_mut(S_TRACKERS_WORDS);
+        let sub = &mut rest[..S_SUBBAND_WORDS];
 
         // 4. sub-band front end, and once per frame the pitch / voicing
         //    decision.
@@ -192,12 +197,12 @@ pub(crate) fn front_end(
     {
         let mut energy = [0i32; 0x81];
         for (i, d) in energy.iter_mut().enumerate() {
-            *d = read_i32(st, SPEC + 2 * i);
+            *d = read_i32(st, S_SPEC + 2 * i);
         }
-        let exp = st[EXP0];
-        let enable = st[TONE_ENABLE];
-        let mut tone = [0i16; TONE_TRK_W];
-        tone.copy_from_slice(&st[TONE_TRK..TONE_TRK + TONE_TRK_W]);
+        let exp = st[S_SPEC_EXP];
+        let enable = st[S_TONE_ENABLE];
+        let mut tone = [0i16; S_TONE_TRK_WORDS];
+        tone.copy_from_slice(&st[S_TONE_TRK..S_TONE_TRK + S_TONE_TRK_WORDS]);
         tone_class_half_frame(
             &mut tone,
             &energy,
@@ -208,7 +213,7 @@ pub(crate) fn front_end(
             &t.tone,
             &TONE_BANDS,
         );
-        st[TONE_TRK..TONE_TRK + TONE_TRK_W].copy_from_slice(&tone);
+        st[S_TONE_TRK..S_TONE_TRK + S_TONE_TRK_WORDS].copy_from_slice(&tone);
     }
 }
 

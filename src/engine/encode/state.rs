@@ -1,73 +1,113 @@
 //! Word offsets into the encoder state block.
+//!
+//! Like the decoder's, the encoder state is one flat `[i16]` whose layout is
+//! fixed by the reference encoder. Sub-blocks overlap — several stages are
+//! handed windows that run into their neighbours — and 32-bit fields are
+//! stored as word pairs, so it is addressed through these constants rather
+//! than a typed struct. Each doc gives the reference byte offset from the
+//! state base; the constants are in words.
 
-/// The number of words the encoder state block occupies.
+/// Words the encoder state block occupies.
 pub(crate) const ENC_STATE_WORDS: usize = 0xb80;
 
-/// `S+0x018` — the magnitude-squared spectrum block, through to the newest
-/// filter-bank exponent pair at `S+0x92e`. This is what `0x1030e020` and
-/// `0x1030f710` are both given.
-pub(crate) const SPEC: usize = 0x18 / 2;
+/// `+0x018` — the magnitude-squared spectrum block: three rows of
+/// [`SPEC_ROW_WORDS`], newest first, and everything after them through to
+/// the newest filter-bank exponent pair at `+0x92e`. The analysis stages are
+/// handed this whole window; [`sp`] names the offsets inside it.
+pub(crate) const S_SPEC: usize = 0x18 / 2;
 
-pub(crate) const SPEC_W: usize = 0x490;
+/// Words in the [`S_SPEC`] window.
+pub(crate) const S_SPEC_WORDS: usize = 0x490;
 
-/// `S+0x21c`, `S+0x420` — the two older spectrum rows.
-pub(crate) const SPEC_ROW1: usize = 0x21c / 2;
+/// `+0x21c` — the previous spectrum row.
+pub(crate) const S_SPEC_ROW1: usize = 0x21c / 2;
 
-pub(crate) const SPEC_ROW2: usize = 0x420 / 2;
+/// `+0x420` — the oldest spectrum row.
+pub(crate) const S_SPEC_ROW2: usize = 0x420 / 2;
 
-/// `0x102` words — 129 `i32` bins — per row.
-pub(crate) const ROW_W: usize = 0x102;
+/// Words per spectrum row: 129 `i32` bins.
+pub(crate) const SPEC_ROW_WORDS: usize = 0x102;
 
-/// `S+0x624` — the newest row's block exponent; `+0x626`, `+0x628` the others.
-pub(crate) const EXP0: usize = 0x624 / 2;
+/// `+0x624` — the newest row's block exponent; the two older rows' follow
+/// at `+0x626` and `+0x628`.
+pub(crate) const S_SPEC_EXP: usize = 0x624 / 2;
 
-/// `S+0x63a` — the packer's per-slot analysis vectors; the follower reads one
-/// word out of them (`ctrl[5]`, i.e. `S+0x644`) as a confidence gate.
-pub(crate) const FOLLOW_CTRL: usize = 0x63a / 2;
+/// `+0x630` — the pitch the packer steers its candidate choice towards.
+pub(crate) const S_PITCH_TARGET: usize = 0x630 / 2;
 
-/// `S+0x938` — the level and noise trackers.
-pub(crate) const TRK: usize = 0x938 / 2;
+/// `+0x63a` — the five pitch candidates, one per analysis slot. The AGC
+/// follower reads the sixth word from here (`+0x644`, the first pitch error)
+/// as a confidence gate.
+pub(crate) const S_PITCH_CAND: usize = 0x63a / 2;
 
-/// `S+0x938` — the level / noise tracker block the AGC follower measures.
-pub(crate) const LEVEL: usize = 0x938 / 2;
+/// `+0x644` — the five pitch-candidate errors.
+pub(crate) const S_PITCH_ERR: usize = 0x644 / 2;
 
-pub(crate) const TRK_W: usize = 0x10c;
+/// `+0x64e` — per-slot band voicing levels.
+pub(crate) const S_BANDS: usize = 0x64e / 2;
 
-/// `S+0xab8` — the tone classifier's enable word (tracker byte `+0x180`).
-pub(crate) const TONE_ENABLE: usize = 0xab8 / 2;
+/// `+0x69e` — per-slot band magnitudes.
+pub(crate) const S_BAND_MAGS: usize = 0x69e / 2;
 
-/// `S+0xabc` — the previous frame's parameter block.
-pub(crate) const PBLK: usize = 0xabc / 2;
+/// `+0x6f8` — the spectral-envelope tracker.
+pub(crate) const S_ENVELOPE: usize = 0x6f8 / 2;
 
-/// `S+0xb50` — the sub-band analysis sub-state.
-pub(crate) const SUB: usize = 0xb50 / 2;
+/// `+0x710` — per-slot band energies.
+pub(crate) const S_ENERGIES: usize = 0x710 / 2;
 
-pub(crate) const SUB_W: usize = 0x370;
+/// `+0x740` — block exponents of [`S_ENERGIES`].
+pub(crate) const S_ENERGY_EXP: usize = 0x740 / 2;
 
-/// `S+0x1370` — the signalling / tone tracker.
-pub(crate) const TONE_TRK: usize = 0x1370 / 2;
+/// `+0x938` — the level and noise trackers. The AGC follower measures this
+/// block too.
+pub(crate) const S_TRACKERS: usize = 0x938 / 2;
 
-pub(crate) const TONE_TRK_W: usize = 0x20;
+/// Words in the [`S_TRACKERS`] block.
+pub(crate) const S_TRACKERS_WORDS: usize = 0x10c;
 
-/// `S+0x138a` — the bit-allocation vector.
-pub(crate) const CFG: usize = 0x138a / 2;
+/// `+0x97c` — the trackers' per-slot activity mask (tracker byte `+0x44`).
+pub(crate) const S_ACTIVE_MASK: usize = 0x97c / 2;
 
-/// `S+0x13a4` — the 383-word analysis history ring.
-pub(crate) const RING: usize = 0x13a4 / 2;
+/// `+0xab8` — the tone classifier's enable word (tracker byte `+0x180`).
+pub(crate) const S_TONE_ENABLE: usize = 0xab8 / 2;
 
-pub(crate) const RING_W: usize = 0x17f;
+/// `+0xabc` — the previous frame's parameter block.
+pub(crate) const S_PREV_PARAMS: usize = 0xabc / 2;
 
-/// `S+0x13dc` — where the 199-tap Hamming analysis starts inside the ring,
-/// i.e. 28 words in.
+/// `+0xb50` — the sub-band analysis state.
+pub(crate) const S_SUBBAND: usize = 0xb50 / 2;
+
+/// Words in the [`S_SUBBAND`] block.
+pub(crate) const S_SUBBAND_WORDS: usize = 0x370;
+
+/// `+0x1370` — the signalling-tone tracker; [`trk`] names the offsets
+/// inside it.
+pub(crate) const S_TONE_TRK: usize = 0x1370 / 2;
+
+/// Words in the [`S_TONE_TRK`] block.
+pub(crate) const S_TONE_TRK_WORDS: usize = 0x20;
+
+/// `+0x138a` — the bit-allocation descriptor.
+pub(crate) const S_ALLOC: usize = 0x138a / 2;
+
+/// `+0x13a4` — the 383-word analysis history ring.
+pub(crate) const S_RING: usize = 0x13a4 / 2;
+
+/// Words in the [`S_RING`] block.
+pub(crate) const S_RING_WORDS: usize = 0x17f;
+
+/// Where the 199-tap Hamming analysis starts inside the ring: 28 words in,
+/// i.e. `+0x13dc`.
 pub(crate) const RING_ANALYSIS: usize = 0x1c;
 
-/// `S+0x16a2` — the AGC follower's own 12-word parameter / state vector.
-pub(crate) const AGC: usize = 0x16a2 / 2;
+/// `+0x16a2` — the AGC follower's 12-word parameter and state vector.
+pub(crate) const S_AGC: usize = 0x16a2 / 2;
 
-/// `S+0x16ba` — the 17-symbol signalling sequence tracker.
-pub(crate) const SEQ: usize = 0x16ba / 2;
+/// `+0x16ba` — the 17-symbol signalling-sequence tracker.
+pub(crate) const S_TONE_SEQ: usize = 0x16ba / 2;
 
-pub(crate) const SEQ_W: usize = 0x12;
+/// Words in the [`S_TONE_SEQ`] block.
+pub(crate) const S_TONE_SEQ_WORDS: usize = 0x12;
 
 /// Word offsets inside the spectral block the caller passes as `S + 0x18`.
 pub(crate) mod sp {
@@ -102,6 +142,10 @@ pub(crate) mod sp {
 
 /// Word offsets inside the tone tracker (`state + 0x1370`).
 pub(crate) mod trk {
+    /// Byte `+0x02` — the cached band level for [`RATE`], seeded at reset.
+    pub const LEVEL: usize = 1;
+    /// Byte `+0x04` — the cached channel-unit length, seeded to `0x20`.
+    pub const RATE: usize = 2;
     /// Byte `+0x06` — the hold budget: how many further half-frames may repeat
     /// the latched class.
     pub const HOLD: usize = 3;

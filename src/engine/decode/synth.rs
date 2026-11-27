@@ -6,8 +6,8 @@ use crate::engine::decode::enhance::{
 };
 use crate::engine::decode::noise::synthesise_noise_subframe;
 use crate::engine::decode::state::{
-    S_BYPASS, S_LEVEL, S_NOISE, S_PITCH_MSG, S_PREV_AL5B1, S_RESON, S_SHAPE_EXP, S_SHAPE_LEVEL,
-    S_SLOPE, S_TONE, S_VOICED,
+    S_ALLOC, S_GIVEUP_PARAMS, S_HISTORY, S_HOLD_PARAMS, S_LEVEL, S_NOISE, S_RESON, S_SHAPE_EXP,
+    S_SHAPE_MANT, S_SLOPE, S_VOICED,
 };
 use crate::engine::decode::tone::{retune_from_pitch_msg, tone_frame_fixup};
 use crate::engine::decode::voiced::synthesise_voiced_subframe;
@@ -91,7 +91,7 @@ pub(crate) fn dec_synth_subframe(
     cos_tbl: &[i16],
     sqrt_tbl: &[i16],
 ) {
-    if state[S_BYPASS] as u16 & 1 == 0 {
+    if state[S_HISTORY] as u16 & 1 == 0 {
         if params[0] == 1 {
             spectral_slope(&mut state[S_SLOPE..], &params[8..], params[2], hilbert);
         } else {
@@ -112,7 +112,7 @@ pub(crate) fn dec_synth_subframe(
             shape_spectrum_by_voicing(
                 &mut phead[8..],
                 &mut ptail[0],
-                &mut shead[S_SHAPE_LEVEL],
+                &mut shead[S_SHAPE_MANT],
                 &mut stail[0],
                 omega,
                 count,
@@ -121,7 +121,7 @@ pub(crate) fn dec_synth_subframe(
         }
 
         if params[0] == 2 {
-            copy_params_reset_phase(&mut state[S_TONE..], params);
+            copy_params_reset_phase(&mut state[S_GIVEUP_PARAMS..], params);
         }
     }
 
@@ -140,8 +140,8 @@ pub(crate) fn dec_synth_subframe(
         }
         weight_harmonics_by_freq_sq(params, state[S_LEVEL]);
         refine_mags(params);
-    } else if state[S_PITCH_MSG] == 1 {
-        let (msg_lo, msg_hi) = state.split_at(S_PREV_AL5B1);
+    } else if state[S_ALLOC] == 1 {
+        let (msg_lo, msg_hi) = state.split_at(S_HOLD_PARAMS);
         let _ = msg_lo;
         retune_from_pitch_msg(params, &mut tags, msg_hi);
     } else {
@@ -164,7 +164,7 @@ pub(crate) fn dec_synth_subframe(
     );
 
     {
-        let (lo, hi) = state.split_at_mut(S_PREV_AL5B1);
+        let (lo, hi) = state.split_at_mut(S_HOLD_PARAMS);
         synthesise_voiced_subframe(
             &mut acc,
             n,
@@ -193,7 +193,7 @@ pub(crate) fn dec_synth_subframe(
 
     params[0x40] = 0;
     params[0x41] = 0;
-    copy_params_reset_phase(&mut state[S_PREV_AL5B1..], params);
+    copy_params_reset_phase(&mut state[S_HOLD_PARAMS..], params);
 }
 
 fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {

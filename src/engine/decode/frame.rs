@@ -1,8 +1,8 @@
 //! Frame disposition: decode the payload, or decide what to synthesise
 //! instead when it cannot be used (repeat, fade, mute, signalling tone).
 use crate::engine::decode::state::{
-    CTRL_WORDS, FRAME_COUNTER_WORD, S_ALLOC, S_CLEARED, S_CTRL, S_CTRL_FLAGS, S_EXP, S_MANT,
-    S_PREV_AL8B1, S_STATUS_AL8B1, S_TEMPLATE_GIVEUP, S_TEMPLATE_HOLD, S_TONE_LEVEL, S_TONE_RATE,
+    CTRL_WORDS, PREV_FRAME_COUNTER, S_ALLOC, S_CLEARED, S_CTRL, S_CTRL_FLAGS, S_GIVEUP_PARAMS,
+    S_HISTORY, S_HOLD_PARAMS, S_PREV_PARAMS, S_SHAPE_EXP, S_SHAPE_MANT, S_TONE_LEVEL, S_TONE_RATE,
     S_TONE_SEQ,
 };
 use crate::engine::decode::unpack::{decode_frame_ambe, decode_frame_imbe};
@@ -156,7 +156,7 @@ pub(crate) fn decode_frame_params(
 ) -> i16 {
     // 1. flags, and the status shift register.
     let flags = flags | state[S_CTRL_FLAGS] as u16;
-    state[S_STATUS_AL8B1] = state[S_STATUS_AL8B1].wrapping_mul(2);
+    state[S_HISTORY] = state[S_HISTORY].wrapping_mul(2);
 
     // 2. decode, unless a disposition was forced.
     // The decoder's status splits on bit 3: set is an immediate give-up,
@@ -166,14 +166,14 @@ pub(crate) fn decode_frame_params(
     if flags & 0xc == 0 {
         let mut alloc = [0i16; 13];
         alloc.copy_from_slice(&state[S_ALLOC..S_ALLOC + 13]);
-        let mant = state[S_MANT];
-        let exp = state[S_EXP];
+        let mant = state[S_SHAPE_MANT];
+        let exp = state[S_SHAPE_EXP];
         let status = {
             let (head, tail) = state.split_at_mut(S_CTRL);
             decode_frame(
                 cur,
                 synth,
-                &mut head[S_PREV_AL8B1..],
+                &mut head[S_PREV_PARAMS..],
                 bits,
                 rate,
                 voffs,
@@ -226,11 +226,11 @@ pub(crate) fn decode_frame_params(
 
     // 4. disposition.
     let template = if flags & 8 != 0 {
-        S_TEMPLATE_GIVEUP
+        S_GIVEUP_PARAMS
     } else {
         if flags & 4 == 0 {
             if hard_fail {
-                state_copy(cur, synth, state, S_TEMPLATE_GIVEUP);
+                state_copy(cur, synth, state, S_GIVEUP_PARAMS);
                 return finish_undecoded(state);
             }
             if !soft_fail {
@@ -251,10 +251,10 @@ pub(crate) fn decode_frame_params(
         }
         // The low byte of the status register: three consecutive undecoded
         // frames.
-        if state[S_STATUS_AL8B1] as u16 as u8 & 0xe == 0xe {
-            S_TEMPLATE_GIVEUP
+        if state[S_HISTORY] as u16 as u8 & 0xe == 0xe {
+            S_GIVEUP_PARAMS
         } else {
-            S_TEMPLATE_HOLD
+            S_HOLD_PARAMS
         }
     };
 
@@ -267,25 +267,25 @@ pub(crate) fn decode_frame_params(
 fn state_copy(cur: &mut [i16], synth: &mut [i16], state: &mut [i16], at: usize) {
     copy_params_reset_phase(cur, &state[at..]);
     copy_params_reset_phase(synth, cur);
-    state[S_STATUS_AL8B1] |= 1;
+    state[S_HISTORY] |= 1;
 }
 
 /// Tail of the two exits that produced usable parameters.
 fn finish_decoded(state: &mut [i16], ret: i16) -> i16 {
     state[S_CLEARED] = 0;
-    bump_frame_counter(&mut state[S_PREV_AL8B1..]);
+    bump_frame_counter(&mut state[S_PREV_PARAMS..]);
     ret
 }
 
 /// Tail of the exit that filled `cur` from a template.
 fn finish_undecoded(state: &mut [i16]) -> i16 {
-    bump_frame_counter(&mut state[S_PREV_AL8B1..]);
+    bump_frame_counter(&mut state[S_PREV_PARAMS..]);
     R_REPEAT
 }
 
 #[inline(never)]
 fn bump_frame_counter(state: &mut [i16]) {
-    let c = &mut state[FRAME_COUNTER_WORD];
+    let c = &mut state[PREV_FRAME_COUNTER];
     if *c < 100 {
         *c += 1;
     }

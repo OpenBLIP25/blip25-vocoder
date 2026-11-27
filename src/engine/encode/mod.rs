@@ -22,7 +22,9 @@ use crate::engine::encode::frame::{frame_tail, Bases};
 use crate::engine::encode::front_end::{front_end, FrontEndTables};
 use crate::engine::encode::pack::PackTables;
 use crate::engine::encode::slot::SinkCall;
-use crate::engine::encode::state::{AGC, ENC_STATE_WORDS, FOLLOW_CTRL, LEVEL};
+use crate::engine::encode::state::{
+    trk, ENC_STATE_WORDS, S_AGC, S_PITCH_CAND, S_TONE_TRK, S_TRACKERS,
+};
 use crate::engine::fixed::{high16, write_i32};
 use crate::engine::params::gain_for_rate;
 use crate::engine::vector::fill16;
@@ -113,12 +115,12 @@ pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
         write_i32(st, 0x4c2, 0x012c_0000);
         st[0x917] = 0x2000;
 
-        st[0x9ba] = 0x20;
-        gain_for_rate(&mut st[0x9b9], 0x20, -10);
-        st[0x9b8] = 0;
-        write_i32(st, 0x9bf, 0xb001_b001u32 as i32);
-        write_i32(st, 0x9c1, 0xb001_b001u32 as i32);
-        write_i32(st, 0x9c3, 0xb001_b001u32 as i32);
+        st[S_TONE_TRK + trk::RATE] = 0x20;
+        gain_for_rate(&mut st[S_TONE_TRK + trk::LEVEL], 0x20, -10);
+        st[S_TONE_TRK] = 0;
+        write_i32(st, S_TONE_TRK + trk::AMPS, 0xb001_b001u32 as i32);
+        write_i32(st, S_TONE_TRK + trk::AMPS + 2, 0xb001_b001u32 as i32);
+        write_i32(st, S_TONE_TRK + trk::AMPS + 4, 0xb001_b001u32 as i32);
 
         set_agc_defaults(st, -22, 20, -10);
     }
@@ -161,7 +163,7 @@ fn set_agc_params(
     q8_9: i16,
     q8_10: i16,
 ) {
-    const W: usize = 0x16a2 / 2;
+    const W: usize = S_AGC;
     let v = level.wrapping_add(4).wrapping_mul(0x100);
     st[W] = v;
     st[W + 1] = v;
@@ -264,8 +266,8 @@ pub(crate) fn enc_frame(
         // Three disjoint windows of the one state block: the follower reads
         // the trackers at S+0x938 and one gate word out of S+0x63a, and
         // updates its own vector at S+0x16a2.
-        let (head, tail) = st.split_at_mut(AGC);
-        let g = level_follow_gain(&head[LEVEL..], &head[FOLLOW_CTRL..], tail) as i32;
+        let (head, tail) = st.split_at_mut(S_AGC);
+        let g = level_follow_gain(&head[S_TRACKERS..], &head[S_PITCH_CAND..], tail) as i32;
         // `cwde ; imul eax,eax,0x1542c ; sar eax,0x10 ; movzx eax,ax`
         (g.wrapping_mul(GAIN_SCALE) >> 16) as i16
     };

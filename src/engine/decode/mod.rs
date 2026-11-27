@@ -16,7 +16,10 @@ pub(crate) mod voiced;
 pub(crate) mod voicing;
 use crate::engine::bitpack::init_bit_alloc_and_agc;
 use crate::engine::decode::frame::{decode_frame_params, FrameTables};
-use crate::engine::decode::state::{S_FRAME_PARAMS, S_NOMINAL_N};
+use crate::engine::decode::state::{
+    S_ALLOC, S_CTRL, S_FRAME_PARAMS, S_GIVEUP_PARAMS, S_HOLD_PARAMS, S_LEVEL, S_NOISE, S_NOMINAL_N,
+    S_PREV_PARAMS, S_SHAPE_EXP, S_TONE_LEVEL, S_TONE_RATE,
+};
 use crate::engine::decode::synth::dec_synth_subframe;
 use crate::engine::fixed::rand_step;
 use crate::engine::params::{frame_size_class, gain_for_rate, PARAM_WORDS};
@@ -49,7 +52,7 @@ pub(crate) struct DecTables<'a> {
 /// 4. Store the frame-type code `0x20` at `+0x79c` and derive its starting gain
 ///    into `+0x79e` with [`gain_for_rate`] at −10 dB.
 /// 5. Reset the two adaptive-level trackers at `+0x470` and `+0x4f8`
-///    ([`init_level_tracker`]).
+///    ([`init_param_block`]).
 /// 6. Prime the 0x54-word unvoiced-excitation ring at `+0x64a` by running the
 ///    LCG at `+0x648` ([`rand_step`]) 84 times. The seed word itself was just
 ///    zeroed, so the noise sequence is identical on every `dec_init` — that is
@@ -61,28 +64,28 @@ pub(crate) struct DecTables<'a> {
 /// callees; `0x400` words is the natural size).
 pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
     fill16(state, 0, 0x3f4);
-    state[0x7c2 / 2] = -0x1e;
-    state[0x7be / 2] = 0x1c94;
+    state[S_SHAPE_EXP] = -0x1e;
+    state[S_LEVEL] = 0x1c94;
     let _ = frame_size_class(0x20);
-    state[0x79c / 2] = 0x20;
+    state[S_TONE_RATE] = 0x20;
     {
         let mut g: i16 = 0;
         let _ = gain_for_rate(&mut g, 0x20, -10);
-        state[0x79e / 2] = g;
+        state[S_TONE_LEVEL] = g;
     }
-    init_level_tracker(&mut state[0x470 / 2..]);
-    init_level_tracker(&mut state[0x4f8 / 2..]);
+    init_param_block(&mut state[S_HOLD_PARAMS..]);
+    init_param_block(&mut state[S_GIVEUP_PARAMS..]);
 
     for i in 0..0x54usize {
-        let mut seed = state[0x648 / 2];
+        let mut seed = state[S_NOISE];
         rand_step(&mut seed);
-        state[0x648 / 2] = seed;
-        state[0x64a / 2 + i] = seed;
+        state[S_NOISE] = seed;
+        state[S_NOISE + 1 + i] = seed;
     }
 
-    let (lo, hi) = state.split_at_mut(0x7a0 / 2);
+    let (lo, hi) = state.split_at_mut(S_ALLOC);
     let alloc: &mut [i16; 13] = (&mut hi[..13]).try_into().unwrap();
-    let _ = init_bit_alloc_and_agc(mode, alloc, &mut lo[0x580 / 2..]);
+    let _ = init_bit_alloc_and_agc(mode, alloc, &mut lo[S_PREV_PARAMS..]);
 }
 
 /// `0x1030c920` — reset the 0x86-byte adaptive-level tracker to its power-on
@@ -94,7 +97,7 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
 /// words 0x40..0x41 a second cleared accumulator and word 0x42 an exponent of
 /// -18.
 #[inline(never)]
-fn init_level_tracker(s: &mut [i16]) {
+fn init_param_block(s: &mut [i16]) {
     s[0] = 2;
     s[6] = 0x4000;
     s[7] = 0;
@@ -117,7 +120,7 @@ fn init_level_tracker(s: &mut [i16]) {
 /// the effect is a flat 26-word copy. `state` is indexed in words from the DSP
 /// state base, so the destination is word `0x30a`.
 pub(crate) fn dec_ctrl(state: &mut [i16], ctrl: &[i16]) {
-    const D: usize = 0x614 / 2;
+    const D: usize = S_CTRL;
     copy16(&mut state[D..], &ctrl[..14], 14);
     state[D + 14] = ctrl[14];
     state[D + 15] = ctrl[15];

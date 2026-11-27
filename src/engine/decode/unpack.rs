@@ -7,7 +7,7 @@ use crate::engine::bitpack::{
 };
 use crate::engine::decode::conceal::{select_repeat_params, suppress_spectral_peaks};
 use crate::engine::decode::state::{
-    C_CFG, C_FRAMES, C_SUBMODE, C_THRESH, S_STATUS_AL6B1, S_TONE_HIST, S_TRACK,
+    C_CFG, C_ERROR_RATE, C_FRAMES, C_THRESH, PREV_STATUS, PREV_TONE_HIST, PREV_TRACK,
 };
 use crate::engine::decode::tone::{decode_tone_frame, detect_tone_frame};
 use crate::engine::decode::voicing::{
@@ -120,7 +120,7 @@ pub(crate) fn decode_frame_ambe(
     };
 
     if class <= 0 {
-        prev[S_TRACK] = -3;
+        prev[PREV_TRACK] = -3;
         return 4;
     }
 
@@ -187,18 +187,18 @@ pub(crate) fn decode_frame_ambe(
             coef_books,
             blob,
         );
-        suppress_spectral_peaks(cur, prev, ctrl[C_FRAMES], ctrl[C_SUBMODE]);
+        suppress_spectral_peaks(cur, prev, ctrl[C_FRAMES], ctrl[C_ERROR_RATE]);
     } else {
         let status = decode_tone_frame(cur, synth, bits, &mut pos, &alloc[..], blob);
         if status != 0 {
-            prev[S_TRACK] = -3;
+            prev[PREV_TRACK] = -3;
             return status;
         }
     }
 
     select_repeat_params(synth, cur, prev);
     copy_params_padded(prev, cur, 0);
-    prev[S_TRACK] = -3;
+    prev[PREV_TRACK] = -3;
     0
 }
 
@@ -295,12 +295,12 @@ pub(crate) fn decode_frame_imbe(
     // `copy16(prev+0x8c, prev+0x8e, 2)` — a two-word overlapping forward copy
     // that ages the tone-symbol history by one frame.
     {
-        let src = [prev[S_TONE_HIST + 1], prev[S_TONE_HIST + 2]];
-        copy16(&mut prev[S_TONE_HIST..], &src, 2);
+        let src = [prev[PREV_TONE_HIST + 1], prev[PREV_TONE_HIST + 2]];
+        copy16(&mut prev[PREV_TONE_HIST..], &src, 2);
     }
 
     if (coarse as i16) >= 0x34 {
-        prev[S_STATUS_AL6B1] = -1;
+        prev[PREV_STATUS] = -1;
         return 4;
     }
 
@@ -333,7 +333,7 @@ pub(crate) fn decode_frame_imbe(
     if triads > 8 {
         vnarrow >>= (triads as i32 - 8) as u32 & 0x1f;
     }
-    prev[S_STATUS_AL6B1] = ((pitch << 8) as i32).wrapping_add(vnarrow) as u16 as i16;
+    prev[PREV_STATUS] = ((pitch << 8) as i32).wrapping_add(vnarrow) as u16 as i16;
 
     let mut mask: u16 = vfield;
 
@@ -342,7 +342,7 @@ pub(crate) fn decode_frame_imbe(
     let idx: i32;
     let mut nb = triads;
     if vfield == 0 {
-        let track = prev[S_TRACK];
+        let track = prev[PREV_TRACK];
         let below = (pitch as u16).wrapping_sub(0x80);
         idx = if track > 0 || below > 0x37 {
             0x38
@@ -354,10 +354,10 @@ pub(crate) fn decode_frame_imbe(
             || ((pitch as u16 as i16) >= 0x80 && (pitch as u16 as i16) < 0xb8);
         if suspicious {
             if track > -3 {
-                prev[S_TRACK] = track.wrapping_sub(1);
+                prev[PREV_TRACK] = track.wrapping_sub(1);
             }
         } else if track < 10 {
-            prev[S_TRACK] = track.wrapping_add(1);
+            prev[PREV_TRACK] = track.wrapping_add(1);
         }
     } else if triads > 8 {
         let folded = map_voicing_bits(vfield as i16, triads as i32, cur[P_L]);
@@ -417,12 +417,12 @@ pub(crate) fn decode_frame_imbe(
         exp,
     );
 
-    suppress_spectral_peaks(cur, prev, ctrl[C_FRAMES], ctrl[C_SUBMODE]);
+    suppress_spectral_peaks(cur, prev, ctrl[C_FRAMES], ctrl[C_ERROR_RATE]);
 
     {
         let prev_code = prev[P_TAG];
         let mut hist = [0i16; 3];
-        hist.copy_from_slice(&prev[S_TONE_HIST..S_TONE_HIST + 3]);
+        hist.copy_from_slice(&prev[PREV_TONE_HIST..PREV_TONE_HIST + 3]);
         detect_tone_frame(cur, prev_code, &hist, blob, codewords);
     }
 

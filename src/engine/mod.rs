@@ -59,6 +59,7 @@ mod golden;
 mod stack;
 
 use decode::frame::FrameTables;
+use decode::state::{CTRL_WORDS, C_ERROR_RATE, C_FORCE};
 use decode::{dec_ctrl, dec_init, dec_synth, DecTables};
 use encode::frame::Bases;
 use encode::front_end::{front_end, FrontEndTables};
@@ -219,9 +220,9 @@ impl FrameStatus {
 
     /// The 26-word control block the engine expects.
     #[inline]
-    fn to_ctrl(self) -> [i16; 26] {
-        let mut c = [0i16; 26];
-        c[0x24 / 2] = self.error_rate.min(15) as i16;
+    fn to_ctrl(self) -> [i16; CTRL_WORDS] {
+        let mut c = [0i16; CTRL_WORDS];
+        c[C_ERROR_RATE] = self.error_rate.min(15) as i16;
         // Forcing word: bit 2 repeat, bit 3 mute. Writing 4 for "mute" would
         // request a repeat instead — a fade over four frames, not silence.
         let mut force = 0i16;
@@ -231,7 +232,7 @@ impl FrameStatus {
         if self.mute {
             force |= 8;
         }
-        c[0x32 / 2] = force;
+        c[C_FORCE] = force;
         c
     }
 }
