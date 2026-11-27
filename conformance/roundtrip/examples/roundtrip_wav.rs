@@ -24,9 +24,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut enc = Vocoder::new(Rate::HalfRate3600x2450);
     let mut dec = Vocoder::new(Rate::HalfRate3600x2450);
-    // The outbound conditioning chain is default-ON and includes an output-gain
-    // stage, so it confounds any measurement of the codec's own level
-    // behaviour. This switch isolates the codec.
+    // The enhancement chain is off by default; this switch makes that explicit
+    // for a run whose point is the codec's own level.
     if std::env::var("BLIP25_NO_ENHANCEMENT").is_ok() {
         enc.set_enhancement(blip25_vocoder::enhancement::EnhancementMode::None);
         dec.set_enhancement(blip25_vocoder::enhancement::EnhancementMode::None);

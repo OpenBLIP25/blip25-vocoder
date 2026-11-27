@@ -1,12 +1,12 @@
-//! Deterministic garbage-input harness: the public API must NEVER panic on
-//! hostile / malformed input — it degrades gracefully (erasure, concealment,
-//! silence, or an `Err`). Every test drives an API family with seeded-LCG
-//! random and adversarial inputs; completing without a panic IS the
-//! assertion. Output lengths are additionally asserted where trivially
-//! checkable.
+//! The public API must not panic on malformed input. It conceals, returns
+//! silence or returns an `Err`.
 //!
-//! No env vars, no wall-clock, no reference: fully deterministic. Iteration
-//! counts are sized so the whole file stays under ~20 s in the dev profile.
+//! Each test drives one group of entry points with seeded random input and
+//! hand-picked extremes; finishing without a panic is the assertion, and
+//! output lengths are checked where they are known. The inputs are fixed, so a
+//! failure reproduces. The fuzz targets in `fuzz/` explore the same entry
+//! points with coverage guidance; this file is the part that runs in
+//! `cargo test`.
 
 mod common;
 

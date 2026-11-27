@@ -4,23 +4,19 @@
 //! `cross_rate_compare` scores rate conversion in bits, and bits understate a
 //! level error. The half → full tone arm builds its full-rate frame from a
 //! magnitude envelope measured by re-analysing the synthesised tone through the
-//! engine, anchored on the Eq. 209 amplitude the frame asked for, so no
-//! converted tone frame lands on the gain codebook floor. It is not at reference
-//! parity: converted tone frames sit a median 2.65 dB (alltone) and 5.60 dB
-//! (DTMF) below the reference converter, the sweep stem is at parity
-//! (−0.01 dB), and the transmitted gain word disagrees with the reference on
-//! 98–99.8% of tone frames. On the wire that is one field out of nine; in the
-//! air it is a DTMF digit several dB quieter than the reference converter sends.
+//! engine, anchored on the Eq. 209 amplitude the frame asked for. It is not at
+//! reference parity: the gain word differs from the reference on nearly every
+//! tone frame. On the wire that is one field out of nine; on the air it is a
+//! DTMF digit several dB quieter than the reference converter sends. Recorded
+//! results are in `docs/implementation-notes.md`.
 //!
-//! So this measures the level error the way a listener meets it: decode both our
-//! converted frames and the reference's converted frames through the bit-exact
-//! engine and report the **broadband level difference in dB per frame**. Tone
-//! frames and voice frames are reported apart, because the voice population is
-//! the control — the same measurement over frames the tone arm never touches
-//! should read near zero, and if it does not, the number above is measuring
-//! something else.
+//! This measures the level error as a listener meets it: decode our converted
+//! frames and the reference's converted frames through the engine and report
+//! the broadband level difference in dB per frame. Tone frames and voice
+//! frames are reported apart. The voice population is the control: the same
+//! measurement over frames the tone arm never touches should read near zero.
 //!
-//! Three levels are reported, and the middle one is the point:
+//! Two comparisons are reported:
 //!
 //! ```text
 //!   ours            vs  reference-converted   <- the defect

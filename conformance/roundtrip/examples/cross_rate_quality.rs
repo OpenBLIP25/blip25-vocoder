@@ -9,12 +9,12 @@
 //! conversion does, measured against how much the reference's own conversion
 //! does.
 //!
-//! **Waveform metrics do not work here.** MBE synthesis rebuilds unvoiced
-//! energy with random phase, so two decodes of different-but-equivalent
-//! bitstreams are uncorrelated: the reference's own two outputs score −2.77 dB
-//! SNR against each other. This compares the *harmonic envelope* instead,
-//! sampled on a fixed frequency grid and differenced in dB, with the per-frame
-//! mean removed so a pure level offset cannot masquerade as spectral error.
+//! Waveform metrics do not work here. MBE synthesis rebuilds unvoiced energy
+//! with random phase, so decodes of two different but equivalent bitstreams are
+//! uncorrelated; the reference's own two outputs have a negative SNR against
+//! each other. This compares the harmonic envelope instead, sampled on a fixed
+//! frequency grid and differenced in dB, with the per-frame mean removed so
+//! that a level offset does not count as spectral error.
 //!
 //! Three distances per stem, and only the comparison between them means
 //! anything:

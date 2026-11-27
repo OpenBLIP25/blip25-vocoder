@@ -1,26 +1,25 @@
-//! Driving this crate from a protocol it does not implement — DMR, NXDN/IDAS,
-//! or anything else carrying the half-rate AMBE+2 codec frame.
+//! Using this crate from a protocol it does not implement: DMR, NXDN/IDAS, or
+//! anything else that carries the half-rate codec frame.
 //!
-//! The 49→72-bit voice-frame FEC is **the codec's**, not any protocol's: the
-//! same extended Golay(24,12) on `c₀`, Golay(23,12) plus `û₀`-seeded PN on
-//! `c₁`, and uncoded `c₂`/`c₃` carry P25 Phase 2, DMR Tier II/III and NXDN
-//! alike. What differs between them is the interleave that lays those 72 bits
-//! onto the air, and the burst framing around it.
-//!
-//! So the split is:
+//! The 49-to-72-bit channel code belongs to the codec. P25 Phase 2, DMR
+//! Tier II/III and NXDN all use extended Golay(24,12) on `c₀`, Golay(23,12)
+//! with a PN scramble seeded by `û₀` on `c₁`, and uncoded `c₂` and `c₃`. They
+//! differ in the interleave that puts those 72 bits on the air and in the
+//! burst framing around it.
 //!
 //! | you supply | this crate supplies |
 //! |---|---|
-//! | burst framing, sync, signalling | — |
-//! | your protocol's (de)interleave | — |
-//! | — | the shared FEC core (`encode_code_vectors` / `decode_code_vectors`) |
-//! | — | the vocoder (`encode_info` / `decode_info`) |
+//! | burst framing, sync, signalling | |
+//! | your protocol's interleave | |
+//! | | the channel code (`encode_code_vectors`, `decode_code_vectors`) |
+//! | | the codec (`encode_info`, `decode_info`) |
 //!
-//! `decode_frame` and `encode_frame` exist too, but they prepend P25 Phase 2's
-//! Annex-S interleave — they are the P25 adapter, not the shared path. A
-//! foreign protocol wants the `*_code_vectors` pair.
+//! `decode_frame` and `encode_frame` apply P25 Phase 2's Annex S interleave and
+//! are the wrong entry point for another protocol.
 //!
-//! Run: `cargo run --release -p blip25-vocoder --example foreign_protocol`
+//! ```sh
+//! cargo run --release --example foreign_protocol
+//! ```
 
 use blip25_vocoder::halfrate::frame::{
     decode_code_vectors, decode_code_vectors_soft, encode_code_vectors, SoftCodeVectors,

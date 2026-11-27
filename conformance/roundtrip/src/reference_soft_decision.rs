@@ -8,8 +8,8 @@
 //! channel bit as a **4-bit soft-decision (SD) value** instead of a hard
 //! bit. This module converts between our native `i8` soft bits (sign =
 //! hard decision, magnitude = confidence — the convention used by
-//! [`crate::fullrate::frame::decode_frame_soft`] and
-//! [`crate::halfrate::frame::decode_frame_soft`]) and the reference
+//! [`blip25_vocoder::fullrate::frame::decode_frame_soft`] and
+//! [`blip25_vocoder::halfrate::frame::decode_frame_soft`]) and the reference
 //! SD format / packet.
 //!
 //! ## The 4-bit soft value (offset-binary)
@@ -35,7 +35,7 @@
 //! A 20 ms soft-decision decoder packet is 60 × 16-bit words
 //! (120 bytes / 960 bits):
 //!
-//! * word 0      — header, always [`SD_HEADER`] (`0x13EC`)
+//! * word 0      — header, always `SD_HEADER` (`0x13EC`)
 //! * words 1..12 — 12 words (192 bits) of overhead (power/control, five
 //!   rate-info words, DTMF, control words — see [`SdPacketHeader`])
 //! * words 12..60 — 48 data words = **192 SD slots × 4 bits**
@@ -181,9 +181,9 @@ impl SdPacketHeader {
 /// Errors from soft-decision packet (un)packing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftDecisionError {
-    /// More than [`SD_SLOTS`] (192) channel bits were supplied.
+    /// More than `SD_SLOTS` (192) channel bits were supplied.
     TooManyChannelBits(usize),
-    /// Packet header word was not [`SD_HEADER`] (`0x13EC`).
+    /// Packet header word was not `SD_HEADER` (`0x13EC`).
     BadHeader(u16),
 }
 
@@ -211,7 +211,7 @@ impl std::error::Error for SoftDecisionError {}
 /// soft-decision decoder packet.
 ///
 /// `channel_llrs` holds one native `i8` per channel bit (`SD0`
-/// first). Fewer than [`SD_SLOTS`] bits is normal — e.g. 72 for
+/// first). Fewer than `SD_SLOTS` bits is normal — e.g. 72 for
 /// Rate 33, 144 for full-rate IMBE; the remaining slots are filled with
 /// `0b0000` (most-confident-0). Returns the 60-word packet, or
 /// [`SoftDecisionError::TooManyChannelBits`] if more than 192 bits are

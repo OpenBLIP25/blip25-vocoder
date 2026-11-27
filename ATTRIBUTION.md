@@ -99,9 +99,10 @@ no x86.
 **Neither fixture is tracked.** Each is a capture of the reference vocoder's
 own behaviour, and the corpus behind them is not ours to redistribute; keeping
 a repacking of it in a public repository would contradict that. They are
-regenerated locally from the capture (`examples/build_dvsi_gold.rs` for the
-wire-layer fixture) and the tests that read them skip, with a printed note,
-when they are absent. Run them before releasing any change to the engine — they
+regenerated locally from the capture
+(`conformance/roundtrip/examples/build_dvsi_gold.rs` for the wire-layer
+fixture) and the tests that read them skip, with a printed note, when they are
+absent. Run them before releasing any change to the engine — they
 are the only thing that answers whether the codec is still *correct* rather
 than merely unchanged.
 
@@ -111,7 +112,7 @@ and cross-platform divergence and makes no claim about correctness. The
 distinction is deliberate and worth preserving: a regression fixture
 regenerated after a mistake will faithfully enshrine the mistake.
 
-## Honest bottom line
+## Summary
 
 Represent it as what it is: **original interoperability engineering built around
 a reverse-engineered, patent-encumbered vocoder core.** That framing credits the
@@ -133,8 +134,8 @@ That credit is carried here, in the fixture's own header, and in
 `tests/golden_corpus.rs`. Keep it on anything derived from those bytes.
 
 The `syn-*` sources in the same fixture are synthesised from the constants in
-`examples/build_golden_corpus.rs` — tones, silence, noise and level ramps — and
-carry no third-party rights.
+`conformance/roundtrip/examples/build_golden_corpus.rs` — tones, silence, noise
+and level ramps — and carry no third-party rights.
 
 ## Trademarks
 
