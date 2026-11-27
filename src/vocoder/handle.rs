@@ -10,12 +10,9 @@ use super::{
     FRAME_SAMPLES, MAX_FRAME_BYTES,
 };
 use crate::engine::{Decoder, Encoder};
-use crate::enhancement::{self, EnhancementMode, EnhancementState};
+use crate::enhancement::{EnhancementMode, Enhancer};
 use crate::mbe_params::MbeParams;
 use crate::{fullrate, halfrate};
-
-/// The one sample rate the codec runs at, as the enhancement chain wants it.
-const SAMPLE_RATE_HZ: f32 = crate::mbe_params::SAMPLE_RATE_HZ as f32;
 
 /// One codec channel: the engine plus one rate's wire layer.
 ///
@@ -47,7 +44,8 @@ pub struct Vocoder {
     /// The post-decode filter chain. [`EnhancementMode::None`] unless the
     /// caller opts in, which leaves decoded PCM exactly as the engine made it.
     enhancement: EnhancementMode,
-    enhancement_state: EnhancementState,
+    /// That mode's coefficients and running filter state.
+    enhancer: Enhancer,
     /// Dequantizer state for [`AnalysisStats::params`].
     readback: ParamReadback,
 }
@@ -63,7 +61,7 @@ impl Vocoder {
             decoder: Decoder::new(mode),
             last_stats: FrameStats::default(),
             enhancement: EnhancementMode::None,
-            enhancement_state: EnhancementState::default(),
+            enhancer: Enhancer::default(),
             readback: ParamReadback::new(rate.codec()),
         }
     }
@@ -85,8 +83,8 @@ impl Vocoder {
     /// compressor envelope, pending fade — so the new mode starts clean. The
     /// mode itself is configuration and survives [`Self::reset`].
     pub fn set_enhancement(&mut self, mode: EnhancementMode) {
+        self.enhancer = Enhancer::new(&mode);
         self.enhancement = mode;
-        self.enhancement_state = EnhancementState::default();
     }
 
     /// The configured enhancement mode.
@@ -152,7 +150,7 @@ impl Vocoder {
         self.encoder.reset();
         self.decoder.reset();
         self.last_stats = FrameStats::default();
-        self.enhancement_state = EnhancementState::default();
+        self.enhancer.reset();
         self.readback = ParamReadback::new(self.rate.codec());
     }
 
@@ -704,13 +702,7 @@ impl Vocoder {
             .last_stats
             .decode
             .is_none_or(|previous| previous.disposition.is_decoded());
-        enhancement::apply(
-            &self.enhancement,
-            &mut self.enhancement_state,
-            pcm,
-            SAMPLE_RATE_HZ,
-            previous_was_decoded,
-        );
+        self.enhancer.process(pcm, previous_was_decoded);
 
         self.last_stats.decode = Some(DecodeStats {
             epsilon_0,

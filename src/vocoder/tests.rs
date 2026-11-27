@@ -870,6 +870,62 @@ fn builder_configures_the_channel_set_enhancement_would() {
     );
 }
 
+/// The handle's enhancement is `enhancement::apply` run over the codec's own
+/// output, with the fade armed by the frame after a concealed one.
+#[test]
+fn enhancement_is_the_chain_applied_to_the_plain_decode() {
+    use crate::enhancement::{apply, Compressor, EnhancementState};
+
+    let mode = EnhancementMode::Classical(ClassicalConfig {
+        compressor: Some(Compressor {
+            threshold_db: -18.0,
+            ratio: 3.0,
+            attack_ms: 10.0,
+            release_ms: 200.0,
+            makeup_db: 3.0,
+        }),
+        ..ClassicalConfig::default()
+    });
+    for rate in Rate::ALL {
+        let frames = Vocoder::new(rate).encode(&program(24));
+        let erasure = rate.erasure_frame();
+        let mut enhanced = Vocoder::builder(rate).enhancement(mode.clone()).build();
+        let mut plain = Vocoder::new(rate);
+        let mut state = EnhancementState::default();
+        let mut previous_was_decoded = true;
+        let mut fades = 0;
+        for (i, frame) in frames.iter().enumerate() {
+            // Two gaps, so the fade is armed more than once.
+            let frame = if matches!(i, 8..=10 | 17) {
+                &erasure
+            } else {
+                frame
+            };
+            let mut expected = plain.decode_bits(frame).expect("decode");
+            apply(
+                &mode,
+                &mut state,
+                &mut expected,
+                8_000.0,
+                previous_was_decoded,
+            );
+            fades += usize::from(!previous_was_decoded);
+            previous_was_decoded = plain
+                .last_stats()
+                .decode
+                .expect("stats")
+                .disposition
+                .is_decoded();
+            assert_eq!(
+                enhanced.decode_bits(frame).expect("decode"),
+                expected,
+                "{rate}: frame {i}"
+            );
+        }
+        assert_eq!(fades, 4, "{rate}: one fade per frame after a concealed one");
+    }
+}
+
 // -- Transcoder ------------------------------------------------------------
 
 #[test]
