@@ -1,8 +1,9 @@
 //! Decoder layers: payload unpacking, parameter reconstruction, synthesis.
-#![allow(dead_code, clippy::all)]
+#![allow(clippy::all)]
 
 use crate::engine::dsp::*;
 use crate::engine::fixed::*;
+use crate::engine::tables;
 
 // ======================= from aL2b1 =======================
 
@@ -1243,7 +1244,7 @@ pub fn block_dft_dc(dst: &mut [i16], src: &mut [i16], count: u16, n: u32, cos_tb
 /// buf[k] = round16( sum_i c[i] · cos( (0x40 + i·step_k) · 2π/(512·128) ) · 2 )
 /// ```
 ///
-/// with `step_k = RECIP_N[n]/2 + k·RECIP_N[n]` accumulated in **16 bits**, so it
+/// with `step_k = tables::RECIP_N[n]/2 + k·tables::RECIP_N[n]` accumulated in **16 bits**, so it
 /// wraps — that wrap is the frequency folding of the transform and is
 /// load-bearing. `RECIP_N` is `0x103820e8`, `trunc(32768/n)` saturated to
 /// `0x7fff` at `n = 1`. The accumulator wraps rather than saturating, and the
@@ -1263,7 +1264,7 @@ pub fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]) {
         return;
     }
 
-    let recip = RECIP_N[n as usize];
+    let recip = tables::RECIP_N[n as usize];
     let mut step = recip >> 1;
     // Both bounds are proved once here: `ti` is masked to 9 bits, and `cnt`
     // and `n` are loop-invariant. Inside the pair of loops nothing is checked.

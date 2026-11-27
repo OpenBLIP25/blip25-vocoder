@@ -1,9 +1,10 @@
 //! Encoder layers: analysis front end, parameter estimation, payload packing.
-#![allow(dead_code, non_snake_case, non_upper_case_globals, clippy::all)]
+#![allow(non_snake_case, non_upper_case_globals, clippy::all)]
 
 use crate::engine::decode::*;
 use crate::engine::dsp::*;
 use crate::engine::fixed::*;
+use crate::engine::tables;
 
 /// Snapshot a slice into caller-supplied stack storage and hand back a view of
 /// exactly the copied length.
@@ -64,23 +65,6 @@ fn normalise_to_exp_inplace(v: &mut [i16], n: u16, exp: &mut i16) {
 // ---------------------------------------------------------------------------
 // shared primitives
 // ---------------------------------------------------------------------------
-
-/// Hardware `bsr` semantics: the index of the highest set bit, and — for a
-/// zero source — the destination register *unchanged*.
-///
-/// Every call site in this batch feeds `bsr` with the register that already
-/// holds the magnitude, so a zero magnitude leaves the answer at `0`. That is
-/// only reachable for an input of `-1` (magnitude `~(-1) == 0`), where it makes
-/// the block exponent come out **30, not 31** — see SPEC §4.1. The Ghidra
-/// rendering as a search loop initialised to `0x1f` reports `-1` and is wrong.
-#[inline]
-fn bsr_keep(v: u32) -> i32 {
-    if v == 0 {
-        0
-    } else {
-        31 - v.leading_zeros() as i32
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 1. atan2 in block floating point
@@ -1833,104 +1817,6 @@ pub fn subband_analysis(
 // 0x1031c660 — per-band voicing measure
 // ---------------------------------------------------------------------------
 
-/// `0x1031c660` — accumulate the eight-band voicing measure `1 - E_err/E_sig`.
-///
-/// The spectrum is divided into eight bands whose edges are laid down by a
-/// running Q16 accumulator: band *k* ends at bin `round(k · step)`, clamped to
-/// `max_bin`, and *starts* at `round((k - 0.5) · step)` — the bands therefore
-/// overlap by half a step, so a harmonic sitting on an edge contributes to both
-/// neighbours instead of falling between them. `step` comes from
-/// `div_norm(0x20000000, -3, spacing, -3)` renormalised to Q16, i.e. it is
-/// `2^29 / spacing` in block-floating point: `spacing` is the harmonic spacing
-/// and `step` the number of FFT bins per band.
-///
-/// For each band both `err` and `sig` are summed over the band's bins in 64
-/// bits, normalised with [`norm64`] and brought to a mantissa/exponent pair by
-/// `__allshl`/`__allshr` (SPEC §4.4), then [`one_minus_ratio`] forms
-/// `1 - Σerr / Σsig` in Q15, floored at zero. The result is **minimised** into
-/// `measure[k]`, so repeated calls over successive analysis windows keep the
-/// worst (least voiced) evidence for each band.
-///
-/// `err` is the synthesis-error spectrum and `sig` the signal power spectrum;
-/// a band where the single-harmonic model explains the energy well gives a
-/// small ratio and a measure near `0x7fff`. That measure is what the voicing
-/// codebook search (`0x10312700`) later quantises.
-///
-/// Domain: `spacing != 0` (a zero divisor faults inside `div_norm`), and the
-/// band edges must stay inside `err` / `sig` — the routine clamps the upper
-/// edge to `max_bin` but not the lower one.
-#[allow(clippy::too_many_arguments)]
-pub fn band_voicing_measure_bL2b4(
-    measure: &mut [i16],
-    sig: &[i32],
-    sig_exp: i32,
-    err: &[i32],
-    err_exp: i16,
-    spacing: i16,
-    max_bin: u16,
-) {
-    let mut e: i16 = 0;
-    let m = div_norm(0x2000_0000, -3, spacing, -3, &mut e);
-    let half = shift32((m as i32) << 16, e.wrapping_sub(0xf));
-    let step = half.wrapping_mul(2);
-
-    let mut start: u16 = 0;
-    let mut edge: i32 = 0;
-
-    for b in 0..8usize {
-        edge = edge.wrapping_add(step);
-        let rounded = (edge.wrapping_add(0x8000) >> 16) as i16;
-        let stop = if rounded > max_bin as i16 {
-            max_bin as i32
-        } else {
-            rounded as u16 as i32
-        };
-
-        let base = (start as i16) as i32 * 4;
-        let span = (stop - start as i32) as u16;
-
-        // The numerator side (`err`) is accumulated first.
-        let mut acc: i64 = 0;
-        if span < 0x8000 {
-            let o = (base / 4) as usize;
-            for k in 0..=span as usize {
-                acc = acc.wrapping_add(err[o + k] as i64);
-            }
-        }
-        let n1 = norm64(acc as u32, (acc >> 32) as u32) as i16;
-        let s1 = if n1 >= 0 {
-            shl64(acc, n1 as u8)
-        } else {
-            sar64(acc, (n1 as i32).wrapping_neg() as u8)
-        };
-        let num_exp = (err_exp as i32 - n1 as u16 as i32) as u16 as i16;
-        let num = ((s1 as i32) >> 16) as i16;
-
-        let mut acc: i64 = 0;
-        if span < 0x8000 {
-            let o = (base / 4) as usize;
-            for k in 0..=span as usize {
-                acc = acc.wrapping_add(sig[o + k] as i64);
-            }
-        }
-        let n2 = norm64(acc as u32, (acc >> 32) as u32) as i16;
-        let s2 = if n2 >= 0 {
-            shl64(acc, n2 as u8)
-        } else {
-            sar64(acc, (n2 as i32).wrapping_neg() as u8)
-        };
-        let den = ((s2 as i32) >> 16) as i16;
-        let den_exp = (sig_exp - n2 as u16 as i32) as i16;
-
-        let v = one_minus_ratio(num, num_exp, den, den_exp) as i16;
-        if v < measure[b] {
-            measure[b] = v;
-        }
-
-        start = ((edge.wrapping_sub(half).wrapping_add(0x8000)) >> 16) as u16;
-    }
-}
-
 // ======================= from bL3b1 =======================
 
 // ---------------------------------------------------------------------------
@@ -3194,17 +3080,6 @@ pub fn encode_frame_params(
 // ---------------------------------------------------------------------------
 // shared primitives (same shapes as every other batch's private helpers)
 // ---------------------------------------------------------------------------
-
-/// Index of the highest set bit; 31 for zero, matching the open-coded `bsr`
-/// search loop the compiler emits (SPEC §4.1).
-#[inline]
-fn top_bit_bL3b3(v: u32) -> i32 {
-    if v == 0 {
-        31
-    } else {
-        31 - v.leading_zeros() as i32
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 0x1030c3f0 — one analysis slot: weights, levels and pitch
@@ -4557,11 +4432,6 @@ pub fn pack_pitch_and_voicing(
 /// Everything `0x1030c480` reaches through its context pointer, which the
 /// original addresses as raw byte offsets into a caller-owned struct.
 pub struct SlotContext {
-    /// `+0x14` — the per-slot magnitude-squared spectrum matrix, 129 `i32` per
-    /// slot.
-    pub spec_off: u32,
-    /// `+0x18` — per-slot block exponents.
-    pub exps_off: u32,
     /// `+0x1c`, `+0x20` — opaque pointers forwarded to the sink.
     pub sink_a: u32,
     pub sink_b: u32,
@@ -4573,8 +4443,6 @@ pub struct SlotContext {
     pub sink_c: u32,
     pub sink_d: u32,
     pub sink_e: u32,
-    /// `+0x3c` — the sink itself.
-    pub sink_fn: u32,
     /// `+0x40` — log-magnitude bias handed to `0x10310750`.
     pub level_bias: i16,
     /// `+0x42` — last (16-bit) argument of the sink.
@@ -4667,9 +4535,6 @@ pub fn slot_amplitudes_and_dispatch(
 // ---------------------------------------------------------------------------
 // 0x1030e460 — sub-band segment assembly and power spectrum
 // ---------------------------------------------------------------------------
-
-/// The 29-tap half-window at `0x1037ff04` that `0x1030e460` analyses with.
-pub const T_SUBBAND_WINDOW: u32 = 0x1037_ff04;
 
 /// `0x1030e460` — assemble one 58-sample analysis segment from the history ring
 /// plus the newest samples, put its seven sub-bands on a common block exponent,
@@ -4833,11 +4698,6 @@ pub fn align_phase_and_score_bands(
 // ---------------------------------------------------------------------------
 // 0x10315ef0 — two-peak signalling-tone detector
 // ---------------------------------------------------------------------------
-
-/// Base of the nine small tables `0x10315ef0` indexes: a 16-entry tone-class
-/// matrix at `0x10381ba8` followed by eight four-entry candidate tables at
-/// `0x10381bc8`, `bd0`, `bd8`, `be0`, `be8`, `bf0`, `bf8`, `c00`.
-pub const T_TONE_TABLES: u32 = 0x1038_1ba8;
 
 /// Column offsets into [`ToneTables`] for the two candidate groups.
 #[derive(Clone, Copy)]
@@ -5976,14 +5836,6 @@ mod sp {
     pub const FB_EXP: usize = 0x90e / 2;
 }
 
-/// Words of the `S + 0x18` spectral block [`analyse_frame_spectrum`] addresses:
-/// up to and including the filter-bank exponent pair at byte `+0x916`.
-pub const SPECTRAL_BLOCK_WORDS: usize = 0x48d;
-
-/// Words of the `S + 0xb50` sub-band sub-state [`subband_analysis_step`]
-/// addresses; the first `0x310` are the 16 x 49 band history.
-pub const SUBBAND_STATE_WORDS: usize = 0x370;
-
 /// `0x1030f710` — the encoder's spectral analysis stage: envelope matching,
 /// band voicing, and two 40-band filter-bank taps over the new audio.
 ///
@@ -6543,8 +6395,6 @@ const TONE_ENABLE: usize = 0xab8 / 2;
 /// `S+0xabc` — the previous frame's parameter block.
 const PBLK: usize = 0xabc / 2;
 
-const BLK_W: usize = 0x44;
-
 /// `S+0xb50` — the sub-band analysis sub-state.
 const SUB: usize = 0xb50 / 2;
 
@@ -6557,8 +6407,6 @@ const TONE_TRK_W: usize = 0x20;
 
 /// `S+0x138a` — the bit-allocation vector.
 const CFG: usize = 0x138a / 2;
-
-const CFG_W: usize = 0x10;
 
 /// `S+0x13a4` — the 383-word analysis history ring.
 const RING: usize = 0x13a4 / 2;
@@ -6795,8 +6643,6 @@ pub fn front_end(
 pub struct Bases {
     /// The runtime address of the encoder state block.
     pub state: u32,
-    /// `0x1031f530` — the sink the view carries at `+0x3c`.
-    pub sink: u32,
 }
 
 /// The frame disposition [`frame_tail`] returns, as named bits.
@@ -6942,7 +6788,7 @@ pub fn frame_tail(
 
     if tone {
         class = 3;
-        code |= 0x8002;
+        code |= disposition::TONE | disposition::ACTIVE;
         let src = peaks;
         vec_add_scalar(&mut peaks, &src, gain, 2);
     } else if code == 0 && (flags & 0x800) != 0 {
@@ -6989,8 +6835,6 @@ pub fn frame_tail(
             active_mask: snap[0x97c / 2] as i32,
         },
         amp: SlotContext {
-            spec_off: bases.state.wrapping_add(0x18),
-            exps_off: bases.state.wrapping_add(0x624),
             sink_a: bases.state.wrapping_add(0x746),
             sink_b: bases.state.wrapping_add(0x926),
             sink_arg0: snap[0x97c / 2] as u16,
@@ -6998,7 +6842,6 @@ pub fn frame_tail(
             sink_c: bases.state.wrapping_add(0xa2e),
             sink_d: bases.state.wrapping_add(0x122e),
             sink_e: bases.state.wrapping_add(0x938),
-            sink_fn: bases.sink,
             level_bias,
             sink_arg9: p4 as u16,
         },
@@ -7300,9 +7143,9 @@ const fn dft32_rows(sin: bool) -> [[i16; 16]; 15] {
         while j < 16 {
             let k = ((m * (j + 1)) & 0x1f) * 2;
             if !sin {
-                r[m - 1][j] = tables_batch1::DFT32_TW[k];
+                r[m - 1][j] = tables::TWIDDLE32[k];
             } else if j < 15 {
-                r[m - 1][j] = tables_batch1::DFT32_TW[k + 1];
+                r[m - 1][j] = tables::TWIDDLE32[k + 1];
             }
             j += 1;
         }
@@ -7564,113 +7407,6 @@ pub fn vec_add_scalar(dst: &mut [i16], src: &[i16], val: i16, n: u16) {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::all)]
-pub(crate) mod tables_batch1 {
-    /// `0x10381920` — dibit allocation for `voicing_pattern`: six rows of eight,
-    /// indexed by `nbits - 3`. Each row says how many of the eight output dibits
-    /// each of the `nbits` input bits owns; every row sums to 8.
-    pub(crate) static BIT_ALLOC: [i16; 48] = [
-        3, 2, 3, 0, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 1, 2, 1, 2, 0, 0, 0, 1, 1, 2, 1, 1, 2,
-        0, 0, 1, 1, 1, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-    ];
-
-    /// `0x10381980` — the 56 pre-baked voicing patterns used for index < 0x38.
-    pub(crate) static VOICING_LUT: [u32; 56] = [
-        0x00020000, 0x00080000, 0x000a0000, 0x00200000, 0x002a0000, 0x00aa0000, 0x02000000,
-        0x02800000, 0x00008000, 0x00000280, 0x00000200, 0x00000aa8, 0x00000800, 0x00000a00,
-        0x00000a80, 0x000002a0, 0x00000002, 0x0000002a, 0x00000008, 0x00000020, 0x0000000a,
-        0x000000aa, 0x00000080, 0x000000a0, 0x80000000, 0x0a800000, 0xa8000000, 0x02a00000,
-        0xa0000000, 0xaa000000, 0x02aa0000, 0x0a000000, 0xaaaa0000, 0x00800000, 0x0aaa0000,
-        0xaa800000, 0x08000000, 0xaaa00000, 0x2aaa0000, 0xaaa80000, 0x0000aaaa, 0x0000aa80,
-        0x0000a800, 0x00002aaa, 0x0000a000, 0x000002aa, 0x00000aaa, 0x0000aaa0, 0xaaaaaaaa,
-        0xaaaa0aaa, 0xa800a800, 0x02aa02aa, 0x0aaa0aaa, 0xaaaaa800, 0xa000a000, 0x08000800,
-    ];
-
-    /// `0x1037f978` — `round(32767*cos(2*pi*k/512))`, k = 0..511. The reference keeps a
-    /// second symbol at `0x1037fa78`, which is just this table offset by 128 words,
-    /// i.e. `-sin`.
-    pub(crate) static COS512: [i16; 512] = [
-        32767, 32766, 32758, 32746, 32729, 32706, 32679, 32647, 32610, 32568, 32522, 32470, 32413,
-        32352, 32286, 32214, 32138, 32058, 31972, 31881, 31786, 31686, 31581, 31471, 31357, 31238,
-        31114, 30986, 30853, 30715, 30572, 30425, 30274, 30118, 29957, 29792, 29622, 29448, 29269,
-        29086, 28899, 28707, 28511, 28311, 28106, 27897, 27684, 27467, 27246, 27020, 26791, 26557,
-        26320, 26078, 25833, 25583, 25330, 25073, 24812, 24548, 24279, 24008, 23732, 23453, 23170,
-        22884, 22595, 22302, 22006, 21706, 21403, 21097, 20788, 20475, 20160, 19841, 19520, 19195,
-        18868, 18538, 18205, 17869, 17531, 17190, 16846, 16500, 16151, 15800, 15447, 15091, 14733,
-        14373, 14010, 13646, 13279, 12910, 12540, 12167, 11793, 11417, 11039, 10660, 10279, 9896,
-        9512, 9127, 8740, 8351, 7962, 7571, 7180, 6787, 6393, 5998, 5602, 5205, 4808, 4410, 4011,
-        3612, 3212, 2811, 2411, 2009, 1608, 1206, 804, 402, 0, -402, -804, -1206, -1608, -2009,
-        -2411, -2811, -3212, -3612, -4011, -4410, -4808, -5205, -5602, -5998, -6393, -6787, -7180,
-        -7571, -7962, -8351, -8740, -9127, -9512, -9896, -10279, -10660, -11039, -11417, -11793,
-        -12167, -12540, -12910, -13279, -13646, -14010, -14373, -14733, -15091, -15447, -15800,
-        -16151, -16500, -16846, -17190, -17531, -17869, -18205, -18538, -18868, -19195, -19520,
-        -19841, -20160, -20475, -20788, -21097, -21403, -21706, -22006, -22302, -22595, -22884,
-        -23170, -23453, -23732, -24008, -24279, -24548, -24812, -25073, -25330, -25583, -25833,
-        -26078, -26320, -26557, -26791, -27020, -27246, -27467, -27684, -27897, -28106, -28311,
-        -28511, -28707, -28899, -29086, -29269, -29448, -29622, -29792, -29957, -30118, -30274,
-        -30425, -30572, -30715, -30853, -30986, -31114, -31238, -31357, -31471, -31581, -31686,
-        -31786, -31881, -31972, -32058, -32138, -32214, -32286, -32352, -32413, -32470, -32522,
-        -32568, -32610, -32647, -32679, -32706, -32729, -32746, -32758, -32766, -32767, -32766,
-        -32758, -32746, -32729, -32706, -32679, -32647, -32610, -32568, -32522, -32470, -32413,
-        -32352, -32286, -32214, -32138, -32058, -31972, -31881, -31786, -31686, -31581, -31471,
-        -31357, -31238, -31114, -30986, -30853, -30715, -30572, -30425, -30274, -30118, -29957,
-        -29792, -29622, -29448, -29269, -29086, -28899, -28707, -28511, -28311, -28106, -27897,
-        -27684, -27467, -27246, -27020, -26791, -26557, -26320, -26078, -25833, -25583, -25330,
-        -25073, -24812, -24548, -24279, -24008, -23732, -23453, -23170, -22884, -22595, -22302,
-        -22006, -21706, -21403, -21097, -20788, -20475, -20160, -19841, -19520, -19195, -18868,
-        -18538, -18205, -17869, -17531, -17190, -16846, -16500, -16151, -15800, -15447, -15091,
-        -14733, -14373, -14010, -13646, -13279, -12910, -12540, -12167, -11793, -11417, -11039,
-        -10660, -10279, -9896, -9512, -9127, -8740, -8351, -7962, -7571, -7180, -6787, -6393,
-        -5998, -5602, -5205, -4808, -4410, -4011, -3612, -3212, -2811, -2411, -2009, -1608, -1206,
-        -804, -402, 0, 402, 804, 1206, 1608, 2009, 2411, 2811, 3212, 3612, 4011, 4410, 4808, 5205,
-        5602, 5998, 6393, 6787, 7180, 7571, 7962, 8351, 8740, 9127, 9512, 9896, 10279, 10660,
-        11039, 11417, 11793, 12167, 12540, 12910, 13279, 13646, 14010, 14373, 14733, 15091, 15447,
-        15800, 16151, 16500, 16846, 17190, 17531, 17869, 18205, 18538, 18868, 19195, 19520, 19841,
-        20160, 20475, 20788, 21097, 21403, 21706, 22006, 22302, 22595, 22884, 23170, 23453, 23732,
-        24008, 24279, 24548, 24812, 25073, 25330, 25583, 25833, 26078, 26320, 26557, 26791, 27020,
-        27246, 27467, 27684, 27897, 28106, 28311, 28511, 28707, 28899, 29086, 29269, 29448, 29622,
-        29792, 29957, 30118, 30274, 30425, 30572, 30715, 30853, 30986, 31114, 31238, 31357, 31471,
-        31581, 31686, 31786, 31881, 31972, 32058, 32138, 32214, 32286, 32352, 32413, 32470, 32522,
-        32568, 32610, 32647, 32679, 32706, 32729, 32746, 32758, 32766,
-    ];
-
-    /// `0x103821a0` — 32 interleaved `(cos, -sin)` twiddles at `2*pi*k/32`, Q15.
-    pub(crate) static DFT32_TW: [i16; 64] = [
-        32767, 0, 32138, -6393, 30274, -12540, 27246, -18205, 23170, -23170, 18205, -27246, 12540,
-        -30274, 6393, -32138, 0, -32767, -6393, -32138, -12540, -30274, -18205, -27246, -23170,
-        -23170, -27246, -18205, -30274, -12540, -32138, -6393, -32767, 0, -32138, 6393, -30274,
-        12540, -27246, 18205, -23170, 23170, -18205, 27246, -12540, 30274, -6393, 32138, 0, 32767,
-        6393, 32138, 12540, 30274, 18205, 27246, 23170, 23170, 27246, 18205, 30274, 12540, 32138,
-        6393,
-    ];
-
-    /// `0x10381cd8` — incremental swap list for the 8-point bit reversal.
-    pub(crate) static BITREV8: [i16; 5] = [2, 2, 8, 3, 3];
-
-    /// `0x10381ce4` — incremental swap list for the 16-point bit reversal.
-    pub(crate) static BITREV16: [i16; 13] = [6, 2, 16, 1, -9, 1, 15, 3, -5, 3, 7, 7, -3];
-
-    /// `0x10381d00` — incremental swap list for the 32-point bit reversal.
-    pub(crate) static BITREV32: [i16; 25] = [
-        12, 2, 32, 1, -17, 1, 31, 3, -9, 1, -17, 1, 31, 3, -21, 3, 15, 3, -9, 3, 15, 7, -11, 7, 7,
-    ];
-
-    /// `0x10381d38` — incremental swap list for the 64-point bit reversal.
-    pub(crate) static BITREV64: [i16; 57] = [
-        28, 2, 64, 1, -33, 1, 63, 1, -81, 1, 63, 1, -33, 1, 63, 3, -41, 1, -33, 1, 63, 3, -17, 1,
-        -33, 1, 63, 3, -53, 3, 31, 3, -17, 1, -33, 1, 63, 3, -41, 3, 31, 3, -17, 3, 31, 7, -27, 3,
-        -17, 3, 31, 7, -9, 7, 15, 15, -5,
-    ];
-
-    /// `0x10381db0` — incremental swap list for the 128-point bit reversal.
-    pub(crate) static BITREV128: [i16; 113] = [
-        56, 2, 128, 1, -65, 1, 127, 1, -161, 1, 127, 1, -65, 1, 127, 3, -81, 1, -65, 1, 127, 1,
-        -161, 1, 127, 1, -65, 1, 127, 3, -105, 1, -65, 1, 127, 3, -33, 1, -65, 1, 127, 3, -81, 1,
-        -65, 1, 127, 3, -33, 1, -65, 1, 127, 3, -117, 3, 63, 3, -33, 1, -65, 1, 127, 3, -81, 3, 63,
-        3, -33, 1, -65, 1, 127, 3, -105, 3, 63, 3, -33, 3, 63, 3, -81, 3, 63, 3, -33, 3, 63, 7,
-        -59, 3, -33, 3, 63, 7, -17, 3, -33, 3, 63, 7, -41, 7, 31, 7, -17, 7, 31, 15, -21, 15, 15,
-    ];
-}
-
 // ======= pulled in from batch2 (encoder-only) =======
 
 /// `0x10317590` — index of the maximum element in `a[0..n]`.
@@ -8118,11 +7854,6 @@ pub fn popcount_bits(mut x: u32, n: u16) -> i32 {
     count
 }
 
-/// `0x103102d0` — store a 32-bit word through a pointer (`*dst = val`).
-pub fn store32(dst: &mut u32, val: u32) {
-    *dst = val;
-}
-
 /// `0x10310680` — a five-argument threshold test returning 0/1.
 ///
 /// True when `p3` is small (< 0x199a) and below half of both `p1` and `p2`
@@ -8148,51 +7879,6 @@ pub fn thresh5(p1: i16, p2: i16, p3: i16, p4: i16, p5: i16) -> u32 {
         }
     }
     0
-}
-
-/// `0x1030fe40` — populate a "synthesis view" struct with pointers into a
-/// state block.
-///
-/// Writes 19 pointer slots (`base + fixed offset`), three 16-bit fields copied
-/// from the state (`+0x630`, `+0x97c`, `+0x980`, `+0xa72`), a bit extracted
-/// from `flags` (`(flags>>6)&1`), a caller word `p4`, a zero, and one absolute
-/// code pointer (`0x1031f530`). Because several slots are written 16 bits at a
-/// time, `out` must be pre-initialised and compared whole.
-///
-/// `out` is the ≥0x4c-byte view struct; `base` is the runtime address of the
-/// state block; `state` supplies the copied words; `lab` is the runtime
-/// address of `LAB_1031f530`.
-pub fn init_synth_view(out: &mut [u8], base: u32, state: &[u8], flags: u32, p4: u16, lab: u32) {
-    let put32 = |out: &mut [u8], off: usize, v: u32| {
-        out[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let put16 = |out: &mut [u8], off: usize, v: u16| {
-        out[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    };
-    let rd16 = |off: usize| u16::from_le_bytes([state[off], state[off + 1]]);
-
-    put32(out, 0x00, base.wrapping_add(0x64e));
-    put32(out, 0x04, base.wrapping_add(0x69e));
-    put32(out, 0x0c, base.wrapping_add(0x644)); // slot 3
-    put32(out, 0x08, base.wrapping_add(0x63a)); // slot 2
-    put16(out, 0x10, rd16(0x630)); // slot 4, low half
-    put32(out, 0x14, base.wrapping_add(0x18));
-    put32(out, 0x18, base.wrapping_add(0x624));
-    put32(out, 0x1c, base.wrapping_add(0x746));
-    put32(out, 0x20, base.wrapping_add(0x926));
-    put32(out, 0x28, base.wrapping_add(0x710)); // slot 10
-    put32(out, 0x2c, base.wrapping_add(0x740)); // slot 0xb
-    put32(out, 0x34, base.wrapping_add(0xa2e)); // slot 0xd
-    put32(out, 0x38, base.wrapping_add(0x122e)); // slot 0xe
-    put16(out, 0x30, rd16(0x97c)); // slot 0xc, low half
-    put16(out, 0x32, ((flags >> 6) & 1) as u16); // high half of slot 0xc
-    put16(out, 0x42, p4); // high half of slot 0x10
-    put16(out, 0x40, 0); // slot 0x10, low half
-    put32(out, 0x24, base.wrapping_add(0x6f8)); // slot 9
-    put32(out, 0x3c, lab); // slot 0xf
-    put16(out, 0x44, rd16(0x980)); // slot 0x11, low half
-    put16(out, 0x46, rd16(0xa72)); // high half of slot 0x11
-    put32(out, 0x48, base.wrapping_add(0x938)); // slot 0x12
 }
 
 // ======= pulled in from batch3 (encoder-only) =======
@@ -8592,52 +8278,6 @@ pub fn argmax_i32(x: &[i32], n: i16) -> i16 {
     }
     best
 }
-
-/// Twiddle table at `0x1037f978`: `round(32768 * cos(pi * k / 256))` clamped to
-/// `i16`, 512 entries — a full period. The FFT stage reads cosines from index 0
-/// and sines from index 128, so the "sine" table is really `-sin`.
-pub const TWIDDLE_batch4: [i16; 512] = [
-    32767, 32766, 32758, 32746, 32729, 32706, 32679, 32647, 32610, 32568, 32522, 32470, 32413,
-    32352, 32286, 32214, 32138, 32058, 31972, 31881, 31786, 31686, 31581, 31471, 31357, 31238,
-    31114, 30986, 30853, 30715, 30572, 30425, 30274, 30118, 29957, 29792, 29622, 29448, 29269,
-    29086, 28899, 28707, 28511, 28311, 28106, 27897, 27684, 27467, 27246, 27020, 26791, 26557,
-    26320, 26078, 25833, 25583, 25330, 25073, 24812, 24548, 24279, 24008, 23732, 23453, 23170,
-    22884, 22595, 22302, 22006, 21706, 21403, 21097, 20788, 20475, 20160, 19841, 19520, 19195,
-    18868, 18538, 18205, 17869, 17531, 17190, 16846, 16500, 16151, 15800, 15447, 15091, 14733,
-    14373, 14010, 13646, 13279, 12910, 12540, 12167, 11793, 11417, 11039, 10660, 10279, 9896, 9512,
-    9127, 8740, 8351, 7962, 7571, 7180, 6787, 6393, 5998, 5602, 5205, 4808, 4410, 4011, 3612, 3212,
-    2811, 2411, 2009, 1608, 1206, 804, 402, 0, -402, -804, -1206, -1608, -2009, -2411, -2811,
-    -3212, -3612, -4011, -4410, -4808, -5205, -5602, -5998, -6393, -6787, -7180, -7571, -7962,
-    -8351, -8740, -9127, -9512, -9896, -10279, -10660, -11039, -11417, -11793, -12167, -12540,
-    -12910, -13279, -13646, -14010, -14373, -14733, -15091, -15447, -15800, -16151, -16500, -16846,
-    -17190, -17531, -17869, -18205, -18538, -18868, -19195, -19520, -19841, -20160, -20475, -20788,
-    -21097, -21403, -21706, -22006, -22302, -22595, -22884, -23170, -23453, -23732, -24008, -24279,
-    -24548, -24812, -25073, -25330, -25583, -25833, -26078, -26320, -26557, -26791, -27020, -27246,
-    -27467, -27684, -27897, -28106, -28311, -28511, -28707, -28899, -29086, -29269, -29448, -29622,
-    -29792, -29957, -30118, -30274, -30425, -30572, -30715, -30853, -30986, -31114, -31238, -31357,
-    -31471, -31581, -31686, -31786, -31881, -31972, -32058, -32138, -32214, -32286, -32352, -32413,
-    -32470, -32522, -32568, -32610, -32647, -32679, -32706, -32729, -32746, -32758, -32766, -32767,
-    -32766, -32758, -32746, -32729, -32706, -32679, -32647, -32610, -32568, -32522, -32470, -32413,
-    -32352, -32286, -32214, -32138, -32058, -31972, -31881, -31786, -31686, -31581, -31471, -31357,
-    -31238, -31114, -30986, -30853, -30715, -30572, -30425, -30274, -30118, -29957, -29792, -29622,
-    -29448, -29269, -29086, -28899, -28707, -28511, -28311, -28106, -27897, -27684, -27467, -27246,
-    -27020, -26791, -26557, -26320, -26078, -25833, -25583, -25330, -25073, -24812, -24548, -24279,
-    -24008, -23732, -23453, -23170, -22884, -22595, -22302, -22006, -21706, -21403, -21097, -20788,
-    -20475, -20160, -19841, -19520, -19195, -18868, -18538, -18205, -17869, -17531, -17190, -16846,
-    -16500, -16151, -15800, -15447, -15091, -14733, -14373, -14010, -13646, -13279, -12910, -12540,
-    -12167, -11793, -11417, -11039, -10660, -10279, -9896, -9512, -9127, -8740, -8351, -7962,
-    -7571, -7180, -6787, -6393, -5998, -5602, -5205, -4808, -4410, -4011, -3612, -3212, -2811,
-    -2411, -2009, -1608, -1206, -804, -402, 0, 402, 804, 1206, 1608, 2009, 2411, 2811, 3212, 3612,
-    4011, 4410, 4808, 5205, 5602, 5998, 6393, 6787, 7180, 7571, 7962, 8351, 8740, 9127, 9512, 9896,
-    10279, 10660, 11039, 11417, 11793, 12167, 12540, 12910, 13279, 13646, 14010, 14373, 14733,
-    15091, 15447, 15800, 16151, 16500, 16846, 17190, 17531, 17869, 18205, 18538, 18868, 19195,
-    19520, 19841, 20160, 20475, 20788, 21097, 21403, 21706, 22006, 22302, 22595, 22884, 23170,
-    23453, 23732, 24008, 24279, 24548, 24812, 25073, 25330, 25583, 25833, 26078, 26320, 26557,
-    26791, 27020, 27246, 27467, 27684, 27897, 28106, 28311, 28511, 28707, 28899, 29086, 29269,
-    29448, 29622, 29792, 29957, 30118, 30274, 30425, 30572, 30715, 30853, 30986, 31114, 31238,
-    31357, 31471, 31581, 31686, 31786, 31881, 31972, 32058, 32138, 32214, 32286, 32352, 32413,
-    32470, 32522, 32568, 32610, 32647, 32679, 32706, 32729, 32746, 32758, 32766,
-];
 
 // ======= pulled in from l1_batch1 (encoder-only) =======
 

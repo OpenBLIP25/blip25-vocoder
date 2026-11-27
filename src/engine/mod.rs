@@ -31,15 +31,6 @@
 //! module as the root of its own `#![no_std]` crate so that stays true: the
 //! surrounding crate is `std`, so only that separate build can hold the line.
 //! Keep `core::` paths explicit and never reach for `alloc`.
-//!
-//! # Completeness over reachability
-//!
-//! This is a whole-codec port, not the subset the wire layers happen to call.
-//! Entry points the reference exposes are kept even where nothing in this
-//! crate reaches them, so `dead_code` is allowed module-wide rather than
-//! pruning the port down to current callers.
-
-#![allow(dead_code)]
 
 pub mod tables;
 
@@ -64,10 +55,6 @@ use encode::{
 };
 
 /// Binary-point position of the log-magnitudes [`SpectrumProbe`] reports.
-///
-/// Reached by name from doc links and tests rather than by a call, so the
-/// unused-import lint has to be told this re-export is load-bearing.
-#[allow(unused_imports)]
 pub use encode::LOG_MAG_Q_SHIFT;
 
 /// Words of decoder state (`0x800` bytes). The highest field the closure
@@ -319,12 +306,6 @@ impl Decoder {
         d
     }
 
-    /// Which codec this instance runs.
-    #[inline]
-    pub fn mode(&self) -> Mode {
-        self.mode
-    }
-
     /// Payload bits one frame consumes: 49 (half rate) or 88 (full rate).
     #[inline]
     pub fn payload_bits(&self) -> usize {
@@ -337,6 +318,7 @@ impl Decoder {
         dec_init(&mut self.state, self.mode as i16);
     }
 
+    #[cfg(test)]
     /// Decode one 20 ms frame.
     ///
     /// `payload` carries one payload bit per word (value 0 or 1), MSB of the
@@ -377,6 +359,7 @@ impl Decoder {
         Frame::from_code(disposition)
     }
 
+    #[cfg(test)]
     /// Decode one frame from packed channel bytes, MSB first.
     ///
     /// `frame` must hold at least `ceil(payload_bits / 8)` bytes.
@@ -478,12 +461,6 @@ impl Encoder {
         e
     }
 
-    /// Which codec this instance runs.
-    #[inline]
-    pub fn mode(&self) -> Mode {
-        self.mode
-    }
-
     /// Payload bits one frame produces: 49 (half rate) or 88 (full rate).
     #[inline]
     pub fn payload_bits(&self) -> usize {
@@ -513,7 +490,7 @@ impl Encoder {
         self.bits.fill(0);
         let fe = enc_front_tables();
         let pk = enc_pack_tables();
-        let bases = Bases { state: 0, sink: 0 };
+        let bases = Bases { state: 0 };
 
         // The frame tail's two parameter blocks are locals of the reference's
         // `0x1030ff60`; a fresh (zeroed) pair every frame is what the scrubbed
@@ -547,6 +524,7 @@ impl Encoder {
         unreachable!()
     }
 
+    #[cfg(test)]
     /// Encode one frame into packed channel bytes, MSB first.
     ///
     /// `frame` must hold at least `ceil(payload_bits / 8)` bytes; any bits past
