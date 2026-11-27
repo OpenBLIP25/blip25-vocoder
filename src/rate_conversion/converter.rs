@@ -228,6 +228,28 @@ pub enum ConvertError {
     HalfPitchOutOfRange,
 }
 
+impl core::fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Decode(e) => write!(f, "source frame could not be dequantized: {e}"),
+            Self::Encode(e) => write!(f, "parameters could not be quantized: {e}"),
+            Self::HalfPitchOutOfRange => {
+                f.write_str("fundamental frequency is outside the half-rate pitch table")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(e) => Some(e),
+            Self::Encode(e) => Some(e),
+            Self::HalfPitchOutOfRange => None,
+        }
+    }
+}
+
 impl From<DecodeError> for ConvertError {
     fn from(e: DecodeError) -> Self {
         Self::Decode(e)

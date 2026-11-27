@@ -1477,7 +1477,7 @@ impl Transcoder {
                     .as_mut()
                     .expect("constructed with this direction")
                     .convert(&dibits_in)
-                    .map_err(|e| VocoderError::Quantize(format!("{e:?}")))?;
+                    .map_err(|e| VocoderError::Quantize(e.to_string()))?;
                 Ok(pack_dibits_n::<36, 9>(&dibits_out).to_vec())
             }
             (Rate::HalfRate3600x2450, Rate::FullRate7200x4400) => {
@@ -1487,7 +1487,7 @@ impl Transcoder {
                     .as_mut()
                     .expect("constructed with this direction")
                     .convert(&dibits_in)
-                    .map_err(|e| VocoderError::Quantize(format!("{e:?}")))?;
+                    .map_err(|e| VocoderError::Quantize(e.to_string()))?;
                 Ok(pack_dibits_n::<72, 18>(&dibits_out).to_vec())
             }
             (Rate::FullRate7200x4400, Rate::FullRate4400x4400) => {

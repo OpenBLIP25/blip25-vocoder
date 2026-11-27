@@ -575,6 +575,24 @@ pub enum DecodeError {
     InvalidParams(MbeParamsError),
 }
 
+impl core::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BadPitch => f.write_str("pitch index is in the reserved range"),
+            Self::InvalidParams(e) => write!(f, "reconstructed parameters are invalid: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BadPitch => None,
+            Self::InvalidParams(e) => Some(e),
+        }
+    }
+}
+
 /// Run the full-rate dequantization pipeline end-to-end:
 /// `(û₀..û₇, state) → MbeParams`.
 ///
@@ -922,6 +940,16 @@ pub enum EncodeError {
     /// `[0, 207]`).
     PitchOutOfRange,
 }
+
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::PitchOutOfRange => f.write_str("fundamental frequency has no pitch index"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
 
 /// Run the full-rate quantization pipeline end-to-end:
 /// `(MbeParams, &mut state) → b̂₀..b̂_{L+2}`.

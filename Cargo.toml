@@ -94,6 +94,16 @@ hound = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Profiles shape this repository's own tests, benches and examples; a consumer's
+# build uses the consumer's profile.
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The codec is slow unoptimised: the dev-profile test run drops from over a
+# minute to a few seconds, with overflow checks and debug assertions still on.
+[profile.dev]
+opt-level = 1
+
+[profile.bench]
+debug = true

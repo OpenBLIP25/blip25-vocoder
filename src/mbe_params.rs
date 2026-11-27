@@ -51,60 +51,62 @@ const L_CAP: usize = L_MAX as usize;
 /// Storage is fixed-size (stack-allocated, no heap). Entries for `l > L`
 /// are implementation detail and must not be read.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "Unvalidated")
+)]
 pub struct MbeParams {
     /// Fundamental frequency in radians/sample. Range `(0, π)`.
     omega_0: f32,
     /// Harmonic count. Invariant: `L_MIN <= l <= L_MAX`.
     l: u8,
     /// Per-harmonic voicing. Index `l-1` holds `v_l`; entries `>= l` unused.
-    #[cfg_attr(feature = "serde", serde(with = "serde_l_cap_bool"))]
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_as_slice"))]
     voiced: [bool; L_CAP],
     /// Per-harmonic spectral amplitudes. Index `l-1` holds `M_l`;
     /// entries `>= l` unused.
-    #[cfg_attr(feature = "serde", serde(with = "serde_l_cap_f32"))]
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_as_slice"))]
     amplitudes: [f32; L_CAP],
 }
 
+/// serde has no impl for arrays this long; a slice serializes the same way.
 #[cfg(feature = "serde")]
-mod serde_l_cap_bool {
-    use super::L_CAP;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(v: &[bool; L_CAP], s: S) -> Result<S::Ok, S::Error> {
-        v.as_slice().serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[bool; L_CAP], D::Error> {
-        let v = Vec::<bool>::deserialize(d)?;
-        if v.len() != L_CAP {
-            return Err(serde::de::Error::invalid_length(
-                v.len(),
-                &format!("{L_CAP}").as_str(),
-            ));
-        }
-        let mut out = [false; L_CAP];
-        out.copy_from_slice(&v);
-        Ok(out)
-    }
+fn serialize_as_slice<S, T>(v: &[T; L_CAP], s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+    T: serde::Serialize,
+{
+    serde::Serialize::serialize(v.as_slice(), s)
+}
+
+/// The serialized form of [`MbeParams`], before its invariants are checked.
+///
+/// Deserialization goes through [`MbeParams::new`], so data from outside
+/// cannot produce a value the accessors would index out of bounds on.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "MbeParams")]
+struct Unvalidated {
+    omega_0: f32,
+    l: u8,
+    voiced: Vec<bool>,
+    amplitudes: Vec<f32>,
 }
 
 #[cfg(feature = "serde")]
-mod serde_l_cap_f32 {
-    use super::L_CAP;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(v: &[f32; L_CAP], s: S) -> Result<S::Ok, S::Error> {
-        v.as_slice().serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; L_CAP], D::Error> {
-        let v = Vec::<f32>::deserialize(d)?;
-        if v.len() != L_CAP {
-            return Err(serde::de::Error::invalid_length(
-                v.len(),
-                &format!("{L_CAP}").as_str(),
-            ));
+impl TryFrom<Unvalidated> for MbeParams {
+    type Error = MbeParamsError;
+
+    fn try_from(raw: Unvalidated) -> Result<Self, Self::Error> {
+        let n = usize::from(raw.l);
+        if raw.voiced.len() != L_CAP || raw.amplitudes.len() != L_CAP {
+            return Err(MbeParamsError::LengthMismatch);
         }
-        let mut out = [0.0f32; L_CAP];
-        out.copy_from_slice(&v);
-        Ok(out)
+        if n > L_CAP {
+            return Err(MbeParamsError::HarmonicCountOutOfRange);
+        }
+        Self::new(raw.omega_0, raw.l, &raw.voiced[..n], &raw.amplitudes[..n])
     }
 }
 
@@ -118,7 +120,22 @@ pub enum MbeParamsError {
     HarmonicCountOutOfRange,
     /// A spectral amplitude was negative or non-finite.
     InvalidAmplitude,
+    /// The voicing or amplitude slice does not hold one entry per harmonic.
+    LengthMismatch,
 }
+
+impl core::fmt::Display for MbeParamsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::OmegaOutOfRange => "fundamental frequency is outside (0, π)",
+            Self::HarmonicCountOutOfRange => "harmonic count is outside 9..=56",
+            Self::InvalidAmplitude => "a spectral amplitude is negative or not finite",
+            Self::LengthMismatch => "voicing or amplitude count does not match the harmonic count",
+        })
+    }
+}
+
+impl std::error::Error for MbeParamsError {}
 
 impl MbeParams {
     /// Construct from `ω₀`, `L`, and per-harmonic voicing and amplitude
@@ -145,7 +162,7 @@ impl MbeParams {
         }
         let n = l as usize;
         if voiced.len() != n || amplitudes.len() != n {
-            return Err(MbeParamsError::HarmonicCountOutOfRange);
+            return Err(MbeParamsError::LengthMismatch);
         }
         for &m in amplitudes {
             if !m.is_finite() || m < 0.0 {
@@ -387,5 +404,25 @@ mod tests {
             assert_eq!(p.voiced(i), voiced[i as usize - 1]);
             assert_eq!(p.amplitude(i), amps[i as usize - 1]);
         }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trips_and_rejects_values_the_constructor_would() {
+        let voiced: Vec<bool> = (0..12).map(|i| i % 3 == 0).collect();
+        let amps: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
+        let p = MbeParams::new(0.2, 12, &voiced, &amps).unwrap();
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<MbeParams>(&json).unwrap(), p);
+
+        // A harmonic count past the storage must be an error, not a value
+        // whose accessors index out of bounds.
+        let too_many = json.replace("\"l\":12", "\"l\":200");
+        assert_ne!(too_many, json);
+        assert!(serde_json::from_str::<MbeParams>(&too_many).is_err());
+
+        let bad_omega = json.replace("\"omega_0\":0.2", "\"omega_0\":9.0");
+        assert_ne!(bad_omega, json);
+        assert!(serde_json::from_str::<MbeParams>(&bad_omega).is_err());
     }
 }
