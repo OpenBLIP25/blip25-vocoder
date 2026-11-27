@@ -427,6 +427,7 @@ pub(crate) struct DibitMap {
 
 /// Route each dibit's two bits into the `V` code vectors `table` assigns
 /// them to. Vectors are LSB-first: element `k` at bit `k`.
+#[inline]
 pub(crate) fn deinterleave<const V: usize>(table: &[DibitMap], dibits: &[u8]) -> [u32; V] {
     let mut c = [0u32; V];
     for (entry, d) in table.iter().zip(dibits) {
@@ -437,21 +438,24 @@ pub(crate) fn deinterleave<const V: usize>(table: &[DibitMap], dibits: &[u8]) ->
 }
 
 /// Inverse of [`deinterleave`]: collect one dibit per table row.
+#[inline]
 pub(crate) fn interleave<const S: usize, const V: usize>(
     table: &[DibitMap; S],
     codewords: &[u32; V],
 ) -> [u8; S] {
-    core::array::from_fn(|sym| {
-        let entry = table[sym];
+    let mut dibits = [0u8; S];
+    for (dibit, entry) in dibits.iter_mut().zip(table) {
         let hi = ((codewords[entry.bit1_vec as usize] >> entry.bit1_idx) & 1) as u8;
         let lo = ((codewords[entry.bit0_vec as usize] >> entry.bit0_idx) & 1) as u8;
-        (hi << 1) | lo
-    })
+        *dibit = (hi << 1) | lo;
+    }
+    dibits
 }
 
 /// Soft counterpart of [`deinterleave`]. `soft[2 * sym]` is the high bit of
 /// dibit `sym` and `soft[2 * sym + 1]` the low bit; `place(vec, idx, s)` is
 /// called once per soft bit with the vector and LSB-first index it belongs to.
+#[inline]
 pub(crate) fn soft_deinterleave(
     table: &[DibitMap],
     soft: &[i8],
@@ -483,6 +487,7 @@ pub(crate) fn hard_decisions(soft: &[i8]) -> u32 {
 /// ```
 ///
 /// `u0` is reduced to its 12-bit domain first.
+#[inline]
 pub(crate) fn pn_sequence<const N: usize>(u0: u16) -> [u16; N] {
     let mut pr = [0u16; N];
     pr[0] = (u0 & 0x0FFF) * 16;
@@ -495,6 +500,7 @@ pub(crate) fn pn_sequence<const N: usize>(u0: u16) -> [u16; N] {
 /// Pack the mask bits of a run of PN values, `⌊p_r(n) / 32768⌋` each
 /// (Eqs. 86–93), with the first value at the highest bit — the
 /// first-transmitted bit of the code vector it masks.
+#[inline]
 pub(crate) fn pn_mask(pr: &[u16]) -> u32 {
     pr.iter()
         .fold(0, |mask, &p| (mask << 1) | u32::from(p >> 15))

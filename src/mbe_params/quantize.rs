@@ -36,6 +36,7 @@ macro_rules! dct_kernels {
         /// `cos(π · k · (j + ½) / n)` at `[k * n + j]`, for `n ≤ MAX_DCT_LEN`.
         /// Built on first use; every transform below reads it rather than
         /// calling `cos` per term.
+        #[inline]
         pub(crate) fn cos_table(n: usize) -> &'static [$float] {
             use std::sync::OnceLock;
             static TABLES: OnceLock<Vec<Vec<$float>>> = OnceLock::new();
@@ -59,6 +60,7 @@ macro_rules! dct_kernels {
         /// Inverse DCT over `n = c.len()` points:
         /// `out[j] = Σ_k α(k) · c[k] · cos(π · k · (j + ½) / n)` with
         /// `α(0) = 1` and `α(k) = 2` otherwise.
+        #[inline]
         pub(crate) fn inverse(c: &[$float], out: &mut [$float]) {
             let n = c.len();
             let cos = cos_table(n);
@@ -75,6 +77,7 @@ macro_rules! dct_kernels {
         /// Forward DCT sums over `n = x.len()` points, before normalisation:
         /// `out[k] = Σ_j x[j] · cos(π · k · (j + ½) / n)`. The `1/n` factor
         /// is left to the caller, which applies it in its own form.
+        #[inline]
         pub(crate) fn forward_sums(x: &[$float], out: &mut [$float]) {
             let n = x.len();
             let cos = cos_table(n);
