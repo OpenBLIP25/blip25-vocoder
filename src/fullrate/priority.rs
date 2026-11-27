@@ -18,11 +18,8 @@ include!("../generated/imbe_bit_priority.rs");
 /// `b̂_{58}`, so the parameter array needs `59` slots (indices 0..=58).
 pub(crate) const PARAM_MAX: usize = 59;
 
-/// Minimum full-rate harmonic count. Matches [`crate::mbe_params::L_MIN`].
-pub const L_MIN: u8 = 9;
-
-/// Maximum full-rate harmonic count. Matches [`crate::mbe_params::L_MAX`].
-pub const L_MAX: u8 = 56;
+/// The full-rate harmonic-count range, which is the codec-wide one.
+pub use crate::mbe_params::{L_MAX, L_MIN};
 
 /// Prioritize a quantized full-rate parameter array `b̂₀..b̂_{L+2}`
 /// into the 8 info vectors `û₀..û₇`.
@@ -34,13 +31,7 @@ pub const L_MAX: u8 = 56;
 /// Panics in debug builds if `l` is outside `[L_MIN, L_MAX]`.
 pub fn prioritize(b: &[u16; PARAM_MAX], l: u8) -> [u16; 8] {
     debug_assert!((L_MIN..=L_MAX).contains(&l), "L out of range");
-    let l_idx = (l - L_MIN) as usize;
-    let mut u = [0u16; 8];
-    for m in &IMBE_BIT_MAP[l_idx] {
-        let bit = (b[m.src_param as usize] >> m.src_bit) & 1;
-        u[m.dst_vec as usize] |= bit << m.dst_bit;
-    }
-    u
+    crate::bits::prioritize(&IMBE_BIT_MAP[(l - L_MIN) as usize], b)
 }
 
 /// Deprioritize 8 info vectors `û₀..û₇` into a quantized parameter
@@ -53,18 +44,15 @@ pub fn prioritize(b: &[u16; PARAM_MAX], l: u8) -> [u16; 8] {
 /// Panics in debug builds if `l` is outside `[L_MIN, L_MAX]`.
 pub fn deprioritize(u: &[u16; 8], l: u8) -> [u16; PARAM_MAX] {
     debug_assert!((L_MIN..=L_MAX).contains(&l), "L out of range");
-    let l_idx = (l - L_MIN) as usize;
-    let mut b = [0u16; PARAM_MAX];
-    for m in &IMBE_BIT_MAP[l_idx] {
-        let bit = (u[m.dst_vec as usize] >> m.dst_bit) & 1;
-        b[m.src_param as usize] |= bit << m.src_bit;
-    }
-    b
+    crate::bits::deprioritize(&IMBE_BIT_MAP[(l - L_MIN) as usize], u)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::frame::INFO_WIDTHS;
     use super::*;
+    use crate::bits::low_bits;
+    use crate::bits::testutil::Lcg;
 
     /// Maximum valid src_param observed for a given L in the table
     /// (i.e. b̂_{L+2}). Useful for constructing valid `b` arrays.
@@ -91,19 +79,12 @@ mod tests {
 
     fn sample_b(l: u8, seed: u32) -> [u16; PARAM_MAX] {
         let mut b = [0u16; PARAM_MAX];
-        let mut state = seed;
+        let mut lcg = Lcg(seed);
         for src in 0..=max_src_param_for(l) {
-            let w = param_width(l, src) as u32;
-            if w == 0 {
-                continue;
+            let w = param_width(l, src);
+            if w > 0 {
+                b[src as usize] = (lcg.next() as u16) & low_bits(w);
             }
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            let mask = if w == 16 {
-                u16::MAX
-            } else {
-                ((1u32 << w) - 1) as u16
-            };
-            b[src as usize] = (state as u16) & mask;
         }
         b
     }
@@ -115,10 +96,12 @@ mod tests {
                 let b = sample_b(l, seed ^ u32::from(l));
                 let u = prioritize(&b, l);
                 // All dst bits must fit within their vector widths.
-                let widths = [12u8, 12, 12, 12, 11, 11, 11, 7];
-                for (i, &w) in widths.iter().enumerate() {
-                    let mask = if w == 16 { u16::MAX } else { (1u16 << w) - 1 };
-                    assert_eq!(u[i] & !mask, 0, "L={l}: û{i} has bits beyond width {w}");
+                for (i, &w) in INFO_WIDTHS.iter().enumerate() {
+                    assert_eq!(
+                        u[i] & !low_bits(w),
+                        0,
+                        "L={l}: û{i} has bits beyond width {w}"
+                    );
                 }
                 let b2 = deprioritize(&u, l);
                 assert_eq!(b2, b, "L={l}, seed=0x{seed:08x}");

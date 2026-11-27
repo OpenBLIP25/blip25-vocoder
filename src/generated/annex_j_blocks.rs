@@ -4,7 +4,7 @@
 // published standard. Read verbatim: do not reformat, "clean up", or
 // reconstruct these values from a formula.
 
-pub(crate) const IMBE_BLOCK_LENGTHS: [[u8; 6]; 48] = [
+pub(crate) static IMBE_BLOCK_LENGTHS: [[u8; 6]; 48] = [
     [1, 1, 1, 2, 2, 2], // L = 9
     [1, 1, 2, 2, 2, 2], // L = 10
     [1, 2, 2, 2, 2, 2], // L = 11

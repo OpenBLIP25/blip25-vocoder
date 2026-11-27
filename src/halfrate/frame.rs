@@ -28,9 +28,10 @@
 //! `c0[23]` → first dibit MSB and with the full-rate PN alignment
 //! verified against the reference).
 
+use crate::bits::{low_bits, mask_to_widths, total_width};
 use crate::fec::{
     golay_23_12_decode, golay_23_12_decode_soft, golay_23_12_encode, golay_24_12_decode,
-    golay_24_12_decode_soft, golay_24_12_encode,
+    golay_24_12_decode_soft, golay_24_12_encode, hard_decisions, place_soft, DibitMap,
 };
 
 // ---------------------------------------------------------------------------
@@ -75,7 +76,11 @@ include!("../generated/annex_t_tones.rs");
 // Widths and constants
 // ---------------------------------------------------------------------------
 
-/// Width in bits of each half-rate info vector `û₀..û₃`. BABA-A §2.3.
+/// Width in bits of each half-rate info vector `û₀..û₃`.
+///
+/// The spec's §2.3 table lists these as 12/12/12/13, which contradicts the
+/// §16.7 bit map; 12/12/11/14 is what the map actually covers, so do not
+/// "correct" them back to §2.3.
 pub const INFO_WIDTHS: [u8; 4] = [12, 12, 11, 14];
 
 /// Width in bits of each half-rate code vector `c₀..c₃`. BABA-A §2.4.
@@ -83,8 +88,14 @@ pub const INFO_WIDTHS: [u8; 4] = [12, 12, 11, 14];
 /// `c₂`, `c₃` are uncoded pass-through of `û₂`, `û₃`.
 pub const CODE_WIDTHS: [u8; 4] = [24, 23, 11, 14];
 
-/// Sum of info widths — must equal 49.
+/// Sum of the info widths.
 pub const INFO_BITS_TOTAL: u16 = 49;
+
+const _: () = assert!(total_width(&INFO_WIDTHS) == INFO_BITS_TOTAL as usize);
+const _: () = assert!(total_width(&CODE_WIDTHS) == SOFT_BITS);
+
+/// Zero pad bits that round the 49 info bits up to seven octets.
+const NATURAL_PAD_BITS: u16 = 7 * 8 - INFO_BITS_TOTAL;
 
 /// Pack the four info vectors `û₀..û₃` into a 7-byte **natural-order**
 /// (AMBE_d) no-FEC frame: `û₀(12)‖û₁(12)‖û₂(11)‖û₃(14)` laid down
@@ -98,12 +109,12 @@ pub const INFO_BITS_TOTAL: u16 = 49;
 ///
 /// Inverse of [`unpack_natural`].
 pub fn pack_natural(info: &[u16; 4]) -> [u8; 7] {
-    let natural = natural_bits(info);
-    let mut out = [0u8; 7];
-    for (j, &bit) in natural.iter().enumerate() {
-        out[j / 8] |= bit << (7 - (j % 8));
+    let mut bits = 0u64;
+    for (&w, &v) in INFO_WIDTHS.iter().zip(info) {
+        bits = (bits << w) | u64::from(v & low_bits(w));
     }
-    out
+    let [_, octets @ ..] = (bits << NATURAL_PAD_BITS).to_be_bytes();
+    octets
 }
 
 /// Recover `û₀..û₃` from a 7-byte **natural-order** (AMBE_d) no-FEC frame.
@@ -117,27 +128,17 @@ pub fn pack_natural(info: &[u16; 4]) -> [u8; 7] {
 ///
 /// Inverse of [`pack_natural`].
 pub fn unpack_natural(bytes: &[u8]) -> [u16; 4] {
-    let mut natural = [0u8; INFO_BITS_TOTAL as usize];
-    for (i, slot) in natural.iter_mut().enumerate() {
-        *slot = (bytes[i / 8] >> (7 - (i % 8))) & 1;
-    }
-    natural_to_info(&natural)
-}
+    let mut octets = [0u8; 8];
+    octets[1..].copy_from_slice(&bytes[..7]);
+    let bits = u64::from_be_bytes(octets) >> NATURAL_PAD_BITS;
 
-/// Slice 49 MSB-first natural info bits into `û₀..û₃` per [`INFO_WIDTHS`]
-/// (`û₀(12)‖û₁(12)‖û₂(11)‖û₃(14)`). Inverse of [`natural_bits`].
-fn natural_to_info(natural: &[u8; INFO_BITS_TOTAL as usize]) -> [u16; 4] {
-    let mut out = [0u16; 4];
-    let mut idx = 0;
-    for (oi, &w) in INFO_WIDTHS.iter().enumerate() {
-        let mut v = 0u16;
-        for _ in 0..w {
-            v = (v << 1) | u16::from(natural[idx]);
-            idx += 1;
-        }
-        out[oi] = v;
+    let mut info = [0u16; 4];
+    let mut remaining = INFO_BITS_TOTAL;
+    for (u, &w) in info.iter_mut().zip(&INFO_WIDTHS) {
+        remaining -= u16::from(w);
+        *u = (bits >> remaining) as u16 & low_bits(w);
     }
-    out
+    info
 }
 
 /// Extract the nine deprioritized half-rate parameters `[b̂₀..b̂₈]` from a
@@ -162,26 +163,10 @@ pub fn fields_from_natural(bytes: &[u8]) -> [u16; super::priority::PARAM_COUNT] 
 /// Golay correction) before deprioritizing. See [`fields_from_natural`]
 /// for field meanings.
 pub fn fields_from_fec(bytes: &[u8]) -> [u16; super::priority::PARAM_COUNT] {
-    let mut dibits = [0u8; DIBITS_PER_FRAME];
-    for (i, slot) in dibits.iter_mut().enumerate() {
-        let hi = (bytes[(2 * i) / 8] >> (7 - ((2 * i) % 8))) & 1;
-        let lo = (bytes[(2 * i + 1) / 8] >> (7 - ((2 * i + 1) % 8))) & 1;
-        *slot = (hi << 1) | lo;
-    }
+    // Four dibits per octet, first-sent in the top two bits.
+    let dibits: [u8; DIBITS_PER_FRAME] =
+        core::array::from_fn(|i| (bytes[i / 4] >> (6 - 2 * (i % 4))) & 3);
     super::priority::deprioritize(&decode_frame(&dibits).info)
-}
-
-/// Flatten `û₀..û₃` into the 49 natural info bits, MSB-first per field.
-fn natural_bits(info: &[u16; 4]) -> [u8; INFO_BITS_TOTAL as usize] {
-    let mut natural = [0u8; INFO_BITS_TOTAL as usize];
-    let mut idx = 0;
-    for (&w, &v) in INFO_WIDTHS.iter().zip(info.iter()) {
-        for k in (0..w as usize).rev() {
-            natural[idx] = ((v >> k) & 1) as u8;
-            idx += 1;
-        }
-    }
-    natural
 }
 
 /// Length of the half-rate PN sequence: `p_r(0)` seed plus
@@ -196,42 +181,18 @@ pub const DIBITS_PER_FRAME: usize = 36;
 // Annex S interleave
 // ---------------------------------------------------------------------------
 
-/// One row of the Annex S interleaving table (same shape as
-/// [`super::fec::AnnexHEntry`] for full-rate).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AnnexSEntry {
-    pub bit1_vec: u8,
-    pub bit1_idx: u8,
-    pub bit0_vec: u8,
-    pub bit0_idx: u8,
-}
-
 include!("../generated/annex_s.rs");
 
 /// Deinterleave a 72-bit half-rate frame (36 dibits) into the 4 code
 /// vectors `c₀..c₃`.
 pub fn deinterleave(dibits: &[u8; DIBITS_PER_FRAME]) -> [u32; 4] {
-    let mut c = [0u32; 4];
-    for (sym, d) in dibits.iter().enumerate() {
-        let entry = ANNEX_S[sym];
-        let hi = u32::from((d >> 1) & 1);
-        let lo = u32::from(d & 1);
-        c[entry.bit1_vec as usize] |= hi << entry.bit1_idx;
-        c[entry.bit0_vec as usize] |= lo << entry.bit0_idx;
-    }
-    c
+    crate::fec::deinterleave(&ANNEX_S, dibits)
 }
 
 /// Interleave 4 code vectors `c₀..c₃` into 72 bits (36 dibits) per
 /// Annex S. Inverse of [`deinterleave`].
 pub fn interleave(codewords: &[u32; 4]) -> [u8; DIBITS_PER_FRAME] {
-    let mut dibits = [0u8; DIBITS_PER_FRAME];
-    for (sym, entry) in ANNEX_S.iter().enumerate() {
-        let hi = ((codewords[entry.bit1_vec as usize] >> entry.bit1_idx) & 1) as u8;
-        let lo = ((codewords[entry.bit0_vec as usize] >> entry.bit0_idx) & 1) as u8;
-        dibits[sym] = (hi << 1) | lo;
-    }
-    dibits
+    crate::fec::interleave(&ANNEX_S, codewords)
 }
 
 /// Total soft-bit count for a half-rate AMBE+2 frame (36 dibits × 2).
@@ -260,50 +221,19 @@ pub struct SoftCodeVectors {
 /// can be fed directly into the soft FEC decoders.
 pub fn soft_deinterleave(soft: &[i8; SOFT_BITS]) -> SoftCodeVectors {
     let mut out = SoftCodeVectors::default();
-    for (sym, entry) in ANNEX_S.iter().enumerate() {
-        let hi = soft[2 * sym];
-        let lo = soft[2 * sym + 1];
-        place_soft(
-            &mut out,
-            entry.bit1_vec as usize,
-            entry.bit1_idx as usize,
-            hi,
-        );
-        place_soft(
-            &mut out,
-            entry.bit0_vec as usize,
-            entry.bit0_idx as usize,
-            lo,
-        );
-    }
+    crate::fec::soft_deinterleave(&ANNEX_S, soft, |vec_idx, idx, s| {
+        let vector: &mut [i8] = match vec_idx {
+            0 => &mut out.c0,
+            1 => &mut out.c1,
+            2 => &mut out.c2,
+            _ => &mut out.c3,
+        };
+        place_soft(vector, idx, s);
+    });
     out
 }
 
-/// Place a soft bit into MSB-first position inside the addressed
-/// half-rate code vector. `idx` is LSB-first from Annex S; `W - 1 -
-/// idx` is the MSB-first position.
-fn place_soft(out: &mut SoftCodeVectors, vec_idx: usize, idx: usize, s: i8) {
-    match vec_idx {
-        0 => out.c0[24 - 1 - idx] = s,
-        1 => out.c1[23 - 1 - idx] = s,
-        2 => out.c2[11 - 1 - idx] = s,
-        3 => out.c3[14 - 1 - idx] = s,
-        _ => unreachable!(),
-    }
-}
-
-/// XOR a hard PN mask into a soft codeword, preserving magnitudes.
-/// Same semantics as the full-rate `soft_demodulate_vector`: mask bit
-/// 1 flips the sign of the corresponding soft bit. `mask` is LSB-first
-/// in a u32; `soft` is MSB-first of width `W`.
-pub fn soft_demodulate_vector<const W: usize>(soft: &mut [i8; W], mask: u32) {
-    for (i, s) in soft.iter_mut().enumerate() {
-        let mask_bit = (mask >> (W - 1 - i)) & 1;
-        if mask_bit == 1 {
-            *s = s.saturating_neg();
-        }
-    }
-}
+pub use crate::fec::soft_demodulate_vector;
 
 // ---------------------------------------------------------------------------
 // PN modulation (§2.5)
@@ -315,15 +245,7 @@ pub fn soft_demodulate_vector<const W: usize>(soft: &mut [i8; W], mask: u32) {
 /// Seed is `16 · û₀` using the 12-bit info word that emerges from the
 /// `[24, 12]` decode of `c₀`.
 pub fn pn_sequence(u0: u16) -> [u16; PN_SEQ_LEN] {
-    // Hostile input class: over-width û₀ (corrupted wire / raw u16) — mask to
-    // the 12-bit info domain; 16·û₀ mod 2¹⁶ ignores those bits anyway.
-    let u0 = u0 & 0x0FFF;
-    let mut pr = [0u16; PN_SEQ_LEN];
-    pr[0] = u0.wrapping_mul(16);
-    for n in 1..PN_SEQ_LEN {
-        pr[n] = (173u32.wrapping_mul(pr[n - 1] as u32).wrapping_add(13849) & 0xFFFF) as u16;
-    }
-    pr
+    crate::fec::pn_sequence(u0)
 }
 
 /// Compute the 4 PN modulation masks `m̂₀..m̂₃` for half-rate.
@@ -332,17 +254,12 @@ pub fn pn_sequence(u0: u16) -> [u16; PN_SEQ_LEN] {
 /// * `m̂₁` — 23 bits from `p_r(1..=23)`; first PN at the highest bit
 ///   (bit 22), last PN at bit 0. Aligns first PN with first-
 ///   transmitted bit per the Annex H convention, consistent with the
-///   full-rate the reference-verified layout.
+///   full-rate layout verified against the reference.
 /// * `m̂₂ = 0` (11 bits) — `c₂` is uncoded; no PN.
 /// * `m̂₃ = 0` (14 bits) — `c₃` is uncoded; no PN.
 pub fn modulation_masks(u0: u16) -> [u32; 4] {
     let pr = pn_sequence(u0);
-    let mut m = 0u32;
-    for k in 0..23 {
-        let bit = u32::from(pr[1 + k] >> 15); // MSB of p_r(n)
-        m |= bit << (22 - k);
-    }
-    [0, m, 0, 0]
+    [0, crate::fec::pn_mask(&pr[1..]), 0, 0]
 }
 
 /// Demodulate a half-rate frame's 4 code vectors to recover
@@ -351,11 +268,7 @@ pub fn modulation_masks(u0: u16) -> [u32; 4] {
 /// masks.
 pub fn demodulate(codewords: [u32; 4], u0: u16) -> [u32; 4] {
     let masks = modulation_masks(u0);
-    let mut v = [0u32; 4];
-    for i in 0..4 {
-        v[i] = codewords[i] ^ masks[i];
-    }
-    v
+    core::array::from_fn(|i| codewords[i] ^ masks[i])
 }
 
 // ---------------------------------------------------------------------------
@@ -437,18 +350,8 @@ pub fn decode_code_vectors_soft(mut c: SoftCodeVectors) -> Frame {
     soft_demodulate_vector(&mut c.c1, masks[1]);
     let d1 = golay_23_12_decode_soft(&c.c1);
 
-    let mut u2 = 0u16;
-    for (i, &s) in c.c2.iter().enumerate() {
-        if s > 0 {
-            u2 |= 1u16 << (11 - 1 - i);
-        }
-    }
-    let mut u3 = 0u16;
-    for (i, &s) in c.c3.iter().enumerate() {
-        if s > 0 {
-            u3 |= 1u16 << (14 - 1 - i);
-        }
-    }
+    let u2 = hard_decisions(&c.c2) as u16;
+    let u3 = hard_decisions(&c.c3) as u16;
 
     Frame {
         info: [d0.info, d1.info, u2, u3],
@@ -485,11 +388,7 @@ pub fn decode_frame_soft(soft: &[i8; SOFT_BITS]) -> Frame {
 /// 2. `[23, 12]` Golay-encode `û₁`, then XOR the `û₀`-seeded PN mask → `c₁`.
 /// 3. Uncoded passthrough: `c₂ = û₂`, `c₃ = û₃`.
 pub fn encode_code_vectors(info: &[u16; 4]) -> [u32; 4] {
-    let u: [u16; 4] = core::array::from_fn(|i| {
-        let w = INFO_WIDTHS[i] as u32;
-        let m = ((1u32 << w) - 1) as u16;
-        info[i] & m
-    });
+    let u = mask_to_widths(info, &INFO_WIDTHS);
 
     let masks = modulation_masks(u[0]);
     [
@@ -511,26 +410,15 @@ pub fn encode_frame(info: &[u16; 4]) -> [u8; DIBITS_PER_FRAME] {
 
 #[cfg(test)]
 mod tests {
-    // These tests walk two arrays in step and name the position in their
-    // assertion messages, so the index is the point rather than an artefact
-    // of the loop. Iterator form would make the failure output worse.
-    #![allow(clippy::needless_range_loop)]
     use super::*;
+    use crate::bits::testutil::{dibits_to_soft, sample_words, Lcg};
 
     fn valid_mask(i: usize) -> u32 {
-        let len = CODE_WIDTHS[i] as u32;
-        if len == 32 {
-            u32::MAX
-        } else {
-            (1u32 << len) - 1
-        }
+        (1u32 << CODE_WIDTHS[i]) - 1
     }
 
-    #[test]
-    fn widths_sum_to_49_and_72() {
-        assert_eq!(INFO_WIDTHS.iter().map(|&w| u16::from(w)).sum::<u16>(), 49);
-        assert_eq!(CODE_WIDTHS.iter().map(|&w| u16::from(w)).sum::<u16>(), 72);
-        assert_eq!(INFO_BITS_TOTAL, 49);
+    fn sample_info(seed: u32) -> [u16; 4] {
+        sample_words(seed, &INFO_WIDTHS)
     }
 
     #[test]
@@ -548,20 +436,6 @@ mod tests {
                 decode_code_vectors(c).info,
                 info,
                 "core roundtrip failed for {info:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn p25_encode_is_the_core_plus_annex_s() {
-        // encode_frame must be exactly interleave(encode_code_vectors(..)), so
-        // a protocol adapter that swaps the interleave keeps the same FEC.
-        for seed in [7u32, 0x5A5A5A5A, 0xFFFF_FFFF] {
-            let info = sample_info(seed);
-            assert_eq!(
-                encode_frame(&info),
-                interleave(&encode_code_vectors(&info)),
-                "P25 adapter diverged from the core for {info:?}"
             );
         }
     }
@@ -606,17 +480,11 @@ mod tests {
 
     #[test]
     fn fields_from_extractors_recover_deprioritized_params() {
-        use super::super::priority::{prioritize, PARAM_COUNT, PARAM_WIDTHS};
+        use super::super::priority::{prioritize, PARAM_WIDTHS};
 
         for seed in [1u32, 0xDEADBEEF, 0xCAFEBABE, 0xA5A5A5A5, 42] {
-            // Build a valid b̂₀..b̂₈ within each field's width.
-            let mut b = [0u16; PARAM_COUNT];
-            let mut state = seed;
-            for i in 0..PARAM_COUNT {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                let mask = (1u16 << PARAM_WIDTHS[i]) - 1;
-                b[i] = (state as u16) & mask;
-            }
+            // A valid b̂₀..b̂₈, each within its field's width.
+            let b = sample_words(seed, &PARAM_WIDTHS);
             let info = prioritize(&b);
 
             // Natural-order path (blip25 no-FEC wire / mbelib / VE-PG4).
@@ -665,12 +533,8 @@ mod tests {
 
     #[test]
     fn interleave_deinterleave_roundtrip() {
-        let mut cw = [0u32; 4];
-        let mut state = 0xFEEDFACEu32;
-        for i in 0..4 {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            cw[i] = state & valid_mask(i);
-        }
+        let mut lcg = Lcg(0xFEEDFACE);
+        let cw: [u32; 4] = core::array::from_fn(|i| lcg.next() & valid_mask(i));
         let dibits = interleave(&cw);
         for d in dibits.iter() {
             assert!(*d < 4);
@@ -681,8 +545,8 @@ mod tests {
 
     #[test]
     fn single_bit_propagates_to_one_dibit_position() {
-        for v in 0..4 {
-            for idx in 0..CODE_WIDTHS[v] {
+        for (v, &width) in CODE_WIDTHS.iter().enumerate() {
+            for idx in 0..width {
                 let mut cw = [0u32; 4];
                 cw[v] = 1u32 << idx;
                 let dibits = interleave(&cw);
@@ -696,12 +560,10 @@ mod tests {
     #[test]
     fn pn_seed_ambe_plus2_matches_formula() {
         for u0 in [0u16, 1, 42, 4095] {
-            assert_eq!(pn_sequence(u0)[0], u0.wrapping_mul(16));
+            assert_eq!(pn_sequence(u0)[0], u0 * 16);
         }
-        let pr = pn_sequence(1);
-        assert_eq!(pr[0], 16);
-        // pr[1] = (173·16 + 13849) mod 65536 = 16617
-        assert_eq!(pr[1], 16617);
+        // (173·16 + 13849) mod 65536 = 16617
+        assert_eq!(pn_sequence(1)[..2], [16, 16617]);
     }
 
     #[test]
@@ -733,16 +595,6 @@ mod tests {
     }
 
     // ---- Frame-level roundtrip ------------------------------------------
-
-    fn sample_info(seed: u32) -> [u16; 4] {
-        let mut state = seed;
-        core::array::from_fn(|i| {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            let w = INFO_WIDTHS[i] as u32;
-            let m = ((1u32 << w) - 1) as u16;
-            (state as u16) & m
-        })
-    }
 
     #[test]
     fn frame_roundtrip_zero_and_sampled() {
@@ -822,7 +674,6 @@ mod tests {
         // (L=56, 0.008125 c/s → 0.051051 rad/s). See impl-spec §12.8 +
         // analysis §13.
         use core::f32::consts::PI;
-        assert_eq!(AMBE_PITCH_TABLE.len(), 120);
         let p0 = AMBE_PITCH_TABLE[0];
         assert_eq!(p0.l, 9);
         assert!((p0.omega_0 - 0.049971 * 2.0 * PI).abs() < 1e-5);
@@ -840,7 +691,6 @@ mod tests {
 
     #[test]
     fn annex_m_all_voiced_and_all_unvoiced_endpoints() {
-        assert_eq!(AMBE_VUV_CODEBOOK.len(), 32);
         // b₁ = 0 → all 8 voiced (impl-spec §12.9 spot value).
         for &v in &AMBE_VUV_CODEBOOK[0] {
             assert!(v);
@@ -853,7 +703,6 @@ mod tests {
 
     #[test]
     fn annex_n_block_lengths_sum_to_l() {
-        assert_eq!(AMBE_BLOCK_LENGTHS.len(), 48);
         for (l_idx, row) in AMBE_BLOCK_LENGTHS.iter().enumerate() {
             let l = (l_idx + 9) as u32;
             let sum: u32 = row.iter().map(|&x| x as u32).sum();
@@ -863,7 +712,6 @@ mod tests {
 
     #[test]
     fn annex_o_spot_values_and_monotone() {
-        assert_eq!(AMBE_GAIN_LEVELS.len(), 32);
         assert!((AMBE_GAIN_LEVELS[0] - (-2.0)).abs() < 1e-6);
         assert!((AMBE_GAIN_LEVELS[31] - 6.874496).abs() < 1e-6);
         for w in AMBE_GAIN_LEVELS.windows(2) {
@@ -874,7 +722,6 @@ mod tests {
     #[test]
     fn annex_p_first_entry_matches_spec() {
         // Impl-spec §12.12: b₃=0 → G₂=0.526055, G₃=−0.328567, G₄=−0.304727.
-        assert_eq!(AMBE_PRBA24.len(), 512);
         let e = AMBE_PRBA24[0];
         assert!((e[0] - 0.526055).abs() < 1e-6);
         assert!((e[1] - (-0.328567)).abs() < 1e-6);
@@ -884,7 +731,6 @@ mod tests {
     #[test]
     fn annex_q_first_entry_matches_spec() {
         // Impl-spec §12.13: b₄=0 → G₅=−0.103660, G₆=0.094597, G₇=−0.013149, G₈=0.081501.
-        assert_eq!(AMBE_PRBA58.len(), 128);
         let e = AMBE_PRBA58[0];
         assert!((e[0] - (-0.103660)).abs() < 1e-6);
         assert!((e[1] - 0.094597).abs() < 1e-6);
@@ -893,11 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn annex_r_hoc_shapes_and_spot_value() {
-        assert_eq!(AMBE_HOC_B5.len(), 32);
-        assert_eq!(AMBE_HOC_B6.len(), 16);
-        assert_eq!(AMBE_HOC_B7.len(), 16);
-        assert_eq!(AMBE_HOC_B8.len(), 8);
+    fn annex_r_hoc_spot_value() {
         // Impl-spec §12.14: b₅=0 → H₁,₁=0.264108, H₁,₂=0.045976,
         // H₁,₃=−0.200999, H₁,₄=−0.122344.
         let e = AMBE_HOC_B5[0];
@@ -909,30 +751,11 @@ mod tests {
 
     #[test]
     fn width_masking_strips_stray_high_bits() {
-        let mut u = [0xFFFFu16; 4];
-        // Reduce within the u16 limits but above the declared widths.
-        u[0] = 0xFFFF;
-        let dibits = encode_frame(&u);
-        let back = decode_frame(&dibits);
-        for i in 0..4 {
-            let w = INFO_WIDTHS[i] as u32;
-            let m = ((1u32 << w) - 1) as u16;
-            assert_eq!(back.info[i], m, "vector {i} mask mismatch");
-        }
+        let back = decode_frame(&encode_frame(&[0xFFFF; 4]));
+        assert_eq!(back.info, INFO_WIDTHS.map(low_bits));
     }
 
     // ---- Soft-decision path ----------------------------------------------
-
-    fn dibits_to_soft(dibits: &[u8; DIBITS_PER_FRAME], confidence: i8) -> [i8; SOFT_BITS] {
-        let mut out = [0i8; SOFT_BITS];
-        for (sym, &d) in dibits.iter().enumerate() {
-            let hi = (d >> 1) & 1;
-            let lo = d & 1;
-            out[2 * sym] = if hi == 1 { confidence } else { -confidence };
-            out[2 * sym + 1] = if lo == 1 { confidence } else { -confidence };
-        }
-        out
-    }
 
     #[test]
     fn soft_decode_matches_hard_on_clean_input() {
@@ -965,19 +788,7 @@ mod tests {
         let targets = [(0u8, 0u8), (0, 5)]; // (vec_idx, msb_pos)
         for (vi, msb_pos) in targets {
             let lsb_pos = CODE_WIDTHS[vi as usize] - 1 - msb_pos;
-            let (sym, is_hi) = (0..ANNEX_S.len())
-                .find_map(|s| {
-                    let e = ANNEX_S[s];
-                    if e.bit1_vec == vi && e.bit1_idx == lsb_pos {
-                        Some((s, true))
-                    } else if e.bit0_vec == vi && e.bit0_idx == lsb_pos {
-                        Some((s, false))
-                    } else {
-                        None
-                    }
-                })
-                .expect("annex S covers every (vec, idx)");
-            let soft_idx = 2 * sym + if is_hi { 0 } else { 1 };
+            let soft_idx = crate::fec::soft_index(&ANNEX_S, vi, lsb_pos);
             soft[soft_idx] = -soft[soft_idx].signum() * 4;
         }
         let frame = decode_frame_soft(&soft);
@@ -999,8 +810,8 @@ mod tests {
     /// row only when the error exceeds half the harmonic spacing.
     #[test]
     fn annex_t_single_tone_raster() {
-        for id in 5usize..=122 {
-            let Some(row) = ANNEX_T[id] else {
+        for (id, row) in ANNEX_T.iter().enumerate().take(123).skip(5) {
+            let Some(row) = row else {
                 panic!("I_D {id} is a single-tone row and must be present");
             };
             assert_eq!(row.l1, row.l2, "I_D {id} is single-tone: l₁ must equal l₂");

@@ -386,9 +386,7 @@ fn chase_decode<const N: usize, const DEPTH: usize>(
     max_flips: u32,
     correct: impl Fn(u32) -> (FecDecoded, u32),
 ) -> FecDecoded {
-    let hard = soft
-        .iter()
-        .fold(0u32, |word, &s| (word << 1) | u32::from(s > 0));
+    let hard = hard_decisions(soft);
     // `soft[i]` lines up with codeword bit `N - 1 - i`.
     let weak = least_reliable_positions::<N, DEPTH>(soft).map(|pos| 1u32 << (N - 1 - pos));
 
@@ -409,6 +407,131 @@ fn chase_decode<const N: usize, const DEPTH: usize>(
         }
     }
     best.1
+}
+
+// ---------------------------------------------------------------------------
+// Framing shared by the full-rate and half-rate wire layouts
+// ---------------------------------------------------------------------------
+
+/// One row of an interleaving table (BABA-A Annex H for full rate, Annex S
+/// for half rate). Each dibit symbol carries two bits; this records which
+/// code vector and which bit index within that vector each of them belongs
+/// to. `bit1_*` is the dibit's high bit (sent first), `bit0_*` the low bit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DibitMap {
+    pub bit1_vec: u8,
+    pub bit1_idx: u8,
+    pub bit0_vec: u8,
+    pub bit0_idx: u8,
+}
+
+/// Route each dibit's two bits into the `V` code vectors `table` assigns
+/// them to. Vectors are LSB-first: element `k` at bit `k`.
+pub(crate) fn deinterleave<const V: usize>(table: &[DibitMap], dibits: &[u8]) -> [u32; V] {
+    let mut c = [0u32; V];
+    for (entry, d) in table.iter().zip(dibits) {
+        c[entry.bit1_vec as usize] |= u32::from((d >> 1) & 1) << entry.bit1_idx;
+        c[entry.bit0_vec as usize] |= u32::from(d & 1) << entry.bit0_idx;
+    }
+    c
+}
+
+/// Inverse of [`deinterleave`]: collect one dibit per table row.
+pub(crate) fn interleave<const S: usize, const V: usize>(
+    table: &[DibitMap; S],
+    codewords: &[u32; V],
+) -> [u8; S] {
+    core::array::from_fn(|sym| {
+        let entry = table[sym];
+        let hi = ((codewords[entry.bit1_vec as usize] >> entry.bit1_idx) & 1) as u8;
+        let lo = ((codewords[entry.bit0_vec as usize] >> entry.bit0_idx) & 1) as u8;
+        (hi << 1) | lo
+    })
+}
+
+/// Soft counterpart of [`deinterleave`]. `soft[2 * sym]` is the high bit of
+/// dibit `sym` and `soft[2 * sym + 1]` the low bit; `place(vec, idx, s)` is
+/// called once per soft bit with the vector and LSB-first index it belongs to.
+pub(crate) fn soft_deinterleave(
+    table: &[DibitMap],
+    soft: &[i8],
+    mut place: impl FnMut(usize, usize, i8),
+) {
+    for (entry, pair) in table.iter().zip(soft.chunks_exact(2)) {
+        place(entry.bit1_vec as usize, entry.bit1_idx as usize, pair[0]);
+        place(entry.bit0_vec as usize, entry.bit0_idx as usize, pair[1]);
+    }
+}
+
+/// Store `s` at LSB-first index `idx` of an MSB-first soft vector.
+pub(crate) fn place_soft(vector: &mut [i8], idx: usize, s: i8) {
+    vector[vector.len() - 1 - idx] = s;
+}
+
+/// Hard decisions of an MSB-first soft vector, packed with `soft[0]` as the
+/// most significant bit.
+pub(crate) fn hard_decisions(soft: &[i8]) -> u32 {
+    soft.iter()
+        .fold(0, |word, &s| (word << 1) | u32::from(s > 0))
+}
+
+/// The PN sequence of BABA-A §1.6 Eqs. 84–85, shared by both rates:
+///
+/// ```text
+/// p_r(0) = 16 · û₀                              û₀ ∈ [0, 4095]
+/// p_r(n) = (173 · p_r(n-1) + 13849) mod 65536   1 ≤ n < N
+/// ```
+///
+/// `u0` is reduced to its 12-bit domain first.
+pub(crate) fn pn_sequence<const N: usize>(u0: u16) -> [u16; N] {
+    let mut pr = [0u16; N];
+    pr[0] = (u0 & 0x0FFF) * 16;
+    for n in 1..N {
+        pr[n] = pr[n - 1].wrapping_mul(173).wrapping_add(13849);
+    }
+    pr
+}
+
+/// Pack the mask bits of a run of PN values, `⌊p_r(n) / 32768⌋` each
+/// (Eqs. 86–93), with the first value at the highest bit — the
+/// first-transmitted bit of the code vector it masks.
+pub(crate) fn pn_mask(pr: &[u16]) -> u32 {
+    pr.iter()
+        .fold(0, |mask, &p| (mask << 1) | u32::from(p >> 15))
+}
+
+/// XOR a hard PN mask into a soft codeword vector, preserving magnitudes.
+/// Each mask bit that is 1 flips the sign of the corresponding soft bit;
+/// 0 leaves it alone.
+///
+/// `mask` is LSB-first (element `k` at bit `k`), as the hard modulation
+/// masks are. `soft` is MSB-first of width `W`: position 0 of `soft`
+/// corresponds to bit `W - 1` of `mask`.
+pub fn soft_demodulate_vector<const W: usize>(soft: &mut [i8; W], mask: u32) {
+    for (i, s) in soft.iter_mut().enumerate() {
+        if (mask >> (W - 1 - i)) & 1 == 1 {
+            *s = s.saturating_neg();
+        }
+    }
+}
+
+/// Position in a soft-bit stream of the bit that `table` routes to index
+/// `idx` of code vector `vec`.
+#[cfg(test)]
+pub(crate) fn soft_index(table: &[DibitMap], vec: u8, idx: u8) -> usize {
+    table
+        .iter()
+        .enumerate()
+        .find_map(|(sym, e)| {
+            if (e.bit1_vec, e.bit1_idx) == (vec, idx) {
+                Some(2 * sym)
+            } else if (e.bit0_vec, e.bit0_idx) == (vec, idx) {
+                Some(2 * sym + 1)
+            } else {
+                None
+            }
+        })
+        .expect("the interleave table covers every (vec, idx)")
 }
 
 #[cfg(test)]
