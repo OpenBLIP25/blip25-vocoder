@@ -38,10 +38,17 @@
 
 pub mod tables;
 
+mod amplitudes;
+mod bfp;
+mod bitpack;
 mod decode;
-mod dsp;
 mod encode;
+mod fft;
 mod fixed;
+mod math;
+mod params;
+mod quant;
+mod vector;
 
 // Host-only harnesses: both use `std` for file and process I/O. `no_std_guard`
 // is set by `conformance/no-std-guard`, which mounts this file as the root of a
@@ -51,15 +58,18 @@ mod golden;
 #[cfg(all(test, not(no_std_guard)))]
 mod stack;
 
-use decode::{dec_init, dec_synth, DecTables, FrameTables};
-use dsp::dec_ctrl;
-use encode::{
-    enc_frame, enc_init, front_end, spectrum_harmonic_log_mags, Bases, FrontEndTables, PackTables,
-    ToneTables, ENC_STATE_WORDS,
-};
+use decode::frame::FrameTables;
+use decode::{dec_ctrl, dec_init, dec_synth, DecTables};
+use encode::frame::Bases;
+use encode::front_end::{front_end, FrontEndTables};
+use encode::pack::PackTables;
+use encode::slot::spectrum_harmonic_log_mags;
+use encode::state::ENC_STATE_WORDS;
+use encode::tone::ToneTables;
+use encode::{enc_frame, enc_init};
 
 /// Binary-point position of the log-magnitudes [`SpectrumProbe`] reports.
-pub use encode::LOG_MAG_Q_SHIFT;
+pub use encode::slot::LOG_MAG_Q_SHIFT;
 
 /// Words of decoder state (`0x800` bytes). The highest field the closure
 /// touches is the signalling tracker at `+0x7c4..+0x7e8`.
