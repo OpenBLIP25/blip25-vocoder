@@ -1,5 +1,5 @@
 //! Encoder layers: analysis front end, parameter estimation, payload packing.
-#![allow(non_snake_case, non_upper_case_globals, clippy::all)]
+// CLIPPY_ALLOW_REMOVED
 
 use crate::engine::decode::*;
 use crate::engine::dsp::*;
@@ -293,8 +293,7 @@ pub fn harmonic_log_mags(
 ///
 /// Domain: `3 <= nbits <= 7` (below 3 the table walk does not terminate; above
 /// 7 the search overruns).
-#[allow(clippy::too_many_arguments)]
-pub fn quantise_voicing_bL2b1(
+pub fn quantise_voicing_predictive(
     out0: &mut u32,
     out1: &mut u32,
     prev_bits: i32,
@@ -947,7 +946,6 @@ pub fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
 ///
 /// Domain: the divides inside want non-degenerate inputs — a zero `f0` or a
 /// zero smoothing denominator faults in [`div_norm`].
-#[allow(clippy::too_many_arguments)]
 pub fn band_voicing_tracker(
     state: &mut [i16],
     new: &[i32],
@@ -1318,7 +1316,6 @@ pub fn boost_gain_if_above_floor(
 /// caller's high half is never consulted (SPEC §4.2).
 ///
 /// Domain: `slot - stride` and `slot + stride` must be valid slot indices.
-#[allow(clippy::too_many_arguments)]
 pub fn slot_band_weights(
     out: &mut [i16],
     clamped: &mut [i16],
@@ -1465,7 +1462,6 @@ pub fn block_normalise_to_q15(dst: &mut [i16], src: &[i32], n: i16, exp: &mut i1
 /// caller to divide.
 ///
 /// Domain: `start1`/`start2` in `0..=0x20`; `v` must hold at least 32 words.
-#[allow(clippy::too_many_arguments)]
 pub fn pick_pitch_by_band_ratio(
     num: &mut i16,
     num_exp: &mut i16,
@@ -1562,22 +1558,12 @@ pub fn pack_tone_frame(tone: i16, amp: &[i16], cfg: &[i16], cursor: &mut usize, 
         // 0x6fdf up to index 0x7f, so both limits sit inside a saturated
         // region. Transcribed because it is what the original does, not
         // because a differential test can see it.
-        if m > 0x6fff {
-            0x6fff
-        } else if m < -0x5000 {
-            -0x5000
-        } else {
-            m
-        }
+        m.clamp(-0x5000, 0x6fff)
     };
 
     let q = ((level as i32).wrapping_add(0x800)).wrapping_mul(0x220) >> 17;
     let mut idx = q as i16;
-    if idx > 0x7f {
-        idx = 0x7f;
-    } else if idx < 0 {
-        idx = 0;
-    }
+    idx = idx.clamp(0, 0x7f);
     emit_bits(cursor, dst, 6, idx >> 1);
 
     let mut n = (((cfg[2] as i32) - 0xd) >> 3) as i16;
@@ -1610,7 +1596,7 @@ pub fn pack_tone_frame(tone: i16, amp: &[i16], cfg: &[i16], cursor: &mut usize, 
 ///
 /// The 16-bit `idx << (7 - nbits)` is a hardware shift: a count of 16 or more
 /// clears the word, and the product is sign-extended before indexing.
-pub fn quantise_voicing_bL2b4(
+pub fn quantise_voicing_from_book(
     enable: i16,
     mask0: &mut u32,
     mask1: &mut u32,
@@ -1721,7 +1707,6 @@ pub fn band_pair_at_common_exp(
 /// and returns); `input` must hold `0x20 + 4·(2·frames - 1)` words; `work`
 /// must hold `0x50 + 0x20·frames` words; `out` must hold
 /// `16·11` words from `off = 0`.
-#[allow(clippy::too_many_arguments)]
 pub fn subband_analysis(
     hist: &mut [i16],
     hist_exp: &mut i16,
@@ -1976,7 +1961,6 @@ pub fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
 /// least `N/2 + extra`. `out_off` must be 0 for an odd `count` or `count/2` for
 /// an even one — any other value makes the two window halves and the zero-fill
 /// overrun the transform buffer, in the original as much as here.
-#[allow(clippy::too_many_arguments)]
 pub fn analysis_fft(
     mag: Option<&mut [i32]>,
     input: &[i16],
@@ -2149,7 +2133,6 @@ fn clamp_level(v: i16) -> i16 {
 ///
 /// Domain: `spec` at least 125 words; `st` at least 13 words (bytes `+8`,
 /// `+0x16`, `+0x18`).
-#[allow(clippy::too_many_arguments)]
 pub fn detect_signalling_tone(
     peak_out: &mut i16,
     result: &mut [i16],
@@ -2162,7 +2145,7 @@ pub fn detect_signalling_tone(
     enable: i16,
 ) -> i32 {
     let cls = st[4];
-    if cls != 0x00ff && (cls < 5 || cls > 0x7a) {
+    if cls != 0x00ff && !(5..=0x7a).contains(&cls) {
         return 0;
     }
 
@@ -2369,18 +2352,6 @@ pub fn band_voicing_decision(st: &mut [i16], step: i16, spec: &[i16], band_exp: 
 // ---------------------------------------------------------------------------
 // shared primitives (see SPEC §4)
 // ---------------------------------------------------------------------------
-
-/// Index of the highest set bit, or 31 for zero — the open-coded `bsr` whose
-/// destination is left unchanged (here: the 31 the search starts at) when the
-/// source is zero.
-#[inline]
-fn top_bit_bL3b2(v: u32) -> i32 {
-    if v == 0 {
-        31
-    } else {
-        31 - v.leading_zeros() as i32
-    }
-}
 
 /// The SPEC §4.4 normalise-and-shift idiom: normalise a 64-bit accumulator,
 /// shift it there keeping only the low 32 bits, and report both the mantissa
@@ -2668,12 +2639,7 @@ pub fn subband_filterbank(
     // --- the 1/n scale factor --------------------------------------------
     let nn = (n as i16) as i32;
     let v = (nn as u32) << 16;
-    let sh = if v == 0 {
-        0u32
-    } else {
-        let m = if (v as i32) < 0 { !v } else { v };
-        (0x1eu32.wrapping_sub(top_bit_bL3b2(m) as u32)) & 0xffff
-    };
+    let sh = norm_scan_or_zero(v as i32) as u16 as u32;
     let mut recip_exp: i16 = 0;
     let recip = div_norm(
         0x4000_0000,
@@ -2828,7 +2794,6 @@ static FB40_DESC: [[u8; 20]; 40] = fb40_indices(true);
 /// `hops <= 11`; the output grid has 11 columns, one per hop, which is the same
 /// bound. `pcm` is indexed from the pointer the caller passes (the 383-word
 /// analysis ring, with `origin = 0x17f`).
-#[allow(clippy::too_many_arguments)]
 pub fn subband_analysis_frame(
     state: &mut [i16],
     out: &mut [i16],
@@ -2973,7 +2938,6 @@ pub fn subband_analysis_frame(
 /// into `bits`. `pblk[4..6]` is the previous frame's packed voicing dword and
 /// `weights` the three 16-word band-measure vectors at byte offsets 0, 0x20 and
 /// 0x40.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_frame_params(
     bits: &mut [i16],
     cursor: &mut usize,
@@ -3039,7 +3003,7 @@ pub fn encode_frame_params(
     } else {
         let mut a = 0u32;
         let mut b = 0u32;
-        code = quantise_voicing_bL2b1(
+        code = quantise_voicing_predictive(
             &mut a,
             &mut b,
             read_i32(pblk, 4),
@@ -3325,7 +3289,7 @@ pub fn tone_detect(
     tbl: &[i16],
 ) -> u16 {
     let latched = state[4];
-    let band = if latched < 0xa0 || latched >= 0xa4 {
+    let band = if !(0xa0..0xa4).contains(&latched) {
         let mut best = 0i16;
         pick_best_band(&mut best, 4, energy, tbl, 3);
         best
@@ -3751,7 +3715,6 @@ pub fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den: i16) 
 ///
 /// Domain: `4 <= log2n <= 8` (the inner complex FFT wants `log2n - 1` in
 /// `[2, 7]`), and `out_off` must be 0 or at least `win_count / 2`.
-#[allow(clippy::too_many_arguments)]
 pub fn windowed_power_spectrum(
     mag: Option<&mut [i32]>,
     input: &[i16],
@@ -3947,7 +3910,6 @@ pub fn cplx_mul_conj_norm(
 /// when the first fails.
 ///
 /// Domain: `idx_a` and `idx_b` must satisfy `0 <= idx <= table.len() - 5`.
-#[allow(clippy::too_many_arguments)]
 pub fn dual_peak_gate(
     gate_a: i16,
     gate_b: i16,
@@ -4001,8 +3963,7 @@ pub fn dual_peak_gate(
 ///
 /// Domain: `spacing != 0` (a zero divisor faults inside `div_norm`), and both
 /// arrays must extend to `max_idx`.
-#[allow(clippy::too_many_arguments)]
-fn band_voicing_measure_bL3b4(
+fn band_voicing_measure(
     measure: &mut [i16],
     sig: &[i32],
     sig_exp: i32,
@@ -4094,7 +4055,7 @@ fn accumulate(v: &[i32], base: usize, span: u16) -> i64 {
 ///   would account for.
 ///
 /// Each set is then brought to a common block exponent with
-/// [`align_to_max_exp`] (`0x1031c8f0`), and [`band_voicing_measure_bL3b4`]
+/// [`align_to_max_exp`] (`0x1031c8f0`), and [`band_voicing_measure`]
 /// (`0x1031c660`) groups the harmonics into eight voicing bands and forms
 /// `1 - Σ(half-band) / Σ(full band)` per group. That ratio is the fraction of
 /// each band's energy lying *away* from the harmonic peak: near zero for a
@@ -4130,7 +4091,7 @@ pub fn voicing_measure(measure: &mut [i16], step: i16, spec: &[i32]) {
     let src = snap32(&mut sbuf, &half[1..]);
     let exp_half = align_to_max_exp(&mut half[1..], src, &exps, n as u16) as u16 as i16;
 
-    band_voicing_measure_bL3b4(measure, &full, exp_full, &half, exp_half, step, n as u16);
+    band_voicing_measure(measure, &full, exp_full, &half, exp_half, step, n as u16);
 }
 
 // ======================= from bL4b1 =======================
@@ -4212,7 +4173,6 @@ fn shift64(v: i64, s: i16) -> i64 {
 /// Domain: `corr` must be long enough for the harmonic walk (the original reads
 /// past `n = 0x20`; 1024 words is ample) and `spec` is the 129-bin
 /// magnitude-squared spectrum.
-#[allow(clippy::too_many_arguments)]
 pub fn pitch_track_frame(
     track: &mut [i16],
     par: &mut [i16],
@@ -4327,7 +4287,7 @@ pub const AMBE_RATE_TABLE: [u16; 7] = [49, 48, 47, 46, 45, 45, 45];
 ///    whole payload, and nothing else happens.
 /// 4. Otherwise word 1 is set to `0xff` (no tone) and the two fields are
 ///    packed:
-///    * [`quantise_voicing_bL2b4`] (`0x10312a10`) searches the voicing codebook over
+///    * [`quantise_voicing_from_book`] (`0x10312a10`) searches the voicing codebook over
 ///      the three 16-word weight blocks of `weights` and writes the expanded
 ///      dibit map into word 4 of *both* parameter blocks;
 ///    * [`split_voiced_freq_code`] (`0x103132b0`) tries to carry a joint
@@ -4346,14 +4306,13 @@ pub const AMBE_RATE_TABLE: [u16; 7] = [49, 48, 47, 46, 45, 45, 45];
 /// reads `w`, `w + 0x20` and `w + 0x40` bytes).
 ///
 /// Note that `b0` is 12 bits wide for IMBE, so an IMBE frame of class 1 asks
-/// [`quantise_voicing_bL2b4`] for a 12-bit index. The original copes: the codebook
+/// [`quantise_voicing_from_book`] for a 12-bit index. The original copes: the codebook
 /// stride `1 << (7 - 12)` is a 16-bit `shl` by 27 and comes out **zero**, so
 /// all 4096 candidates score book entry 0 and the search returns the first.
 /// That combination cannot currently be exercised through the port because
 /// `l1_batch2::voicing_codebook_search` forms the same stride with a Rust
 /// shift, which overflows for counts above 15 — a defect in that batch, not
 /// here.
-#[allow(clippy::too_many_arguments)]
 pub fn pack_pitch_and_voicing(
     payload: &mut [i16],
     cursor: &mut usize,
@@ -4389,7 +4348,7 @@ pub fn pack_pitch_and_voicing(
 
     let mut mask_prev = ((prev[5] as u16 as u32) << 16) | prev[4] as u16 as u32;
     let mut mask_cur = ((cur[5] as u16 as u32) << 16) | cur[4] as u16 as u32;
-    let vidx = quantise_voicing_bL2b4(
+    let vidx = quantise_voicing_from_book(
         class,
         &mut mask_prev,
         &mut mask_cur,
@@ -4478,7 +4437,6 @@ pub struct SinkCall {
 /// It is a plain cdecl call of ten arguments, seven of them opaque context
 /// words; the port returns them instead of calling, so a caller can dispatch
 /// however it likes and a test can compare them word for word.
-#[allow(clippy::too_many_arguments)]
 pub fn slot_amplitudes_and_dispatch(
     par: &mut [i16],
     state: &mut [i16],
@@ -4561,7 +4519,6 @@ pub fn slot_amplitudes_and_dispatch(
 /// The returned exponent is `2 ×` the transform's, because the bins are
 /// squared; the original discards it but it is the value the caller's spectrum
 /// is scaled by.
-#[allow(clippy::too_many_arguments)]
 pub fn subband_power_spectrum(
     mag: &mut [i32],
     hist: &[i16],
@@ -4634,7 +4591,6 @@ pub fn subband_power_spectrum(
 /// two-word output when assembling `atan2`'s first argument. That word is
 /// uninitialised stack, but it lands only in the high half of a value whose
 /// low half is all `atan2_bfp` uses (SPEC §4.2), so it is not load-bearing.
-#[allow(clippy::too_many_arguments)]
 pub fn align_phase_and_score_bands(
     win: &[i16],
     meas: &[i16],
@@ -4766,7 +4722,6 @@ pub struct ToneTables<'a> {
 ///
 /// On success `*class_out` receives the tone class and `amps[0..2]` the two log
 /// amplitudes ([`log_amp_clamped`], `0x103164b0`), and 1 is returned.
-#[allow(clippy::too_many_arguments)]
 pub fn detect_dual_tone(
     class_out: &mut i16,
     amps: &mut [i16],
@@ -4950,7 +4905,6 @@ pub fn detect_dual_tone(
 /// different arguments carrying different meanings.
 ///
 /// Returns the tone class, or `0xff` for "speech".
-#[allow(clippy::too_many_arguments)]
 pub fn classify_frame_tone(
     result: &mut [i16],
     energy: &[i32],
@@ -5067,7 +5021,6 @@ pub fn classify_frame_tone(
 ///
 /// Domains: `st` at least `0x27` words, `meas` at least `0x102`, `power` at
 /// least `0x81`, `amp`/`lvl` 8 each.
-#[allow(clippy::too_many_arguments)]
 pub fn spectral_envelope_frame(
     st: &mut [i16],
     meas: &mut [i16],
@@ -5248,7 +5201,6 @@ pub fn spectral_envelope_frame(
 ///   (SPEC §4.1); reading it as a negative `i16` inverts the sign of the boost.
 ///
 /// `p8`, `p10` and `p11` are pushed by the original but read by nothing.
-#[allow(clippy::too_many_arguments)]
 pub fn pitch_voicing_frame(
     st: &mut [i16],
     corr: &[i16],
@@ -5388,7 +5340,6 @@ pub fn pitch_voicing_frame(
 /// Domains: `spec` at least `0x120` words (576 bytes), `total` and `band_exp`
 /// 32 and 8 words, `hist` `16·49` words, `fresh` `16·11`, `new_len` 11 (the
 /// value the geometry above is built on).
-#[allow(clippy::too_many_arguments)]
 pub fn subband_spectrum_frame(
     total: &mut [i16],
     spec: &mut [i16],
@@ -5556,7 +5507,6 @@ pub fn subband_spectrum_frame(
 ///
 /// Domain: `alloc[0] == 0` (an IMBE allocation vector) — the interleave is
 /// IMBE-only. `cur[2]` is the harmonic count *L*, 9…56.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_frame_imbe_spectrum(
     chan: &mut [i16],
     pos: &mut i32,
@@ -5638,7 +5588,6 @@ mod trk {
 /// Domain: `half` is the half-frame index, 0 or 1; `trk` must be at least
 /// `0x20` words (what the detectors' shared state block needs) and `energy` at
 /// least `0x80` bins.
-#[allow(clippy::too_many_arguments)]
 pub fn tone_class_half_frame(
     trk: &mut [i16],
     energy: &[i32],
@@ -5744,7 +5693,6 @@ pub fn tone_class_half_frame(
 /// `pcm` is the 383-word analysis ring, indexed from its base with
 /// `origin = 0x17f`. `sub` needs `0x370` words, of which `0 .. 0x310` is the
 /// 16 × 49 band history.
-#[allow(clippy::too_many_arguments)]
 pub fn subband_analysis_step(
     total: &mut [i16],
     spec: &mut [i16],
@@ -5875,7 +5823,6 @@ mod sp {
 /// Domain: `advance` is the number of new samples, `<= 0x72` so the ring index
 /// stays non-negative, and the ring must hold `2·(0x72 − advance) + 0x78` words.
 /// `work` is the caller's 258-word scratch, of which the first 80 are used.
-#[allow(clippy::too_many_arguments)]
 pub fn analyse_frame_spectrum(
     sp: &mut [i16],
     active: i16,
@@ -6093,7 +6040,6 @@ pub struct PackTables<'a> {
 /// signalling-tone length, `> 0x7a` disables the all-ones voicing mask) and the
 /// AMBE hub as the *tone index* written into `blk0[1]`. It is one value with
 /// two readings, not two arguments.
-#[allow(clippy::too_many_arguments)]
 pub fn pack_frame(
     bits: &mut [i16],
     rate: i16,
@@ -6291,7 +6237,6 @@ pub fn pack_frame(
 /// The original's seventh and ninth arguments (the caller's `flags & 0x80` and
 /// `S+0x16b8`), and the word it fetches from `trk[0xc0]` to pass on, are pushed
 /// and read by nothing.
-#[allow(clippy::too_many_arguments)]
 pub fn analyse_frame(
     sub: &mut [i16],
     st: &mut [i16],
@@ -6738,7 +6683,6 @@ pub mod disposition {
 /// Domain: `st` the whole [`ENC_STATE_WORDS`]-word encoder state after a
 /// [`front_end`] pair; `bits` at least the payload; `blk0`/`blk1` at least
 /// `0x44` words.
-#[allow(clippy::too_many_arguments)]
 pub fn frame_tail(
     st: &mut [i16],
     bits: &mut [i16],
@@ -6920,7 +6864,6 @@ pub const GAIN_SCALE: i32 = 0x1542c;
 /// [`enc_init`]; `pcm` at least `clamp(nsamp)` words; `bits` at
 /// least the payload width of the configured mode; `blk0`/`blk1` at least
 /// `0x44` words.
-#[allow(clippy::too_many_arguments)]
 pub fn enc_frame(
     bits: &mut [i16],
     rate: i16,
@@ -7304,11 +7247,7 @@ pub fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c:
     let exp;
     let decayed;
     if a < 0x199a && c < 0x199a && mag < thr {
-        let sh: i16 = if d == 0 {
-            0
-        } else {
-            norm_scan(d as i32) as i16
-        };
+        let sh: i16 = if d == 0 { 0 } else { norm_scan(d) as i16 };
         mant = (((d as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
         exp = -sh;
         decayed = 0x7fff;
@@ -7319,11 +7258,7 @@ pub fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c:
         pub_level = level;
     } else {
         let u = (st[0] as i32).wrapping_mul(0xcccc);
-        let sh: i16 = if u == 0 {
-            0
-        } else {
-            norm_scan(u as i32) as i16
-        };
+        let sh: i16 = if u == 0 { 0 } else { norm_scan(u) as i16 };
         exp = st[1].wrapping_sub(sh);
         mant = (((u as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
         decayed = (((st[5] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
@@ -7629,7 +7564,7 @@ pub fn pick_best_band(out: &mut i16, p2: i16, energy: &[i32], pairs: &[i16], p5:
             s4 += 1;
             pi += 2;
             s2 = s9;
-            if !(s4 < p2) {
+            if s4 >= p2 {
                 break;
             }
         }
@@ -7675,7 +7610,7 @@ pub fn smooth_peak(arr: &mut [i16], state: &mut i16, p3: i16) {
             iv = (s4 as i32)
                 .wrapping_mul(0x10000)
                 .wrapping_add((p3 as i32).wrapping_mul(-0x10000));
-            if !(s7 >= 0) {
+            if s7 < 0 {
                 break;
             }
         }
@@ -7898,12 +7833,7 @@ pub fn thresh5(p1: i16, p2: i16, p3: i16, p4: i16, p5: i16) -> u32 {
 /// `undefined4`; it is a boolean.
 pub fn band_edges(out: &mut [i16], scale: i16, exp: i32, w0: i16, floor: i16) -> u32 {
     let v = (w0 as i32).wrapping_mul(0x10000).wrapping_add(0x8000);
-    let e = if v == 0 {
-        0u32
-    } else {
-        0x1eu32.wrapping_sub(top_bit_batch3(if v < 0 { !(v as u32) } else { v as u32 }) as u32)
-            & 0xffff
-    };
+    let e = norm_scan_or_zero(v) as u16 as u32;
     let mut norm = ((v as u32) << (e & 0x1f)) as i32;
     let q = 0xfu32.wrapping_sub(e) & 0xffff;
     let sh = (exp.wrapping_sub(0xf).wrapping_add(q as i32)) as i16;
@@ -8157,7 +8087,7 @@ pub fn i32_block_exp(x: &[i32], n: i16) -> i32 {
     if max == 0 {
         return 0;
     }
-    -((norm_shift_batch4(max) as u16) as i32)
+    -(((norm_clz_or_zero(max) as i16) as u16) as i32)
 }
 
 /// `0x10310ba0` — scale eight spectral amplitudes according to two voicing
@@ -8712,7 +8642,6 @@ pub fn band_energy(mags: &mut [i32], exps: &mut [i16], step: i16, spec: &[i32]) 
 ///
 /// The return value's low half is the shared exponent; the high half is the
 /// sign fill of `out[1]`, which is why it is returned as `u32`.
-#[allow(clippy::too_many_arguments)]
 pub fn complex_correlate(
     out: &mut [i16],
     w: &[i16],
@@ -9025,9 +8954,9 @@ pub fn blend_toward(
     }
 
     let pa = (ca as i32).wrapping_mul(x as i32).wrapping_mul(2);
-    let na = norm_bsr_or_zero(pa as i32) as u16 as u32;
+    let na = norm_bsr_or_zero(pa) as u16 as u32;
     let pb = (v as i32).wrapping_mul(cb as i32).wrapping_mul(2);
-    let nb = norm_bsr_or_zero(pb as i32) as u16 as u32;
+    let nb = norm_bsr_or_zero(pb) as u16 as u32;
 
     let mut e: i16 = 0;
     let m = add_norm(
@@ -9065,16 +8994,12 @@ pub fn log_scaled_product(
     tail: i16,
 ) -> u32 {
     let p = (a as i32).wrapping_mul(b as i32).wrapping_mul(2);
-    let s = if p == 0 {
-        0i16
-    } else {
-        norm_bsr(p as i32) as i16
-    };
+    let s = if p == 0 { 0i16 } else { norm_bsr(p) as i16 };
     *exp = a_exp.wrapping_sub(s).wrapping_add(tail);
     *mant = high16(((p as u32) << (s as u32 & 0x1f)) as i32);
 
     let q = (0x20i32 - n as i32).wrapping_shl(0x19);
-    let nq = norm_bsr_or_zero(q as i32) as u16 as u32;
+    let nq = norm_bsr_or_zero(q) as u16 as u32;
     let m = add_norm(
         *mant,
         *exp,
@@ -9195,9 +9120,9 @@ pub fn set_agc_defaults(st: &mut [i16], a: i16, b: i16, c: i16) {
 /// `st[0x28]`.
 pub fn update_smoothed_level(st: &mut [i16]) {
     let a = (st[0x25] as i32).wrapping_mul(0xcccc);
-    let na = norm_bsr_or_zero(a as i32) as u16 as u32;
+    let na = norm_bsr_or_zero(a) as u16 as u32;
     let b = (st[0x28] as i32).wrapping_mul(0xe666);
-    let nb = norm_bsr_or_zero(b as i32) as u16 as u32;
+    let nb = norm_bsr_or_zero(b) as u16 as u32;
 
     let mut e: i16 = 0;
     let m = add_norm(
@@ -9801,11 +9726,7 @@ pub fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
             shl64(x, s as u32 as u8)
         } as i32;
         let mut v = high16(sv.wrapping_add(ramp));
-        if v < 0x400 {
-            v = 0x400;
-        } else if v > 0x2800 {
-            v = 0x2800;
-        }
+        v = v.clamp(0x400, 0x2800);
         ramp = ramp.wrapping_sub(0x266_6000);
         out[i] = v;
         total = total.wrapping_add(v as i32);
@@ -9835,7 +9756,6 @@ pub fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
 ///
 /// Domain: the smoothing denominator must be non-zero, i.e.
 /// `add_norm(c_m, c_e, …) != 0`.
-#[allow(clippy::too_many_arguments)]
 pub fn noise_track_update(
     a_m: &mut i16,
     a_e: &mut i16,
@@ -10207,7 +10127,6 @@ pub fn sum_mant_exp(x: &[i32], n: i16, exp: &mut i16) -> i16 {
 /// `w`, renormalised, and added into the running error accumulator
 /// `(acc_m, acc_e)` while `w` itself is added into `(wsum_m, wsum_e)` — so the
 /// caller ends up with a weighted mean.
-#[allow(clippy::too_many_arguments)]
 pub fn accumulate_weighted_diff(
     acc_m: &mut i16,
     acc_e: &mut i16,
@@ -10233,11 +10152,7 @@ pub fn accumulate_weighted_diff(
 
     if idx < 6 {
         let p = (mant as i32).wrapping_mul(w_m as i32).wrapping_mul(2);
-        let nrm = if p == 0 {
-            0u16
-        } else {
-            (norm_scan(p as i32) as u16) & 0xffff
-        };
+        let nrm = if p == 0 { 0u16 } else { norm_scan(p) as u16 };
         let ne = (exp as u16).wrapping_sub(nrm).wrapping_add(w_e as u16) as i16;
         let m = ((p.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
 
@@ -10316,11 +10231,7 @@ pub fn log2_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
 /// a bit-plane selection.
 pub fn extract_bit_pattern(word: i16, n: u16, scale: i16) -> u16 {
     let v = (scale as i32) << 16;
-    let nrm = if v == 0 {
-        0u16
-    } else {
-        (norm_scan(v as i32) as u16) & 0xffff
-    };
+    let nrm = if v == 0 { 0u16 } else { norm_scan(v) as u16 };
     let mant = ((v.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
     let q = div32_half(0x3b39_c0ec, mant) as u16 as i16 as i32;
     let sh = nrm.wrapping_sub(0xf) as i16;
@@ -10481,11 +10392,7 @@ pub fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
     let lo = ((d as u32 & 0xffff) as i32).wrapping_mul(0x5560) >> 15;
     let mut exp: i16 = 0;
     let m = pow2_frac(hi.wrapping_add(lo) >> 9, &mut exp);
-    let nrm = if m == 0 {
-        0u16
-    } else {
-        (norm_scan(m as i32) as u16) & 0xffff
-    };
+    let nrm = if m == 0 { 0u16 } else { norm_scan(m) as u16 };
     let e = exp.wrapping_sub(nrm as i16);
     let mant = ((m.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
     if compare_scaled(mant, e, 0x51eb, -6) {
@@ -10638,7 +10545,6 @@ pub fn one_minus_ratio(num: i16, num_exp: i16, den: i16, den_exp: i16) -> u16 {
 ///
 /// In both halves `w[i] = high16(2·d[i]·coef)` is written; if all eight come out
 /// zero they are forced to 1, so a downstream divide by the weight cannot fault.
-#[allow(clippy::too_many_arguments)]
 pub fn band_ratio_weights(
     a: &[i16],
     out: &mut [i16],
@@ -10657,8 +10563,8 @@ pub fn band_ratio_weights(
 
     // Align two block-floating values to one above the larger exponent and add.
     let combine = |x: i32, ex: i32, y: i32, ey: i32| -> (i32, u32) {
-        let nx = norm_bsr_or_zero(x as i32) as u16;
-        let ny = norm_bsr_or_zero(y as i32) as u16;
+        let nx = norm_bsr_or_zero(x) as u16;
+        let ny = norm_bsr_or_zero(y) as u16;
         let ax = x.wrapping_shl(nx as u32 & 0x1f);
         let ay = y.wrapping_shl(ny as u32 & 0x1f);
         let e1 = ex.wrapping_sub(nx as i32);
@@ -10673,13 +10579,13 @@ pub fn band_ratio_weights(
     for k in 3..8usize {
         let dk = d[k] as i32;
         let (s1, e_s1) = combine(dk.wrapping_shl(16), exp_d, up16(f[k]), exp_f);
-        let n1 = norm_bsr_or_zero(s1 as i32) as u16;
+        let n1 = norm_bsr_or_zero(s1) as u16;
         let num = s1.wrapping_shl(n1 as u32 & 0x1f);
 
         let p = (a[k] as i32).wrapping_mul(dk).wrapping_mul(2);
         let q = (c[k] as i32).wrapping_mul(f[k] as i32).wrapping_mul(2);
         let (s2, e_s2) = combine(p, exp_d, q, exp_f);
-        let n2 = norm_bsr_or_zero(s2 as i32) as u16;
+        let n2 = norm_bsr_or_zero(s2) as u16;
 
         out[k] = if high16(num) == 0 {
             0x7fff
@@ -10831,12 +10737,12 @@ pub fn track_level_ar(
         let mut r = m;
         if compare_scaled(new, new_exp, hi, e_hi) {
             let a = (m as i32).wrapping_mul(0xe666u32 as i32);
-            let na = norm_bsr_or_zero(a as i32) as u16;
+            let na = norm_bsr_or_zero(a) as u16;
             let ea = e.wrapping_sub(na as i16);
             let ma = high16(a.wrapping_shl(na as u32 & 0x1f));
 
             let b = (new as i32).wrapping_mul(0xccccu32 as i32);
-            let nb = norm_bsr_or_zero(b as i32) as u16;
+            let nb = norm_bsr_or_zero(b) as u16;
             let eb = new_exp.wrapping_sub(nb as i16).wrapping_sub(3);
 
             r = add_norm(ma, ea, high16(b.wrapping_shl(nb as u32 & 0x1f)), eb, &mut e);
@@ -10932,7 +10838,7 @@ pub fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
 
     let mut e = (exp.wrapping_sub(sh as u16 as i32).wrapping_add(1) & 0xffff) as u16 as i16;
     let dv = up16(den);
-    let nd = norm_bsr_or_zero(dv as i32) as u16;
+    let nd = norm_bsr_or_zero(dv) as u16;
     let q = div_norm(
         lo as i32,
         e,
@@ -10978,11 +10884,7 @@ pub fn voiced_band_mask(dst: &mut [i16], amp: &[i16], lvl: &[i16], exp: i16) {
             hi = 0x80;
         }
         let v = up16(lvl[k]);
-        let n = if v == 0 {
-            0
-        } else {
-            (0x1e - top_bit_l1_batch5(v as u32)) as i16
-        };
+        let n = norm_bsr_or_zero(v) as i16;
         let word = if v.wrapping_shl(n as u32 & 0x1f) == 0 {
             0
         } else if exp.wrapping_sub(n) < -0x2a {

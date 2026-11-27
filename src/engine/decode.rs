@@ -1,5 +1,5 @@
 //! Decoder layers: payload unpacking, parameter reconstruction, synthesis.
-#![allow(clippy::all)]
+// CLIPPY_ALLOW_REMOVED
 
 use crate::engine::dsp::*;
 use crate::engine::fixed::*;
@@ -265,7 +265,6 @@ pub fn emit_bits_i16(bits: &mut [i16], pos: &mut i32, n: i16, word: i16) {
 /// Note the `& 0xffff` on the already-flagged test: the band bit is shifted
 /// left in a 32-bit register but tested 16-bit, so a seventeenth band could
 /// never see itself as flagged. `triads` caps at 12, so this is unreachable.
-#[allow(clippy::too_many_arguments)]
 pub fn voicing_decision(
     cur: &mut [i16],
     prev: &mut [i16],
@@ -288,7 +287,7 @@ pub fn voicing_decision(
         return;
     }
     let w0 = cur[6];
-    if !(st[0x44] > 0 || cur_pat != 0 || w0 > 0x40b5 || w0 < 0x3d63) {
+    if !(st[0x44] > 0 || cur_pat != 0 || !(0x3d63..=0x40b5).contains(&w0)) {
         return;
     }
 
@@ -341,13 +340,7 @@ pub fn voicing_decision(
                         d
                     };
                     let v = high16(r);
-                    cur[idx] = if v > 0x77ff {
-                        0x77ff
-                    } else if v < -0x77ff {
-                        -0x77ff
-                    } else {
-                        v
-                    };
+                    cur[idx] = v.clamp(-0x77ff, 0x77ff);
                     j = j.wrapping_sub(1);
                 }
             }
@@ -674,7 +667,6 @@ pub fn tone_frame_fixup(p: &mut [i16], cos_tbl: &[i16]) {
 /// * `dist > 0x10` as the give-up distance. `dist` is a ten-bit popcount or the
 ///   `0x7fff` no-match seed, so any threshold in `10 ..= 0x7ffe` behaves the
 ///   same.
-#[allow(clippy::too_many_arguments)]
 pub fn detect_tone_frame(
     p: &mut [i16],
     prev_code: i16,
@@ -905,7 +897,6 @@ pub fn voiced_dibit(p: &[i16], k: i16) -> u8 {
 /// produces `2^bits − 1`, which is what the clamp branch writes anyway. Every
 /// (bits, coefficient) pair was checked; the two branches agree on the
 /// boundary by construction.
-#[allow(clippy::too_many_arguments)]
 pub fn quantize_coeff_blocks(
     payload: &mut [i16],
     pos: &mut i32,
@@ -1023,7 +1014,6 @@ pub fn read_field_al2b2(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
 /// (SPEC §4.2). When `enable != 0` those slots are never initialised before
 /// [`harmonic_index`] overwrites them, which is why the port can start them at
 /// zero.
-#[allow(clippy::too_many_arguments)]
 pub fn split_voiced_freq_code(
     code: &mut i16,
     a: &mut [i16],
@@ -1363,11 +1353,7 @@ pub fn attenuate_unvoiced_bands(
             if !voiced {
                 let r = ((v as i32) << 16).saturating_sub((off as i32) << 16);
                 v = high16(r);
-                if v > 0x77ff {
-                    v = 0x77ff;
-                } else if v < -0x7800 {
-                    v = -0x7800;
-                }
+                v = v.clamp(-0x7800, 0x77ff);
             }
             idx = idx.wrapping_sub(1);
             out[cur as usize] = v;
@@ -1407,7 +1393,6 @@ pub fn attenuate_unvoiced_bands(
 /// Domain: `0 <= omega` and `omega·64·n < 512·65536` so the cosine index stays
 /// inside the 512-word table; `cos_out` must not alias `amps` (the original
 /// stores the cosine before reading the amplitude at the same index).
-#[allow(clippy::too_many_arguments)]
 pub fn harmonic_energy_and_corr(
     out_energy: &mut i16,
     out_energy_exp: &mut i16,
@@ -1462,14 +1447,6 @@ pub fn harmonic_energy_and_corr(
 }
 
 // ======================= from aL2b4 =======================
-
-/// Hardware `bsr`: index of the highest set bit. The one call site in this
-/// batch guards a zero source explicitly, so the "destination unchanged"
-/// behaviour of §4.1 is not reachable here.
-#[inline]
-pub fn bsr(v: u32) -> i32 {
-    31 - v.leading_zeros() as i32
-}
 
 /// `x + 0xb0000000` (i.e. `x - 0x50000000`) with saturation, the "drop the
 /// spreading floor 1.25 full-scale below the peak" step that `pitch_config_init`
@@ -1568,13 +1545,7 @@ pub fn pitch_config_init(
         cfg[6] = div32_half(num, den) as i16;
 
         let l = band.wrapping_add(1);
-        cfg[2] = if l > 0x38 {
-            0x38
-        } else if l < 9 {
-            9
-        } else {
-            l
-        };
+        cfg[2] = l.clamp(9, 0x38);
 
         let peak = clamp_l(hi, 0x77ff);
         cfg[8 + band as usize] = peak;
@@ -1592,13 +1563,7 @@ pub fn pitch_config_init(
     cfg[6] = tbl[T_STEP + k];
 
     let l = b_hi.wrapping_add(1);
-    cfg[2] = if l > 0x38 {
-        0x38
-    } else if l < 9 {
-        9
-    } else {
-        l
-    };
+    cfg[2] = l.clamp(9, 0x38);
 
     let (mut v_lo, mut v_hi) = (lo, hi);
     if apply != 0 {
@@ -1764,12 +1729,7 @@ pub fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
     }
 
     let v = up16(n);
-    let nrm = if v == 0 {
-        0u16
-    } else {
-        let mag = if v < 0 { !(v as u32) } else { v as u32 };
-        (0x1e - bsr(mag)) as u16
-    };
+    let nrm = norm_clz_or_zero(v) as u16;
     let mut den = ((v as u32) << (nrm as u32 & 0x1f)) as i32;
     let mut exp = (0x0fu32.wrapping_sub(nrm as u32) & 0xffff) as u16;
     if m <= high16(den) {
@@ -1805,7 +1765,6 @@ pub fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
 /// `bits` is the one-bit-per-word payload array and `pos` the shared word
 /// cursor into it. Returns the codebook index (the original leaves junk in the
 /// high half of `eax`; only `ax` is meaningful).
-#[allow(clippy::too_many_arguments)]
 pub fn codebook_field(
     out: &mut [i16],
     nwords: u16,
@@ -2122,13 +2081,7 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
                 let c = cur[p] as i32;
                 let ns = (((c << 16).saturating_add(step)) >> 16) as i16;
                 cur[p] = ns;
-                cur[p] = if ns > 0x77ff {
-                    0x77ff
-                } else if ns < -0x77ff {
-                    -0x77ff
-                } else {
-                    ns
-                };
+                cur[p] = ns.clamp(-0x77ff, 0x77ff);
             }
         }
 
@@ -2163,7 +2116,6 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
 ///
 /// Domain: `step` non-zero (the reciprocal divide faults); the integer start
 /// must land inside `dst`.
-#[allow(clippy::too_many_arguments)]
 pub fn synth_harmonic_span(
     dst: &mut [i32],
     pos: i16,
@@ -2340,7 +2292,6 @@ pub fn dec_init(state: &mut [i16], mode: i16) {
 /// renders as an assignment to the parameter.
 ///
 /// Domain: `total >= 6` so that `q >= 1` and both offsets are non-negative.
-#[allow(clippy::too_many_arguments)]
 pub fn quantize_coeffs_six_blocks(
     payload: &mut [i16],
     pos: &mut i32,
@@ -2409,7 +2360,6 @@ pub fn quantize_coeffs_six_blocks(
 ///
 /// Domain: `1 <= L`, `1 <= block_len[i] <= 56` (the transform's reciprocal
 /// table stops at 56), `Σ block_len[i] <= mags.len()`.
-#[allow(clippy::too_many_arguments)]
 pub fn expand_prba_to_log_mags(
     out: &mut [i16],
     l: u16,
@@ -2564,7 +2514,6 @@ pub fn scale_to_target_energy(
 ///
 /// Domain: `spec` is 0x101 words; `0 <= kmin`, `kmax <= 127` so the last pair
 /// fits, and `freq`/`tags`/`mags` are at least `kmax` long.
-#[allow(clippy::too_many_arguments)]
 pub fn build_voiced_spectrum(
     spec: &mut [i16],
     exp_out: &mut i16,
@@ -2654,7 +2603,7 @@ pub fn build_voiced_spectrum(
 ///
 /// The 7-bit amplitude `v` becomes the band level `((2·v - 17) · 0x78f2 · 256)
 /// >> 16` — a log-amplitude step of about 121 units per code — and is used for
-/// both peaks of a dual-tone entry.
+/// > > both peaks of a dual-tone entry.
 ///
 /// On success (`pitch_config_init` returning 0) the freshly built 64-word
 /// config is also copied into `prev` by [`copy_params_l1_batch3`] (`0x1031f990`), so the
@@ -2781,7 +2730,6 @@ pub fn pack_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16
 /// `exp` is the block exponent cell, read and post-incremented. A count with
 /// `n/8 >= n` — which includes every non-positive `n` — only bumps the exponent
 /// and returns.
-#[allow(clippy::too_many_arguments)]
 pub fn shape_by_headroom(
     spec: &mut [i16],
     exp: &mut i16,
@@ -2858,13 +2806,7 @@ pub fn shape_by_headroom(
 #[inline]
 pub fn clamp_gain(v: i32, sh: i16) -> i16 {
     let h = high16(shift32(v, sh));
-    if h > 0x4ccd {
-        0x4ccd
-    } else if h < 0x2000 {
-        0x2000
-    } else {
-        h
-    }
+    h.clamp(0x2000, 0x4ccd)
 }
 
 /// `0x10319330` — lay a whole bank of voiced harmonics into the synthesis
@@ -2883,7 +2825,6 @@ pub fn clamp_gain(v: i32, sh: i16) -> i16 {
 /// and the trailing read of element `count - 1` happens unconditionally, so a
 /// non-positive `count` reads off the front of the frame. `a` and `c` must be
 /// non-zero and `step` non-zero (both callees divide unguarded).
-#[allow(clippy::too_many_arguments)]
 pub fn synth_harmonic_bank(
     dst: &mut [i32],
     last_pos: &mut i16,
@@ -3028,11 +2969,7 @@ pub fn average_neighbour_envelopes(cur: &mut [i16], prev: &[i16], next: &[i16]) 
     while i < cur[2] {
         let s = (b[i as usize] as i32).wrapping_add(a[i as usize] as i32) >> 1;
         let mut v = s as i16;
-        if v < -0x77ff {
-            v = -0x77ff;
-        } else if v > 0x77ff {
-            v = 0x77ff;
-        }
+        v = v.clamp(-0x77ff, 0x77ff);
         cur[8 + i as usize] = v;
         i = i.wrapping_add(1);
     }
@@ -3085,7 +3022,6 @@ pub fn average_neighbour_envelopes(cur: &mut [i16], prev: &[i16], next: &[i16]) 
 ///
 /// Domain: `w0 > 0` and `L` small enough that `L` band edges fit inside `n/2`
 /// — a clamped edge yields a zero-length band, which faults inside the RMS.
-#[allow(clippy::too_many_arguments)]
 pub fn shape_noise_bands(
     spec: &mut [i16],
     exp_out: &mut i16,
@@ -3240,7 +3176,6 @@ pub fn shape_noise_bands(
 /// Domain: `nmags >= 1` (a zero count faults in `mean_i16`'s divide), and
 /// `nbits` at most 5 — beyond that `vq_search` runs off the end of the
 /// 32-entry codebook.
-#[allow(clippy::too_many_arguments)]
 pub fn quantise_gain(
     gain: &mut [i16],
     mode: i16,
@@ -3460,7 +3395,6 @@ pub fn shape_spectrum_by_voicing(
 ///
 /// Domain: `1 <= n <= 0x80` — a larger `n` selects a 512-point transform that
 /// does not fit the original's 256-word stack buffer.
-#[allow(clippy::too_many_arguments)]
 pub fn synthesise_noise_subframe(
     acc: &mut [i32],
     n: i16,
@@ -3566,7 +3500,6 @@ pub const COEF_BOOK_BITS: [i16; 4] = [5, 4, 4, 3];
 ///
 /// `cur[8..]` is used as the transform's own scratch, so it must hold the full
 /// `0x38` words even when `L` is small.
-#[allow(clippy::too_many_arguments)]
 pub fn code_amplitudes(
     prev: &[i16],
     cur: &mut [i16],
@@ -3718,7 +3651,6 @@ pub fn code_amplitudes(
 ///
 /// `alloc` is the per-coefficient bit allocation: its first five nibbles
 /// belong to the block means and the rest to the block coefficients.
-#[allow(clippy::too_many_arguments)]
 pub fn code_log_mag_residual(
     bits: &mut [i16],
     pos: &mut i32,
@@ -3849,7 +3781,6 @@ pub fn code_log_mag_residual(
 ///
 /// Domain: `n` in `1..=84`; `cur[6]` and `prev[6]` non-zero (both
 /// [`ratio_q15`] and [`pitch_advance`] divide by them unguarded).
-#[allow(clippy::too_many_arguments)]
 pub fn synthesise_voiced_subframe(
     acc: &mut [i32],
     n: i16,
@@ -4152,7 +4083,6 @@ pub const TAG_WORDS: usize = 0x38;
 /// Domain: `1 <= n <= 84` — the original's accumulator is a 336-byte stack
 /// buffer, and a longer half-frame overruns it. SPEC §6 clamps the request to
 /// `[76, 84]`.
-#[allow(clippy::too_many_arguments)]
 pub fn dec_synth_subframe(
     params: &mut [i16],
     out: &mut [i16],
@@ -4292,7 +4222,6 @@ pub fn dec_synth_subframe(
 /// `prev` is the previous frame's parameter block — only word `0x42`, the gain
 /// predictor, is written. `cur` is the block being coded. `bits`/`pos` are the
 /// payload bit array and cursor.
-#[allow(clippy::too_many_arguments)]
 pub fn code_gain_and_amplitudes(
     prev: &mut [i16],
     cur: &mut [i16],
@@ -4366,7 +4295,6 @@ pub fn code_gain_and_amplitudes(
 /// `mask` is the packed voicing bit vector (one bit per band, LSB = lowest
 /// band). `cur[6]` supplies the attenuation level and `cur[2]` the harmonic
 /// count from which the band count is derived.
-#[allow(clippy::too_many_arguments)]
 pub fn code_log_mags_with_voicing(
     prev: &mut [i16],
     cur: &mut [i16],
@@ -4511,7 +4439,6 @@ pub const C_FRAMES: usize = 0x18;
 /// [`decode_tone_frame`]'s eight-word repeat buffer both overrun on the 88-bit
 /// IMBE vector (SPEC §3.1). `rate` indexes the sub-mode table and must be in
 /// `0..=6`. `bits` must hold at least `alloc[2]` payload bits.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_frame_ambe(
     cur: &mut [i16],
     synth: &mut [i16],
@@ -4698,7 +4625,6 @@ pub fn decode_frame_ambe(
 /// `L` must be at least 24 for [`detect_tone_frame`], whose scratch beyond `L`
 /// is left uninitialised by the original while the dual-tone table can name
 /// harmonic 23.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_frame_imbe(
     cur: &mut [i16],
     synth: &mut [i16],
@@ -4958,7 +4884,6 @@ pub struct FrameTables<'a> {
 ///
 /// Returns the chosen decoder's status verbatim, zero-extended from 16 bits:
 /// 0 on success, 4 for a rejected frame, or the tone decoder's own status.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_frame(
     cur: &mut [i16],
     synth: &mut [i16],
@@ -5165,7 +5090,6 @@ pub const R_REPEAT: i16 = 0x20;
 /// `state` must be at least `0x3f4` words (`0x7e8` bytes). `flags` is the
 /// 16-bit value the caller pushes — the original reads the argument slot as a
 /// word and reuses the same slot for the return value.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_frame_params(
     bits: &mut [i16],
     rate: i16,
@@ -5325,13 +5249,7 @@ pub const PARAM_WORDS: usize = 0x44;
 /// (SPEC §6) before anything else happens, and the clamped value — not the
 /// requested one — is what both callees see.
 pub fn clamp_half_frame(n: i16) -> i16 {
-    if n > 0x54 {
-        0x54
-    } else if n < 0x4c {
-        0x4c
-    } else {
-        n
-    }
+    n.clamp(0x4c, 0x54)
 }
 
 /// Every constant table `dec_synth` has to forward. `frame.blob` is the
@@ -5371,7 +5289,6 @@ pub struct DecTables<'a> {
 ///
 /// `state` must be at least [`DEC_STATE_WORDS`] long and zero-initialised by
 /// `dec_init` (`0x10309cd0`) before the first call.
-#[allow(clippy::too_many_arguments)]
 pub fn dec_synth(
     pcm: &mut [i16],
     n: i16,

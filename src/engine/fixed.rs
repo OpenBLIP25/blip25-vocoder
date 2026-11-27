@@ -148,3 +148,14 @@ pub fn norm_scan_or_zero(x: i32) -> i32 {
         norm_scan(x)
     }
 }
+
+/// Zero-tested normalisation by plain leading-zero count: 0 gives 0, and −1 —
+/// whose magnitude has no set bit at all — gives **31**.
+#[inline]
+pub fn norm_clz_or_zero(x: i32) -> i32 {
+    if x == 0 {
+        0
+    } else {
+        significant_bits(x).leading_zeros() as i32 - 1
+    }
+}

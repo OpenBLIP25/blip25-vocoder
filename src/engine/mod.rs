@@ -32,6 +32,10 @@
 //! surrounding crate is `std`, so only that separate build can hold the line.
 //! Keep `core::` paths explicit and never reach for `alloc`.
 
+// The codec core keeps the reference's call structure, where a routine takes
+// its buffers, their exponents and its tables as separate arguments.
+#![allow(clippy::too_many_arguments)]
+
 pub mod tables;
 
 mod decode;
