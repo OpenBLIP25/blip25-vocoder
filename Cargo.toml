@@ -1,42 +1,40 @@
 [package]
 name = "blip25-vocoder"
-description = "P25 voice codec: full-rate (Phase 1 FDMA) and half-rate (Phase 2 TDMA) encode/decode, wire formats, and parametric rate conversion. Patent-encumbered — the audio comes from an analysis/synthesis core reverse-engineered from the reference software vocoder. Read PATENT_NOTICE.md and ATTRIBUTION.md in the repository before use."
-version = "1.0.0"
-edition = "2021"
-rust-version = "1.85"
-authors = ["Chance Lindsey"]
-license = "MIT"
+description = "P25 voice codec: full-rate IMBE and half-rate AMBE+2 encode, decode, wire formats and rate conversion."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
 readme = "README.md"
 repository = "https://github.com/openBLIP25/blip25-vocoder"
-homepage = "https://github.com/openBLIP25/blip25-vocoder"
-documentation = "https://docs.rs/blip25-vocoder"
 keywords = ["p25", "vocoder", "voice", "codec", "radio"]
 categories = ["multimedia::audio", "encoding"]
 
-# Only the examples the README documents ship to crates.io. The rest of
-# `examples/` is A/B research instrumentation: several hard-code local paths to
-# the (non-redistributable) reference vector corpus and cannot run for anyone
-# else. `tests/` is listed file by file rather than globbed: `dvsi_gold.rs`
-# reads a fixture captured from the reference vocoder, which is not ours to
-# redistribute. The self-contained tests ship; the conformance ones that need
-# an untracked fixture stay in the repository.
+# Listed file by file. `tests/dvsi_gold.rs` is left out because its fixture is a
+# capture of the reference vocoder and cannot be redistributed; everything
+# listed here runs from the tarball alone. `.github/scripts/check_publishable.py`
+# checks that nothing a packaged file needs at compile time is missing.
 include = [
     "src/**/*.rs",
+    "tests/common/mod.rs",
+    "tests/golden_corpus.rs",
+    "tests/golden_corpus.bin",
+    "tests/drift_snapshot.rs",
     "tests/no_panic_garbage.rs",
     "tests/roundtrip.rs",
     "tests/stream_soak.rs",
-    # Ships with its fixture: this is the conformance a consumer can run.
-    "tests/golden_corpus.rs",
-    "tests/golden_corpus.bin",
-    "tests/common/mod.rs",
-    "tests/drift_snapshot.rs",
+    "tests/alloc_count.rs",
+    "benches/codec.rs",
     "examples/vocoder_demo.rs",
     "examples/vocoder_bench.rs",
-    # The worked DMR / NXDN / IDAS integration; self-contained, no corpus.
     "examples/foreign_protocol.rs",
     "Cargo.toml",
     "LICENSE",
     "README.md",
+    "CHANGELOG.md",
+    "PATENT_NOTICE.md",
+    "ATTRIBUTION.md",
 ]
 
 [features]
@@ -46,12 +44,10 @@ default = ["encode", "decode"]
 ## `default-features = false, features = ["decode"]` dependency still resolves.
 encode = []
 decode = []
-## Derive `Serialize` / `Deserialize` on the diagnostic types in
-## [`vocoder`] (`Rate`, `FrameStats`, `AnalysisStats`,
-## `FrameDisposition`, `DecodeStats`) plus [`MbeParams`]. Lets an RPC
-## layer (gRPC / protobuf / WS) ship these over the wire without a
-## hand-rolled converter. Off by default: with it off the crate has no
-## runtime dependencies at all.
+## Derive `Serialize` / `Deserialize` on [`MbeParams`] and on the diagnostic
+## types in [`vocoder`] (`Rate`, `FrameStats`, `AnalysisStats`,
+## `FrameDisposition`, `DecodeStats`). Off by default; with it off the crate has
+## no runtime dependencies.
 serde = ["dep:serde"]
 
 [dependencies]
@@ -65,12 +61,8 @@ serde_json = "1"
 name = "codec"
 harness = false
 
-[lints.rust]
-# `no_std_guard` is set by `conformance/no-std-guard`, which mounts
-# `src/engine/mod.rs` as the root of its own `#![no_std]` crate. The engine's
-# host-only `#[cfg(test)]` harnesses are gated `not(no_std_guard)` so they never
-# follow it there. Declared here so the cfg is known rather than "unexpected".
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_std_guard)'] }
+[lints]
+workspace = true
 
 [package.metadata.docs.rs]
 # Build docs with the optional serde derives visible.
@@ -79,20 +71,36 @@ all-features = true
 [workspace]
 members = ["conformance/roundtrip", "conformance/no-std-guard"]
 
+# A release bumps `version` here and nowhere else.
 [workspace.package]
 version = "1.0.0"
 edition = "2021"
+# The library needs 1.82 (`Option::is_none_or`). 1.85 is declared because it is
+# the oldest toolchain CI builds with; lower it only together with the CI job.
 rust-version = "1.85"
 authors = ["Chance Lindsey"]
 license = "MIT"
 
 [workspace.dependencies]
-blip25-vocoder = { path = ".", version = "1.0.0" }
+blip25-vocoder = { path = "." }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 hound = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+
+[workspace.lints.rust]
+# `src/lib.rs` forbids unsafe code in the library outright. `deny` extends the
+# rule to tests, benches, examples and the conformance crate, where one test
+# (the counting allocator in `tests/alloc_count.rs`) opts out explicitly.
+unsafe_code = "deny"
+missing_docs = "warn"
+# `no_std_guard` is set by `conformance/no-std-guard`, which mounts
+# `src/engine/mod.rs` as the root of its own `#![no_std]` crate. The engine's
+# host-only test modules are gated `not(no_std_guard)` so they do not follow it
+# there.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_std_guard)'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
 
 # Profiles shape this repository's own tests, benches and examples; a consumer's
 # build uses the consumer's profile.

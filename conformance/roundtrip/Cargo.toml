@@ -4,6 +4,7 @@ description = "Conformance and measurement tools for blip25-vocoder, and the bui
 publish = false
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
@@ -16,3 +17,6 @@ blip25-vocoder.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hound.workspace = true
+
+[lints]
+workspace = true
