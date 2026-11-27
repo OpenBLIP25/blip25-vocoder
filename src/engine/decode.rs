@@ -1,5 +1,4 @@
 //! Decoder layers: payload unpacking, parameter reconstruction, synthesis.
-// CLIPPY_ALLOW_REMOVED
 
 use crate::engine::dsp::*;
 use crate::engine::fixed::*;
@@ -1213,9 +1212,9 @@ pub fn retune_from_pitch_msg(state: &mut [i16], flags: &mut [i16], msg: &[i16]) 
 pub fn block_dft_dc(dst: &mut [i16], src: &mut [i16], count: u16, n: u32, cos_tbl: &[i16]) -> i32 {
     let mut off: i32 = 0;
     if (count as i16) > 0 {
-        for k in 0..count as usize {
+        for slot in &mut dst[..count as usize] {
             harmonic_dft(&mut src[off as usize..], n as u16, n as i16, cos_tbl);
-            dst[k] = src[off as usize];
+            *slot = src[off as usize];
             off = off.wrapping_add(n as u16 as i16 as i32);
         }
     }
@@ -2685,8 +2684,8 @@ pub fn expand_rows_idct(
     }
     let stride = n as isize;
     let mut off: isize = 0;
-    for i in 0..(count as u16 as usize) {
-        dst[off as usize] = src[i];
+    for &value in &src[..count as u16 as usize] {
+        dst[off as usize] = value;
         harmonic_idct(&mut dst[off as usize..], n, n, cos_tbl);
         off += stride;
     }

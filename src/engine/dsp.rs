@@ -4,7 +4,6 @@
 //! Ported from the reverse-engineered original; each item keeps the address it
 //! came from. Where two distinct helpers would otherwise share a name, each
 //! carries a `_<group>` suffix naming the section below that it appears in.
-// CLIPPY_ALLOW_REMOVED
 
 use crate::engine::fixed::*;
 use crate::engine::tables;
@@ -553,67 +552,6 @@ pub fn norm64(lo: u32, hi: u32) -> i32 {
         31
     } else {
         low40.leading_zeros() as i32 - 33
-    }
-}
-
-#[cfg(test)]
-mod norm64_tests {
-    use super::norm64;
-
-    /// The original's bit-serial scan, transcribed literally.
-    fn norm64_bitserial(lo: u32, hi: u32) -> i32 {
-        if lo == 0 && hi == 0 {
-            return 0;
-        }
-        let mut p1 = lo;
-        let mut p2 = hi;
-        if (p2 as i32) < 1 && (p2 as i32) < 0 {
-            p1 = !p1;
-            p2 = !p2;
-        }
-        let mut u2: u32 = 0;
-        let mut u1: u32 = 0x80;
-        let mut i: i32 = 0;
-        loop {
-            if (u2 & p1) != 0 || (u1 & p2) != 0 {
-                break;
-            }
-            u2 = (u2 >> 1) | (u1 << 0x1f);
-            i += 1;
-            u1 = ((u1 as i32) >> 1) as u32;
-            if !((i as i16) < 0x28) {
-                break;
-            }
-        }
-        i - 9
-    }
-
-    #[test]
-    fn closed_form_matches_the_original_scan() {
-        let check = |v: u64| {
-            let (lo, hi) = (v as u32, (v >> 32) as u32);
-            assert_eq!(norm64(lo, hi), norm64_bitserial(lo, hi), "{v:#x}");
-        };
-        // Every power of two and its neighbours, plain, complemented and negated.
-        for bit in 0..64 {
-            for delta in 0..4u64 {
-                let v = (1u64 << bit).wrapping_add(delta);
-                check(v);
-                check(!v);
-                check(v.wrapping_sub(1));
-                check(v.wrapping_neg());
-            }
-        }
-        // Then a xorshift sweep at every magnitude and both signs.
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-        for _ in 0..4_000_000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            check(x);
-            check(x >> (x & 63));
-            check(((x as i64) >> (x & 63)) as u64);
-        }
     }
 }
 
@@ -1569,10 +1507,7 @@ pub fn spread_hold(dst: &mut [i16], src: &[i16], n: i16) {
     dst[0] = src[0];
     dst[1..(0x38usize + 1)].copy_from_slice(&src[..((0x38usize - 1) + 1)]);
     if n > 0x39 {
-        let pad = src[0x37];
-        for i in 0x39..n as usize {
-            dst[i] = pad;
-        }
+        dst[0x39..n as usize].fill(src[0x37]);
     }
 }
 
@@ -1735,7 +1670,7 @@ pub fn voicing_expand(dst: &mut [i16], mask: i32, step: i16, n: i16) {
     let inc = ((step as i32) << 6) >> 4;
     if n > 0 {
         let mut acc = inc;
-        for i in 0..n as usize {
+        for slot in &mut dst[..n as usize] {
             let mut lo = (acc >> 16) as i16;
             if lo > 0xf {
                 lo = 0xf;
@@ -1749,14 +1684,12 @@ pub fn voicing_expand(dst: &mut [i16], mask: i32, step: i16, n: i16) {
             if v > 2 {
                 v = 1;
             }
-            dst[i] = v;
+            *slot = v;
             acc = acc.wrapping_add(inc);
         }
     }
     if n < 0x38 {
-        for i in n.max(0) as usize..0x38 {
-            dst[i] = 0;
-        }
+        dst[n.max(0) as usize..0x38].fill(0);
     }
 }
 
@@ -1875,10 +1808,8 @@ pub fn refine_mags(state: &mut [i16]) {
     // overwritten, so harmonic 0 is rescaled like every other one.
     let mut max = exps[0];
     if (u9 as i16) > 1 {
-        for i in 1..u9 as usize {
-            if max < exps[i] {
-                max = exps[i];
-            }
+        for &e in &exps[1..u9 as usize] {
+            max = max.max(e);
         }
     }
 
@@ -1992,9 +1923,7 @@ pub fn avg_and_extend(a: &mut [i16], b: &[i16], n: u16) {
     let n = n as i16;
     let last = a[(n - 1) as usize];
     if n < 0x38 {
-        for i in n as usize..0x38 {
-            a[i] = last;
-        }
+        a[n as usize..0x38].fill(last);
     }
 }
 
@@ -2116,7 +2045,7 @@ pub fn voicing_from_table(
 pub fn hilbert_diff(out: &mut [i16], src: &[i16], n: u16, taps: &[i16]) {
     if (n as i16) > 0 {
         let mut base = 0x13usize;
-        for i in 0..n as usize {
+        for slot in &mut out[..n as usize] {
             let mut acc = 0i32;
             for k in 0..10 {
                 let t = taps[k] as i32;
@@ -2126,7 +2055,7 @@ pub fn hilbert_diff(out: &mut [i16], src: &[i16], n: u16, taps: &[i16]) {
                     .wrapping_add(hi.wrapping_mul(t).wrapping_mul(2))
                     .wrapping_sub(lo.wrapping_mul(t).wrapping_mul(2));
             }
-            out[i] = (frac_at_exp(acc, 1) >> 16) as i16;
+            *slot = (frac_at_exp(acc, 1) >> 16) as i16;
             base += 1;
         }
     }
@@ -3371,16 +3300,14 @@ pub fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16]) {
         return;
     }
     let mut step_acc: i32 = 0;
-    for k in 0..cnt as u16 as usize {
+    for slot in &mut buf[..cnt as u16 as usize] {
         let mut acc: i64 = 0;
         let mut phase = (step_acc >> 1).wrapping_add(0x40);
         let step = step_acc as u16 as i16 as i32;
-        if ni > 0 {
-            for i in 0..n as usize {
-                let c = cos_tbl[((phase >> 7) & 0x1ff) as usize] as i32;
-                acc = acc.wrapping_add((local[i] as i32).wrapping_mul(c).wrapping_mul(2) as i64);
-                phase = phase.wrapping_add(step);
-            }
+        for &x in &local[..n as usize] {
+            let c = cos_tbl[((phase >> 7) & 0x1ff) as usize] as i32;
+            acc = acc.wrapping_add((x as i32).wrapping_mul(c).wrapping_mul(2) as i64);
+            phase = phase.wrapping_add(step);
         }
         let s = norm64(acc as u32, (acc >> 32) as u32) as i16;
         let r = if s < 0 {
@@ -3393,7 +3320,7 @@ pub fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16]) {
             hi.wrapping_mul(recip).wrapping_mul(2),
             (0u16.wrapping_sub(s as u16)) as i16,
         );
-        buf[k] = high16(t.wrapping_add(0x8000));
+        *slot = high16(t.wrapping_add(0x8000));
         step_acc = step_acc.wrapping_add(recip);
     }
 }
@@ -3697,12 +3624,12 @@ pub fn resample_linear(out: &mut [i16], n: i16, src: &[i16], m: i16) {
     out[0] = src[0];
     if n > 1 {
         let mut acc = step;
-        for i in 1..n as usize {
+        for slot in &mut out[1..n as usize] {
             let idx = high16(acc) as i32;
             let f = ((acc >> 1) as u16 & 0x7fff) as i16 as i32;
             let a = src[idx as usize] as i32;
             let b = src[(idx + 1) as usize] as i32;
-            out[i] = high16(
+            *slot = high16(
                 b.wrapping_mul(f)
                     .wrapping_add(a.wrapping_mul(0x8000))
                     .wrapping_mul(2)
@@ -3887,5 +3814,66 @@ pub fn solve_quad_ramp(
         }
         out[slot] = v;
         exps[slot] = e;
+    }
+}
+
+#[cfg(test)]
+mod norm64_tests {
+    use super::norm64;
+
+    /// The original's bit-serial scan, transcribed literally.
+    fn norm64_bitserial(lo: u32, hi: u32) -> i32 {
+        if lo == 0 && hi == 0 {
+            return 0;
+        }
+        let mut p1 = lo;
+        let mut p2 = hi;
+        if (p2 as i32) < 0 {
+            p1 = !p1;
+            p2 = !p2;
+        }
+        let mut u2: u32 = 0;
+        let mut u1: u32 = 0x80;
+        let mut i: i32 = 0;
+        loop {
+            if (u2 & p1) != 0 || (u1 & p2) != 0 {
+                break;
+            }
+            u2 = (u2 >> 1) | (u1 << 0x1f);
+            i += 1;
+            u1 = ((u1 as i32) >> 1) as u32;
+            if (i as i16) >= 0x28 {
+                break;
+            }
+        }
+        i - 9
+    }
+
+    #[test]
+    fn closed_form_matches_the_original_scan() {
+        let check = |v: u64| {
+            let (lo, hi) = (v as u32, (v >> 32) as u32);
+            assert_eq!(norm64(lo, hi), norm64_bitserial(lo, hi), "{v:#x}");
+        };
+        // Every power of two and its neighbours, plain, complemented and negated.
+        for bit in 0..64 {
+            for delta in 0..4u64 {
+                let v = (1u64 << bit).wrapping_add(delta);
+                check(v);
+                check(!v);
+                check(v.wrapping_sub(1));
+                check(v.wrapping_neg());
+            }
+        }
+        // Then a xorshift sweep at every magnitude and both signs.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..4_000_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(x);
+            check(x >> (x & 63));
+            check(((x as i64) >> (x & 63)) as u64);
+        }
     }
 }

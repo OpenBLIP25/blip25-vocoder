@@ -1,5 +1,4 @@
 //! Encoder layers: analysis front end, parameter estimation, payload packing.
-// CLIPPY_ALLOW_REMOVED
 
 use crate::engine::decode::*;
 use crate::engine::dsp::*;
@@ -2041,8 +2040,8 @@ pub fn log2_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16 {
     let mut target = (((exp as i32).wrapping_add(3)) >> 2) as i16;
 
     if n > 0 {
-        for i in 0..n as u16 as usize {
-            dst[i] = log2_at_exp(read_i32(src, 2 * i) as u32, exp, target) as i16;
+        for (i, slot) in dst[..n as u16 as usize].iter_mut().enumerate() {
+            *slot = log2_at_exp(read_i32(src, 2 * i) as u32, exp, target) as i16;
         }
     }
 
@@ -2917,6 +2916,7 @@ pub fn subband_analysis_frame(
 ///    * *Quantised*: otherwise [`quantise_voicing`] (`0x10312af0`) searches the
 ///      codebook against the three 16-word band-measure vectors and returns the
 ///      index.
+///
 ///    Either way [`expand_dibits`] leaves the chosen dibit pattern as two
 ///    dwords at word 4 of both parameter blocks.
 ///
@@ -5379,6 +5379,8 @@ pub fn subband_spectrum_frame(
         let mut gain_m = 0i16;
         let mut gain_e = 0u16;
 
+        // `half` selects the half-frame as well as indexing its exponent.
+        #[allow(clippy::needless_range_loop)]
         for half in 0..2usize {
             let mut mag = [0i32; 32];
             let e = subband_power_spectrum(
@@ -5413,21 +5415,21 @@ pub fn subband_spectrum_frame(
                         voicing_threshold(&mut s, state, level, lexp32, seg as i16, flag32) as u16;
                     scale = s;
                 }
-                for k in 0..32 {
-                    weighted[k] = mul_q15(mag[k], scale as i32);
+                for (w, &m) in weighted.iter_mut().zip(&mag) {
+                    *w = mul_q15(m, scale as i32);
                 }
                 uexp = uexp.wrapping_add(bexp as u32);
                 if band == 0 {
-                    for k in 0..32 {
-                        mag[k] = mul_q15(mag[k], gain_m as i32);
+                    for m in &mut mag {
+                        *m = mul_q15(*m, gain_m as i32);
                     }
                     seg_exp[half] = (gain_e as i16).wrapping_add(seg_exp[half] as i16) as u16;
                 }
             }
 
             if half == 0 {
-                for k in 0..32 {
-                    write_i32(spec, 2 * (base + k), mag[k]);
+                for (k, &m) in mag.iter().enumerate() {
+                    write_i32(spec, 2 * (base + k), m);
                 }
             } else {
                 half1 = mag;
@@ -5444,8 +5446,8 @@ pub fn subband_spectrum_frame(
 
         // Fold the two half-frames together, then narrow the block to `i16`.
         let mut blk = [0i32; 32];
-        for k in 0..32 {
-            blk[k] = read_i32(spec, 2 * (base + k));
+        for (k, b) in blk.iter_mut().enumerate() {
+            *b = read_i32(spec, 2 * (base + k));
         }
         let src = blk;
         band_exp[band] = block_add_sat(
@@ -5456,8 +5458,8 @@ pub fn subband_spectrum_frame(
             seg_exp[1] as i16,
             0x20,
         );
-        for k in 0..32 {
-            write_i32(spec, 2 * (base + k), blk[k]);
+        for (k, &b) in blk.iter().enumerate() {
+            write_i32(spec, 2 * (base + k), b);
         }
         let mut out = [0i16; 32];
         block_normalise_to_q15(&mut out, &blk, 0x20, &mut band_exp[band]);
@@ -6075,9 +6077,8 @@ pub fn pack_frame(
     }
 
     let mut cursor = 0usize;
-    let code: u16;
-    if cfg[0] == 0 {
-        code = encode_frame_params(
+    let code: u16 = if cfg[0] == 0 {
+        encode_frame_params(
             bits,
             &mut cursor,
             blk0,
@@ -6091,7 +6092,7 @@ pub fn pack_frame(
             &locals,
             tbl.blob,
             tbl.partitions,
-        );
+        )
     } else {
         let mut c13 = [0i16; 13];
         c13.copy_from_slice(&cfg[..13]);
@@ -6111,8 +6112,8 @@ pub fn pack_frame(
             allow_high,
         );
         cfg[..13].copy_from_slice(&c13);
-        code = 0;
-    }
+        0
+    };
 
     let mut sinks = [None, None];
     if class != 3 {
@@ -7111,8 +7112,8 @@ pub fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     let mut s1: u32 = 0;
     if n > 1 {
         let mut w = 1i32;
-        for i in 1..n as u16 as usize {
-            let term = (v[i] as i32).wrapping_mul(w);
+        for &x in &v[1..n as u16 as usize] {
+            let term = (x as i32).wrapping_mul(w);
             w += 1;
             s1 = s1.wrapping_add(term.wrapping_mul(2) as u32);
         }
@@ -8070,18 +8071,8 @@ pub fn sum_i16(x: &[i16], n: i16) -> i32 {
 pub fn i32_block_exp(x: &[i32], n: i16) -> i32 {
     let mut max = 0i32;
     if n > 0 {
-        for i in 0..n as usize {
-            let mut v = x[i];
-            if v < 0 {
-                v = if v == i32::MIN {
-                    i32::MAX
-                } else {
-                    v.wrapping_neg()
-                };
-            }
-            if max < v {
-                max = v;
-            }
+        for &v in &x[..n as usize] {
+            max = max.max(v.saturating_abs());
         }
     }
     if max == 0 {
@@ -9732,8 +9723,8 @@ pub fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
         total = total.wrapping_add(v as i32);
     }
     let g = div32_half(0x3ff_ffff, (total >> 4) as i16) as i16;
-    for i in 0..16usize {
-        out[i] = high16((out[i] as i32).wrapping_mul(g as i32).wrapping_mul(2));
+    for o in &mut out[..16] {
+        *o = high16((*o as i32).wrapping_mul(g as i32).wrapping_mul(2));
     }
 }
 
@@ -10490,8 +10481,8 @@ pub fn speech_activity_gate(state: &[i16], level: &mut i16, exp: &mut i16, flag:
 fn sum_norm64(x: &[i32], n: i16, exp: &mut i16) -> u32 {
     let mut acc: i64 = 0;
     if n > 0 {
-        for i in 0..n as u16 as usize {
-            acc = acc.wrapping_add(x[i] as i64);
+        for &v in &x[..n as u16 as usize] {
+            acc = acc.wrapping_add(v as i64);
         }
     }
     let s = norm64(acc as u32, (acc >> 32) as u32) as i16;
@@ -10603,14 +10594,8 @@ pub fn band_ratio_weights(
         w[k] = high16((d[k] as i32).wrapping_mul(coef as i32).wrapping_mul(2));
     }
 
-    let mut any: u16 = 0;
-    for i in 0..8usize {
-        any |= w[i] as u16;
-    }
-    if any == 0 {
-        for i in 0..8usize {
-            w[i] = 1;
-        }
+    if w[..8].iter().all(|&x| x == 0) {
+        w[..8].fill(1);
     }
 }
 
@@ -10885,15 +10870,9 @@ pub fn voiced_band_mask(dst: &mut [i16], amp: &[i16], lvl: &[i16], exp: i16) {
         }
         let v = up16(lvl[k]);
         let n = norm_bsr_or_zero(v) as i16;
-        let word = if v.wrapping_shl(n as u32 & 0x1f) == 0 {
-            0
-        } else if exp.wrapping_sub(n) < -0x2a {
-            0
-        } else if amp[k] < 0x1999 {
-            0
-        } else {
-            0x4000
-        };
+        let silent =
+            v.wrapping_shl(n as u32 & 0x1f) == 0 || exp.wrapping_sub(n) < -0x2a || amp[k] < 0x1999;
+        let word = if silent { 0 } else { 0x4000 };
         fill16(
             &mut dst[(lo as i16) as usize..],
             word,

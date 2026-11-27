@@ -125,11 +125,6 @@ The reasons are structural, not stylistic:
   Keeping the boundary a module boundary keeps that provenance split legible
   in the source tree instead of only in the documentation.
 
-The engine is also deliberately more complete than it is reachable: entry
-points the reference exposes are kept even where nothing in this crate calls
-them, so `dead_code` is allowed module-wide rather than pruning the port down
-to its current callers.
-
 ## Why `conformance/no-std-guard` exists
 
 The engine's `no_std`, allocation-free, `core`-only property is a property of
