@@ -61,7 +61,6 @@ mod stack;
 use decode::frame::FrameTables;
 use decode::state::{CTRL_WORDS, C_ERROR_RATE, C_FORCE};
 use decode::{dec_ctrl, dec_init, dec_synth, DecTables};
-use encode::frame::Bases;
 use encode::front_end::{front_end, FrontEndTables};
 use encode::pack::PackTables;
 use encode::slot::spectrum_harmonic_log_mags;
@@ -446,10 +445,6 @@ fn enc_pack_tables() -> PackTables<'static> {
 /// stack in the reference implementation and are zeroed here every frame.
 const BLK_WORDS: usize = 0x48;
 
-/// The `unit` argument the shipped wrappers pass to `enc_frame`. It reaches
-/// only the packer's sink, which no shipped path enables.
-const ENC_UNIT: i16 = 0x2000;
-
 /// A vocoder encoder instance.
 ///
 /// Roughly 6.4 KB, all inline — no allocation, no interior pointers.
@@ -505,7 +500,6 @@ impl Encoder {
         self.bits.fill(0);
         let fe = enc_front_tables();
         let pk = enc_pack_tables();
-        let bases = Bases { state: 0 };
 
         // The frame tail's two parameter blocks are locals of the reference's
         // `0x1030ff60`; a fresh (zeroed) pair every frame is what the scrubbed
@@ -522,15 +516,12 @@ impl Encoder {
                 HALF as i16,
                 0,
                 half,
-                ENC_UNIT,
                 &mut self.state,
                 &mut blk0,
                 &mut blk1,
-                bases,
                 &fe,
                 &pk,
-            )
-            .0;
+            );
             if half == 1 {
                 payload[..nb].copy_from_slice(&self.bits[..nb]);
                 return Frame::from_code(code as i16);

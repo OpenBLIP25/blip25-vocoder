@@ -1,7 +1,7 @@
 //! The frame tail: classify the finished 20 ms frame and hand the analysis
 //! to the packer.
 use crate::engine::encode::pack::{pack_frame, FrameCtx, PackTables};
-use crate::engine::encode::slot::{SinkCall, SlotContext, SlotCtx};
+use crate::engine::encode::slot::SlotCtx;
 use crate::engine::encode::state::{
     ENC_STATE_WORDS, S_ACTIVE_MASK, S_ALLOC, S_BANDS, S_BAND_MAGS, S_ENERGIES, S_ENERGY_EXP,
     S_ENVELOPE, S_PITCH_CAND, S_PITCH_ERR, S_PITCH_TARGET, S_PREV_PARAMS, S_SPEC, S_SPEC_EXP,
@@ -11,19 +11,6 @@ use crate::engine::fixed::{high16, read_i32, shift32, up16, write_i32};
 use crate::engine::math::log2_at_q;
 use crate::engine::params::tone_seq_track;
 use crate::engine::vector::vec_add_scalar;
-
-/// The two runtime addresses `0x1030fe40` bakes into the packer's context view.
-///
-/// They reach no arithmetic: the state base and the sink's own address are
-/// forwarded verbatim to the registered sink, so a port needs them only to
-/// reproduce that call's argument vector. Pass zeros when the sink is disabled
-/// — which is every path the P25 wrapper takes — and the addresses are not
-/// wanted.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Bases {
-    /// The runtime address of the encoder state block.
-    pub state: u32,
-}
 
 /// The frame disposition [`frame_tail`] returns, as named bits.
 pub(crate) mod disposition {
@@ -123,13 +110,11 @@ pub(crate) fn frame_tail(
     bits: &mut [i16],
     rate: i16,
     flags: u32,
-    p4: i16,
     gain: i16,
     blk0: &mut [i16],
     blk1: &mut [i16],
-    bases: Bases,
     tbl: &PackTables<'_>,
-) -> (u16, [Option<SinkCall>; 2]) {
+) -> u16 {
     // 1a. IMBE has no background-noise frame.
     let flags = if st[S_ALLOC] == 0 {
         flags & 0xffff_f7ff
@@ -220,23 +205,13 @@ pub(crate) fn frame_tail(
             energy_exp: &snap[S_ENERGY_EXP..],
             active_mask: snap[S_ACTIVE_MASK] as i32,
         },
-        amp: SlotContext {
-            sink_a: bases.state.wrapping_add(0x746),
-            sink_b: bases.state.wrapping_add(0x926),
-            sink_arg0: snap[S_ACTIVE_MASK] as u16,
-            sink_enable: ((flags >> 6) & 1) as i16,
-            sink_c: bases.state.wrapping_add(0xa2e),
-            sink_d: bases.state.wrapping_add(0x122e),
-            sink_e: bases.state.wrapping_add(0x938),
-            level_bias,
-            sink_arg9: p4 as u16,
-        },
+        level_bias,
         env: &snap[S_ENVELOPE..],
         spec: &snap[S_SPEC..],
         exps: &snap[S_SPEC_EXP..],
     };
 
-    let sinks = pack_frame(
+    pack_frame(
         bits,
         rate,
         blk0,
@@ -252,7 +227,7 @@ pub(crate) fn frame_tail(
         (flags & 0x80) as i16,
         tbl,
     );
-    (code, sinks)
+    code
 }
 
 /// `0x1031d6c0` — convert the 16 band energies to the log domain and update the

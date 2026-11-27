@@ -18,10 +18,9 @@ pub(crate) mod tracker;
 pub(crate) mod voicing;
 use crate::engine::bfp::div32_half;
 use crate::engine::bitpack::init_bit_alloc_and_agc;
-use crate::engine::encode::frame::{frame_tail, Bases};
+use crate::engine::encode::frame::frame_tail;
 use crate::engine::encode::front_end::{front_end, FrontEndTables};
 use crate::engine::encode::pack::PackTables;
-use crate::engine::encode::slot::SinkCall;
 use crate::engine::encode::state::{
     trk, ENC_STATE_WORDS, S_AGC, S_PITCH_CAND, S_TONE_TRK, S_TRACKERS,
 };
@@ -224,14 +223,12 @@ pub(crate) fn enc_frame(
     nsamp: i16,
     flags: u32,
     half: i16,
-    unit: i16,
     st: &mut [i16],
     blk0: &mut [i16],
     blk1: &mut [i16],
-    bases: Bases,
     fe: &FrontEndTables<'_>,
     tbl: &PackTables<'_>,
-) -> (u16, [Option<SinkCall>; 2]) {
+) -> u16 {
     debug_assert!(st.len() >= ENC_STATE_WORDS);
 
     // 1. the half-frame length window. `cmp ax,0x54 / jle` then
@@ -256,7 +253,7 @@ pub(crate) fn enc_frame(
 
     // 3. `test BYTE PTR [half],1` — bit 0 of the low byte, nothing else.
     if half & 1 == 0 {
-        return (0, [None, None]);
+        return 0;
     }
 
     // 4. the AGC log-domain bias, gated by `flags & 0x2000`.
@@ -273,7 +270,7 @@ pub(crate) fn enc_frame(
     };
 
     // 5. classify and pack.
-    frame_tail(st, bits, rate, flags, unit, gain, blk0, blk1, bases, tbl)
+    frame_tail(st, bits, rate, flags, gain, blk0, blk1, tbl)
 }
 
 /// `0x1030db40` — one step of the adaptive noise/level follower, returning the

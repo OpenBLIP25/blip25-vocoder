@@ -6,9 +6,7 @@ use crate::engine::bitpack::{
     ambe_bit_alloc, emit_bits, frame_bit_permute, imbe_bit_alloc, imbe_frame_deinterleave,
     unpack_nibbles,
 };
-use crate::engine::encode::slot::{
-    slot_amplitudes_and_dispatch, slot_analysis, SinkCall, SlotContext, SlotCtx,
-};
+use crate::engine::encode::slot::{slot_amplitudes, slot_analysis, SlotCtx};
 use crate::engine::fixed::{
     acc64, high16, norm64_align, norm_scan, read_i32, shift32, shl16, write_i32,
 };
@@ -31,7 +29,7 @@ pub(crate) struct FrameCtx<'a> {
     /// `+0x00 … +0x30` — what the per-slot analysis reads.
     pub slot: SlotCtx<'a>,
     /// `+0x14 … +0x48` — what the amplitude stage and the sink read.
-    pub amp: SlotContext,
+    pub level_bias: i16,
     /// `+0x24` — the spectral-envelope tracker at `S+0x6f8`, read as
     /// consecutive `i16`: entry `cfg[1]` goes to half-frame 0's word 7 and
     /// entry `cfg[1] + 1` to half-frame 1's.
@@ -179,7 +177,7 @@ pub(crate) fn pack_frame(
     ctx: &FrameCtx<'_>,
     allow_high: i16,
     tbl: &PackTables<'_>,
-) -> [Option<SinkCall>; 2] {
+) {
     let base = cfg[1];
     let bi = base as isize;
     blk1[7] = ctx.env[(bi + 1) as usize];
@@ -254,26 +252,16 @@ pub(crate) fn pack_frame(
         0
     };
 
-    let mut sinks = [None, None];
     if class != 3 {
-        if ctx.amp.sink_enable != 0 && blk1[0] != 3 {
-            sinks[0] = Some(SinkCall {
-                args: [
-                    ctx.amp.sink_arg0 as u32,
-                    ctx.amp.sink_d,
-                    0, // the address of `blk1`
-                    ctx.amp.sink_e,
-                    ctx.amp.sink_c,
-                    ctx.amp.sink_a,
-                    ctx.amp.sink_b,
-                    1,
-                    (base as u16).wrapping_add(1) as u32,
-                    ctx.amp.sink_arg9 as u32,
-                ],
-            });
-        }
-        sinks[1] = slot_amplitudes_and_dispatch(
-            blk0, pblk, 0, base, &ctx.amp, template, ctx.spec, ctx.exps,
+        slot_amplitudes(
+            blk0,
+            pblk,
+            0,
+            base,
+            ctx.level_bias,
+            template,
+            ctx.spec,
+            ctx.exps,
         );
     }
 
@@ -293,7 +281,7 @@ pub(crate) fn pack_frame(
             tbl.blob,
             tbl.blob,
         );
-        return sinks;
+        return;
     }
 
     if class != 3 {
@@ -315,7 +303,6 @@ pub(crate) fn pack_frame(
         frame_bit_permute(bits, cfg, 0);
     }
     copy_params_padded(pblk, blk0, 0);
-    sinks
 }
 
 /// `0x1030bda0` — turn one analysed frame into payload fields: pick the bit

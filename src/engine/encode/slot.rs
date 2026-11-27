@@ -343,32 +343,6 @@ fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
     }
 }
 
-/// Everything `0x1030c480` reaches through its context pointer, which the
-/// original addresses as raw byte offsets into a caller-owned struct.
-pub(crate) struct SlotContext {
-    /// `+0x1c`, `+0x20` — opaque pointers forwarded to the sink.
-    pub sink_a: u32,
-    pub sink_b: u32,
-    /// `+0x30` — first (16-bit) argument of the sink.
-    pub sink_arg0: u16,
-    /// `+0x32` — non-zero enables the sink.
-    pub sink_enable: i16,
-    /// `+0x34`, `+0x38`, `+0x48` — further opaque sink arguments.
-    pub sink_c: u32,
-    pub sink_d: u32,
-    pub sink_e: u32,
-    /// `+0x40` — log-magnitude bias handed to `0x10310750`.
-    pub level_bias: i16,
-    /// `+0x42` — last (16-bit) argument of the sink.
-    pub sink_arg9: u16,
-}
-
-/// The ten arguments `0x1030c480` pushes at its indirect sink call, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SinkCall {
-    pub args: [u32; 10],
-}
-
 /// `0x1030c480` — finish one analysis slot's parameter block and hand it to the
 /// registered sink.
 ///
@@ -392,16 +366,16 @@ pub(crate) struct SinkCall {
 /// It is a plain cdecl call of ten arguments, seven of them opaque context
 /// words; the port returns them instead of calling, so a caller can dispatch
 /// however it likes and a test can compare them word for word.
-pub(crate) fn slot_amplitudes_and_dispatch(
+pub(crate) fn slot_amplitudes(
     par: &mut [i16],
     state: &mut [i16],
     slot: i16,
     base: i16,
-    ctx: &SlotContext,
+    level_bias: i16,
     template: &[i16],
     spec: &[i16],
     exps: &[i16],
-) -> Option<SinkCall> {
+) {
     let abs = (base as u16).wrapping_add(slot as u16);
 
     if slot == 0 {
@@ -418,31 +392,13 @@ pub(crate) fn slot_amplitudes_and_dispatch(
                 n,
                 flags as i32,
                 state,
-                ctx.level_bias,
+                level_bias,
                 spec,
                 exps,
                 abs as i16,
             );
         }
     }
-
-    if ctx.sink_enable != 0 && par[0] != 3 {
-        return Some(SinkCall {
-            args: [
-                ctx.sink_arg0 as u32,
-                ctx.sink_d,
-                0, // filled in by the caller: the address of `par`
-                ctx.sink_e,
-                ctx.sink_c,
-                ctx.sink_a,
-                ctx.sink_b,
-                slot as u16 as u32,
-                abs as u32,
-                ctx.sink_arg9 as u32,
-            ],
-        });
-    }
-    None
 }
 
 /// `0x10310750` — harmonic log magnitudes for one analysis slot, biased and
