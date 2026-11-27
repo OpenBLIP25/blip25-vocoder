@@ -511,27 +511,6 @@ fn dequantize_produces_finite_amplitudes_for_zero_b() {
 
 // ---- §2.10 tone frames -----------------------------------------------
 
-fn build_tone_frame_u(id: u8, amplitude: u8) -> [u16; 4] {
-    // Build a half-rate info bundle per §2.10.1 Table 20:
-    //   û₀(11..6) = 0x3F        (signature)
-    //   û₀(5..0)  = A_D(6..1)   (amplitude bits 6..1)
-    //   û₁ carries I_D copy 1 and partial copy 2 — mirrors §2.10.2
-    //   û₂ carries partial copies 2 and 3
-    //   û₃ : I_D copy 3 LSB, I_D copy 4, A_D(0), fixed 0000
-    let mut u = [0u16; 4];
-    let ad_hi = (amplitude >> 1) & 0x3F;
-    let ad_lo = amplitude & 1;
-    u[0] = (0x3F << 6) | u16::from(ad_hi);
-    // û₁: copy 1 full 8 bits at (11..4); copy 2 MSB nibble at (3..0).
-    u[1] = (u16::from(id) << 4) | u16::from(id >> 4);
-    // û₂: copy 2 LSB nibble at (10..7); copy 3 top 7 bits at (6..0).
-    let id_lo_nibble = u16::from(id & 0x0F);
-    u[2] = (id_lo_nibble << 7) | u16::from(id >> 1);
-    // û₃: bit 13 = I_D(0); bits (12..5) = copy 4 full 8 bits; bit 4 = A_D(0).
-    u[3] = (u16::from(id & 1) << 13) | (u16::from(id) << 5) | (u16::from(ad_lo) << 4);
-    u
-}
-
 #[test]
 fn classify_voice_frame_when_b0_valid() {
     use crate::halfrate::priority::prioritize;
@@ -555,7 +534,7 @@ fn classify_erasure_for_b0_range_120_125() {
 
 #[test]
 fn classify_tone_for_b0_126_and_127_with_signature() {
-    let u = build_tone_frame_u(128, 0); // DTMF tone 0 (ID 128)
+    let u = encode_tone_frame_info(128, 0); // DTMF tone 0 (ID 128)
     assert_eq!(classify_frame(&u), FrameKind::Tone);
 }
 
@@ -574,7 +553,7 @@ fn classify_erasure_when_tone_range_but_signature_missing() {
 fn parse_tone_frame_recovers_id_and_amplitude() {
     for id in [5u8, 64, 128, 144, 162, 255] {
         for amp in [0u8, 1, 63, 64, 126, 127] {
-            let u = build_tone_frame_u(id, amp);
+            let u = encode_tone_frame_info(id, amp);
             let fields = parse_tone_frame(&u)
                 .unwrap_or_else(|| panic!("parse failed for id={id}, amp={amp}"));
             assert_eq!(fields.id, id, "id={id} amp={amp}");
@@ -585,14 +564,14 @@ fn parse_tone_frame_recovers_id_and_amplitude() {
 
 #[test]
 fn parse_tone_frame_rejects_bad_signature() {
-    let mut u = build_tone_frame_u(128, 64);
+    let mut u = encode_tone_frame_info(128, 64);
     u[0] &= !(0x3F << 6); // wipe the signature
     assert_eq!(parse_tone_frame(&u), None);
 }
 
 #[test]
 fn parse_tone_frame_rejects_bad_trailer() {
-    let mut u = build_tone_frame_u(128, 64);
+    let mut u = encode_tone_frame_info(128, 64);
     u[3] |= 0x01; // set a trailer bit to non-zero
     assert_eq!(parse_tone_frame(&u), None);
 }
@@ -680,7 +659,7 @@ fn decode_ambe_plus2_dispatches_voice() {
 
 #[test]
 fn decode_ambe_plus2_dispatches_tone() {
-    let u = build_tone_frame_u(5, 100); // 156.25 Hz tone
+    let u = encode_tone_frame_info(5, 100); // 156.25 Hz tone
     let mut state = DecoderState::new();
     match decode_to_params(&u, &mut state).unwrap() {
         Decoded::Tone { fields, params: _ } => {

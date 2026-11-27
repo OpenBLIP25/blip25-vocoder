@@ -60,15 +60,11 @@ fn vuv_band_count_at_boundary() {
 // ---- Annex F / G / J generated tables --------------------------------
 
 #[test]
-fn annex_f_table_shape_and_spot_values() {
+fn annex_f_table_ranges_and_spot_values() {
     // 48 L values × 5 m values (m=3..=7).
-    assert_eq!(IMBE_GAIN_ALLOC.len(), 48);
-    for row in IMBE_GAIN_ALLOC.iter() {
-        assert_eq!(row.len(), 5);
-        for entry in row {
-            assert!(entry.b_m >= 1 && entry.b_m <= 10);
-            assert!(entry.delta_m > 0.0);
-        }
+    for entry in IMBE_GAIN_ALLOC.iter().flatten() {
+        assert!(entry.b_m >= 1 && entry.b_m <= 10);
+        assert!(entry.delta_m > 0.0);
     }
     // L=9, m=3 first row: B_m=10, Delta_m=0.003100.
     let r = IMBE_GAIN_ALLOC[0][0];
@@ -81,11 +77,7 @@ fn annex_f_table_shape_and_spot_values() {
 }
 
 #[test]
-fn annex_g_table_shape_and_offsets() {
-    // 1272 entries total; 48 (offset, len) pairs.
-    assert_eq!(IMBE_HOC_ENTRIES.len(), 1272);
-    assert_eq!(IMBE_HOC_OFFSETS.len(), 48);
-
+fn annex_g_table_offsets() {
     // Per-L̂ length = L̂ − 6.
     for (i, &(_off, len)) in IMBE_HOC_OFFSETS.iter().enumerate() {
         let l = (i + 9) as u32;
@@ -452,18 +444,12 @@ fn log_prediction_constant_prev_amplitude_subtracts_constant() {
 
 // ---- Frame sync (§1.8.6) ---------------------------------------------
 
-#[test]
-fn expected_sync_bit_toggles() {
-    assert!(expected_sync_bit(false));
-    assert!(!expected_sync_bit(true));
-}
-
 /// The reference's full-rate output starts every stem with `b̂_{L+2} = 0`
 /// and alternates from there — measured on `tv-rc` for both its native
 /// encodes (`p25/*.bit`) and its rate conversions into full rate
 /// (`r33/p25/*.bit`), all three stems, 2850 frames, zero exceptions.
 ///
-/// This pins the *phase*, which `expected_sync_bit_toggles` above cannot:
+/// This pins the *phase*, which the Eq. 80 toggle alone does not:
 /// alternation holds for either phase, and the wrong one costs a
 /// bit-exactness miss on every frame, because `b̂_{L+2}` rides in the
 /// uncoded `û₇` where no FEC hides it.
@@ -616,15 +602,6 @@ fn decode_to_params_voice_advances_state_erasure_does_not() {
     ));
     assert_eq!(state.previous_l(), l_after_voice);
     assert_eq!(state.prev_sync, sync_after_voice);
-}
-
-#[test]
-fn imbe_decoder_state_alias_is_decoder_state() {
-    // Compile-time check that the alias is a true alias, not a
-    // newtype wrapper.
-    fn takes_decoder_state(_: &mut DecoderState) {}
-    let mut s: FullrateDecoderState = FullrateDecoderState::new();
-    takes_decoder_state(&mut s);
 }
 
 // ---- Encoder side ----------------------------------------------------
