@@ -3,7 +3,7 @@ use crate::engine::bfp::div_norm;
 use crate::engine::fixed::{high16, norm_scan_or_zero, norm_shift_mant, shift32};
 use crate::engine::vector::{normalise_to_exp, snap};
 
-/// `0x1031cb10` — the encoder's critically-sampled analysis filter bank: a
+/// The encoder's critically-sampled analysis filter bank: a
 /// time-domain-aliasing fold followed by a length-`n` DCT-IV, block-floating
 /// throughout.
 ///
@@ -38,7 +38,7 @@ use crate::engine::vector::{normalise_to_exp, snap};
 /// exponential.
 ///
 /// Each accumulator is normalised by the SPEC §4.4 idiom, its mantissa scaled
-/// by `1/n` (obtained once as `div_norm(0x40000000, 1, …)`, `0x1030a660`), and
+/// by `1/n` (obtained once as `div_norm(0x40000000, 1, …)`, [`div_norm`]), and
 /// its own exponent recorded.
 ///
 /// **Stage 3 — common exponent.** The largest exponent over the *non-zero*
@@ -49,7 +49,9 @@ use crate::engine::vector::{normalise_to_exp, snap};
 ///
 /// Domain: `n` even and `2 ≤ n ≤ 40` (the phase increment is reduced modulo 160
 /// by a single conditional subtraction, which only covers `n ≤ 40`; the sole
-/// caller, `0x1030f710`, uses `n = 40` with an 80-word window).
+/// caller, [`analyse_frame_spectrum`], uses `n = 40` with an 80-word window).
+///
+/// Reference routine: `0x1031cb10`.
 pub(crate) fn subband_filterbank(
     out: &mut [i16],
     x: &mut [i16],
@@ -101,7 +103,7 @@ pub(crate) fn subband_filterbank(
     );
 
     // --- stage 2: DCT-IV --------------------------------------------------
-    // The codec only ever runs this at 40 bins. At that size the original's
+    // The codec only ever runs this at 40 bins. At that size the reference's
     // phase walk through the cosine table depends on nothing but the bin
     // number, so its indices are tabulated (`FB40_ASC` / `FB40_DESC`) and each
     // bin is two 20-tap dot products: one over the ascending input, one over
@@ -162,7 +164,7 @@ pub(crate) fn subband_filterbank(
 /// `[bin][tap]`, for the ascending-input taps (`desc == false`) or the
 /// descending ones.
 ///
-/// The original walks two alternating phase registers modulo 160 as it goes;
+/// The reference walks two alternating phase registers modulo 160 as it goes;
 /// this runs that same recurrence at compile time, so the table is the
 /// original's index sequence rather than a formula for it.
 const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {

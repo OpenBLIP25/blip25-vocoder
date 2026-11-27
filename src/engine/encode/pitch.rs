@@ -1,5 +1,6 @@
 //! Pitch estimation: tracking, harmonic least-squares refinement, and the
 //! octave-error (halving / doubling) tests.
+
 use crate::engine::bfp::{
     add_norm, div32, div32_sat15, div_norm, mant_exp_gt, one_minus_ratio, ratio_percent,
     sum_mant_exp, unvoiced_ratio,
@@ -10,11 +11,11 @@ use crate::engine::fixed::{
 };
 use crate::engine::vector::{argmax, sum_bands, sum_i16};
 
-/// `0x1031bd30` — one frame of the pitch tracker: refine, guard against octave
+/// One frame of the pitch tracker: refine, guard against octave
 /// errors, update the level tracker, and publish a smoothed pitch/voicing pair.
 ///
 /// `track` is the seven-word level-tracker state that [`level_track_update`]
-/// (`0x1031c0c0`) owns; only words 2, 4, 5 and 6 are read here (`+0x04`,
+/// ([`level_track_update`]) owns; only words 2, 4, 5 and 6 are read here (`+0x04`,
 /// `+0x08`, `+0x0a`, `+0x0c`). `par` is a ten-word parameter block holding two
 /// three-deep histories:
 ///
@@ -32,7 +33,7 @@ use crate::engine::vector::{argmax, sum_bands, sum_i16};
 ///    `[9]←[7]`, `[8]←[6]`, `[7]←[5]`), oldest first so nothing is clobbered.
 /// 2. `first` clearing the voiced-run counter (`track[6]`) is what makes the
 ///    search window widen at the start of an utterance: the lag search floor
-///    handed to [`refine_pitch_by_harmonics`] (`0x1031b7b0`) is 4 by default,
+///    handed to [`refine_pitch_by_harmonics`] is 4 by default,
 ///    5 once three voiced frames have accumulated and either the tracked or the
 ///    previous level is at least `0x2000`, and 6 when **both** are at least
 ///    `0x2400`. A steadier, louder talker is trusted to have a higher pitch, so
@@ -41,9 +42,9 @@ use crate::engine::vector::{argmax, sum_bands, sum_i16};
 ///    this reads at `par[2]` is the `par[0]` the caller passed in.
 /// 3. The refined value is clamped to `[0x666, 0x3e00]` — the codec's pitch
 ///    range in its internal log-lag units.
-/// 4. [`pitch_halve_decision`] (`0x1031b980`) applies the octave-error guard
+/// 4. [`pitch_halve_decision`] applies the octave-error guard
 ///    and also returns the frame's voicing ratio in `par[5]`.
-/// 5. [`level_track_update`] (`0x1031c0c0`) advances the level tracker from the
+/// 5. [`level_track_update`] advances the level tracker from the
 ///    new pitch, voicing and their previous values.
 /// 6. The smoothed outputs `par[1]` (pitch) and `par[6]` (voicing) are chosen
 ///    by a three-way rule on the current and previous voicing:
@@ -58,9 +59,11 @@ use crate::engine::vector::{argmax, sum_bands, sum_i16};
 /// path leaves the sign fill of the previous voicing in the high half, which is
 /// a compiler artefact of the halving there and is never read by a caller.
 ///
-/// Domain: `corr` must be long enough for the harmonic walk (the original reads
+/// Domain: `corr` must be long enough for the harmonic walk (the reference reads
 /// past `n = 0x20`; 1024 words is ample) and `spec` is the 129-bin
 /// magnitude-squared spectrum.
+///
+/// Reference routine: `0x1031bd30`.
 pub(crate) fn pitch_track_frame(
     track: &mut [i16],
     par: &mut [i16],
@@ -141,7 +144,7 @@ pub(crate) fn pitch_track_frame(
     ret as u32
 }
 
-/// `0x1031c0c0` — update the seven-word adaptive background-level tracker.
+/// Update the seven-word adaptive background-level tracker.
 ///
 /// State layout: `[0]` mantissa and `[1]` exponent of the tracked level, `[2]`
 /// a slow 0.3/0.7 smoothing of the input, `[3]` a 0.02/0.98 leak, `[4]` the
@@ -156,6 +159,8 @@ pub(crate) fn pitch_track_frame(
 /// The multiplier constants (`0x999a`, `0xcccc`, `0xe666`, `0xb334`, `0xa3d8`,
 /// `0xfae2`) are *unsigned* Q16 fractions — 0.6, 0.8, 0.9, 0.7, 0.64, 0.98 —
 /// not negative Q15 values.
+///
+/// Reference routine: `0x1031c0c0`.
 fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c: i16) {
     let mut smooth = st[2];
     let mut leak = st[3];
@@ -235,7 +240,7 @@ fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c: i16
     st[6] = hang;
 }
 
-/// `0x1031b7b0` — refine a fundamental by weighted least squares over its
+/// Refine a fundamental by weighted least squares over its
 /// harmonics.
 ///
 /// The seed is the largest value of `corr[lo..n]` ([`argmax`]) refined to
@@ -265,6 +270,8 @@ fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c: i16
 /// words and its high half is *uninitialised* on the first pass; [`band_edges`]
 /// only ever reads the low 16 bits, so the value is harmless. Verified by
 /// mutation: substituting the high half changes nothing.
+///
+/// Reference routine: `0x1031b7b0`.
 fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
     // `argmax` runs over `corr + 2*lo`, so its index is relative to `lo`.
     let peak = argmax(&corr[lo as usize..], n.wrapping_sub(lo)).wrapping_add(lo);
@@ -311,7 +318,7 @@ fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
     high16(shift32(up16(st[0]), st[1].wrapping_sub(6)))
 }
 
-/// `0x1031b410` — turn a normalised fundamental into the four band edges of a
+/// Turn a normalised fundamental into the four band edges of a
 /// harmonic group, reporting whether the group is usable.
 ///
 /// `w0` (plus a half-LSB bias) is normalised, scaled by `scale` and requantised
@@ -324,6 +331,8 @@ fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
 /// Returns 1 if the band is to be used, 0 if the derived edges collapsed
 /// (`out[3] >= out[2]`, i.e. the interval is empty). Ghidra types the return
 /// `undefined4`; it is a boolean.
+///
+/// Reference routine: `0x1031b410`.
 fn band_edges(out: &mut [i16], scale: i16, exp: i32, w0: i16, floor: i16) -> u32 {
     let v = (w0 as i32).wrapping_mul(0x10000).wrapping_add(0x8000);
     let e = norm_scan_or_zero(v) as u16 as u32;
@@ -369,7 +378,7 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, w0: i16, floor: i16) -> u32
     1
 }
 
-/// `0x1031c040` — refine a spectral peak to sub-bin resolution by fitting a
+/// Refine a spectral peak to sub-bin resolution by fitting a
 /// parabola to the peak bin and its two neighbours.
 ///
 /// Returns the interpolated position as a Q15 fraction of a bin
@@ -380,6 +389,8 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, w0: i16, floor: i16) -> u32
 /// clamped to ±0x7fff by [`div32_sat15`] — which also covers the case of a
 /// second difference too small to be represented, since it returns the clamp
 /// without dividing.
+///
+/// Reference routine: `0x1031c040`.
 fn parabolic_peak(peak: i16, y: &[i16], n: i16) -> i32 {
     let orig = peak as i32;
     let mut p = peak;
@@ -401,7 +412,7 @@ fn parabolic_peak(peak: i16, y: &[i16], n: i16) -> i32 {
     orig << 16
 }
 
-/// `0x1031b670` — one step of a running ratio of two block-floating-point
+/// One step of a running ratio of two block-floating-point
 /// accumulators.
 ///
 /// `st` is a ten-word state: `[0]`/`[1]` the ratio and its exponent, `[2]`/`[3]`
@@ -413,6 +424,8 @@ fn parabolic_peak(peak: i16, y: &[i16], n: i16) -> i32 {
 /// term — is accumulated into the denominator. The ratio is only re-divided
 /// when the denominator is strictly positive, which is the guard against
 /// [`div_norm`]'s zero-divisor fault.
+///
+/// Reference routine: `0x1031b670`.
 fn update_ratio_accum(x: i16, st: &mut [i16]) {
     let p = x as i32;
 
@@ -447,7 +460,7 @@ fn update_ratio_accum(x: i16, st: &mut [i16]) {
     }
 }
 
-/// `0x1031b980` — decide whether the pitch estimate is an octave too high, and
+/// Decide whether the pitch estimate is an octave too high, and
 /// halve it if so.
 ///
 /// The classic MBE pitch-doubling error: a periodic waveform correlates just as
@@ -462,14 +475,14 @@ fn update_ratio_accum(x: i16, st: &mut [i16]) {
 ///   pitch values the candidate is checked for consistency against;
 ///   `voiced_run` (`p7`) is the count of consecutive voiced frames, `p6` and
 ///   `p11` are level/confidence words, and `p12` enables the `p9` test.
-/// - `*ratio` receives [`unvoiced_ratio`] (`0x1031b180`) evaluated at whichever
+/// - `*ratio` receives [`unvoiced_ratio`] evaluated at whichever
 ///   spacing was chosen — the voicing measure the caller goes on to use.
 ///
 /// Flow:
 ///
 /// 1. A confident candidate (`pitch > 0x199a`) that [`pitch_gate_score`]
-///    (`0x1031b280`) does not reject is kept outright.
-/// 2. [`sum_bands`] (`0x10320130`) at exponent 6 gives the energy at the
+///    ([`pitch_gate_score`]) does not reject is kept outright.
+/// 2. [`sum_bands`] at exponent 6 gives the energy at the
 ///    candidate spacing, at exponent 5 the energy at half spacing. Both are
 ///    normalised; the comparison is always `E_half · k` against `E_cand/2`.
 /// 3. `k = 0x8a60/0x8000 = 1.081` guards the first (strict) test, `0xe8ba`
@@ -486,8 +499,10 @@ fn update_ratio_accum(x: i16, st: &mut [i16]) {
 /// The returned value is only meaningful in its low 16 bits — the keep path
 /// returns `pitch` zero-extended, the halve path a sign-extended `pitch/2`.
 ///
-/// The original stores its shift difference into the stack slot of `pitch`; per
+/// The reference stores its shift difference into the stack slot of `pitch`; per
 /// SPEC §4.2 that is a reused slot, not a write to the caller's argument.
+///
+/// Reference routine: `0x1031b980`.
 fn pitch_halve_decision(
     ratio: &mut i16,
     pitch: i32,
@@ -622,7 +637,7 @@ fn pitch_halve_decision(
 /// The pitch-consistency comparison this decision repeats four times: is the
 /// *halved* candidate closer to `prev` than the candidate itself?
 ///
-/// Both differences are formed at Q16 and taken through the original's
+/// Both differences are formed at Q16 and taken through the reference's
 /// explicit `0x80000000 → 0x7fffffff` absolute value.
 #[inline]
 fn closer_halved(sv: i16, prev: i16) -> bool {
@@ -632,7 +647,7 @@ fn closer_halved(sv: i16, prev: i16) -> bool {
     a < b
 }
 
-/// `0x1031b280` — reject an implausible pitch candidate, or score it.
+/// Reject an implausible pitch candidate, or score it.
 ///
 /// Two energy ratios have to hold before the candidate is scored at all:
 ///
@@ -653,7 +668,9 @@ fn closer_halved(sv: i16, prev: i16) -> bool {
 ///
 /// Domain: `pitch` and `sh` have to keep the whole walk inside the 129-bin
 /// spectrum — both derived bin indices in `0 ..= 0x7f` and the band width
-/// positive. The original indexes unguarded.
+/// positive. The reference indexes unguarded.
+///
+/// Reference routine: `0x1031b280`.
 fn pitch_gate_score(spec: &[i32], pitch: i16, sh: i16) -> i32 {
     let mut e1: i16 = 0;
     let mut start: i32 = 0;
@@ -695,7 +712,7 @@ fn pitch_gate_score(spec: &[i32], pitch: i16, sh: i16) -> i32 {
     one_minus_ratio(m4, e4, m3, e3) as i32
 }
 
-/// `0x1031bed0` — sum a 32-bit spectrum over successive harmonic bands.
+/// Sum a 32-bit spectrum over successive harmonic bands.
 ///
 /// The band width is `(den << 9) · 2^sh`; the first band centre is placed at
 /// `1.0 - width/4` plus `q = num/den` whole widths, and `*start_out` records
@@ -706,7 +723,9 @@ fn pitch_gate_score(spec: &[i32], pitch: i16, sh: i16) -> i32 {
 /// `*exp_out = -shift`.
 ///
 /// Domain: the walk must start at a non-negative bin, so `den`, `sh` and `num`
-/// have to keep the Q16 position positive; the original indexes unguarded.
+/// have to keep the Q16 position positive; the reference indexes unguarded.
+///
+/// Reference routine: `0x1031bed0`.
 fn band_energy_walk(
     exp_out: &mut i16,
     table: &[i32],
@@ -764,7 +783,7 @@ fn band_energy_walk(
     high16(low)
 }
 
-/// `0x1031c420` — the encoder's pitch-doubling test.
+/// The encoder's pitch-doubling test.
 ///
 /// Two candidate fundamentals are scored by the same ratio and the better one
 /// is returned. For a candidate the numerator is [`sum_bands`] — the energy
@@ -788,6 +807,8 @@ fn band_energy_walk(
 /// caller to divide.
 ///
 /// Domain: `start1`/`start2` in `0..=0x20`; `v` must hold at least 32 words.
+///
+/// Reference routine: `0x1031c420`.
 pub(crate) fn pick_pitch_by_band_ratio(
     num: &mut i16,
     num_exp: &mut i16,
@@ -831,7 +852,7 @@ pub(crate) fn pick_pitch_by_band_ratio(
     *den_exp = den1_e;
 }
 
-/// `0x10310540` — pick one of five pitch candidates and return it doubled.
+/// Pick one of five pitch candidates and return it doubled.
 ///
 /// Three selection rules are tried in order:
 ///
@@ -848,6 +869,8 @@ pub(crate) fn pick_pitch_by_band_ratio(
 /// Ghidra reports `param_4 = extraout_DX` after the [`octave_pair_gate`] call, implying
 /// the index is clobbered. It is not: `octave_pair_gate` never writes `edx`, so the
 /// index survives. Transcribing the artefact literally gives a garbage index.
+///
+/// Reference routine: `0x10310540`.
 pub(crate) fn pitch_select(cand: &[i16], err: &[i16], target: i16, idx: i16, alt: i16) -> i32 {
     let chosen: i16;
     'done: {
@@ -891,11 +914,13 @@ pub(crate) fn pitch_select(cand: &[i16], err: &[i16], target: i16, idx: i16, alt
     shl_sat((chosen as i32) << 16, 1) >> 16
 }
 
-/// `0x10310680` — a five-argument threshold test returning 0/1.
+/// A five-argument threshold test returning 0/1.
 ///
 /// True when `err_lo` is small (< 0x199a) and below half of both `err_hi` and `err_mid`
 /// (in Q16), and `|cand - cand_lo/2|` is under `cand_lo/8` (all in Q16). A voicing/pitch
 /// consistency gate.
+///
+/// Reference routine: `0x10310680`.
 fn octave_pair_gate(err_hi: i16, err_mid: i16, err_lo: i16, cand: i16, cand_lo: i16) -> u32 {
     if err_lo < 0x199a
         && (err_lo as i32).wrapping_mul(0x10000) < (((err_mid as i32) << 16) >> 1)

@@ -4,13 +4,14 @@
 //! a separate exponent word. The routines here add, subtract, divide, compare
 //! and take square roots of such numbers, renormalising as they go, and form
 //! the normalised sums and ratios the rest of the codec is built from.
+
 use crate::engine::fixed::{
     high16, norm64, norm_bsr_or_zero, norm_scan, sar64, shift32, shift_round16, shl64, shr_neg,
     up16,
 };
 use crate::engine::vector::sum_i16;
 
-/// `0x1030a310` — add two block-floating-point values, returning the mantissa
+/// Add two block-floating-point values, returning the mantissa
 /// and writing the exponent.
 ///
 /// If either operand is zero, or the exponents differ by 32 or more (one term
@@ -18,11 +19,13 @@ use crate::engine::vector::sum_i16;
 /// untouched. Otherwise both are aligned to `max(exp) + 1` — the extra bit is
 /// the guard against the sum overflowing — added, and renormalised. A sum whose
 /// mantissa rounds to zero returns exponent 0.
+///
+/// Reference routine: `0x1030a310`.
 pub(crate) fn add_norm(a: i16, a_exp: i16, b: i16, b_exp: i16, out_exp: &mut i16) -> i16 {
     addsub_norm(a, a_exp, b, b_exp, out_exp, false)
 }
 
-/// `0x1030b490` — subtract two mantissa/exponent numbers and renormalise:
+/// Subtract two mantissa/exponent numbers and renormalise:
 /// `(m2@e2) - (m1@e1)`.
 ///
 /// Both operands are shifted into a common exponent one above the larger of the
@@ -32,6 +35,8 @@ pub(crate) fn add_norm(a: i16, a_exp: i16, b: i16, b_exp: i16, out_exp: &mut i16
 /// `m2` unchanged; if `m2` is negligible instead, the answer is `-m1`
 /// (saturated at `0x7fff`); an exactly cancelling difference returns mantissa
 /// and exponent both zero.
+///
+/// Reference routine: `0x1030b490`.
 pub(crate) fn sub_norm(m1: i16, e1: i16, m2: i16, e2: i16, exp: &mut i16) -> i16 {
     addsub_norm(m1, e1, m2, e2, exp, true)
 }
@@ -40,7 +45,7 @@ pub(crate) fn sub_norm(m1: i16, e1: i16, m2: i16, e2: i16, exp: &mut i16) -> i16
 ///
 /// The two differ only in the sign with which the aligned first operand enters
 /// the sum, and in the pass-through case, where the subtract negates (with the
-/// `i16::MIN` saturation the original has). Everything else — the two guards,
+/// `i16::MIN` saturation the reference has). Everything else — the two guards,
 /// the alignment to `max(exp) + 1`, the renormalise and the zero-mantissa
 /// tail — is common. The alignment shift is spelled `shift32` here;
 /// `sub_norm` used `shift32`, which is the same function.
@@ -85,7 +90,7 @@ fn addsub_norm(a: i16, a_exp: i16, b: i16, b_exp: i16, out_exp: &mut i16, sub: b
     b
 }
 
-/// `0x1030a660` — divide and renormalise: returns the Q15 mantissa of
+/// Divide and renormalise: returns the Q15 mantissa of
 /// `num / den` and writes its exponent to `out_exp`.
 ///
 /// The numerator's exponent `num_exp` is carried in; if the quotient would
@@ -93,6 +98,8 @@ fn addsub_norm(a: i16, a_exp: i16, b: i16, b_exp: i16, out_exp: &mut i16, sub: b
 /// and the exponent bumped. `exp_bias` is subtracted from the result exponent,
 /// letting the caller fold in a fixed Q-point change. A zero mantissa forces
 /// the exponent to 0. **A zero divisor faults.**
+///
+/// Reference routine: `0x1030a660`.
 pub(crate) fn div_norm(num: i32, num_exp: i16, den: i16, exp_bias: i16, out_exp: &mut i16) -> i16 {
     let sign = (den as i32) ^ num;
     let mut n = if num < 0 {
@@ -135,20 +142,24 @@ pub(crate) fn div_norm(num: i32, num_exp: i16, den: i16, exp_bias: i16, out_exp:
     m
 }
 
-/// `0x1030b430` — signed 32/16 division, magnitude-first.
+/// Signed 32/16 division, magnitude-first.
 ///
 /// Both operands are made positive (with −2^31 / −2^15 clamped to the positive
 /// maximum rather than overflowing), divided as C truncating division, then the
 /// sign is reapplied from the XOR of the originals. `|num| < |den|` short-cuts
 /// to 0 rather than trusting the divide. **A zero divisor faults**; the caller
 /// is responsible.
+///
+/// Reference routine: `0x1030b430`.
 pub(crate) fn div32(num: i32, den: i16) -> i32 {
     div32_common(num, den, 0)
 }
 
-/// `0x1030a600` — as [`div32`] but the quotient is halved (arithmetic shift
+/// As [`div32`] but the quotient is halved (arithmetic shift
 /// right by one) before the sign is applied, giving a Q14-ish result one bit
 /// below the plain quotient.
+///
+/// Reference routine: `0x1030a600`.
 pub(crate) fn div32_half(num: i32, den: i16) -> i32 {
     div32_common(num, den, 1)
 }
@@ -183,12 +194,14 @@ fn div32_common(num: i32, den: i16, q_shift: u32) -> i32 {
     }
 }
 
-/// `0x1030a730` — as [`div32_half`] but clamped to ±0x7fff.
+/// As [`div32_half`] but clamped to ±0x7fff.
 ///
 /// The clamp is expressed as a range test on the operands: if `|num| >> 16` is
 /// already at or above `|den|` the quotient cannot fit in 15 bits, so 0x7fff is
 /// returned without dividing. This is the routine used where the result feeds a
 /// 16-bit word directly.
+///
+/// Reference routine: `0x1030a730`.
 pub(crate) fn div32_sat15(num: i32, den: i16) -> i32 {
     let sign = (den as i32) ^ num;
     let n = if num < 0 {
@@ -223,7 +236,7 @@ pub(crate) fn div32_sat15(num: i32, den: i16) -> i32 {
     }
 }
 
-/// `0x1030b2d0` — square root of a block-floating-point value, in place on the
+/// Square root of a block-floating-point value, in place on the
 /// exponent.
 ///
 /// The mantissa is normalised so bit 30 is set, giving `m` in [0.5, 1) as Q15,
@@ -232,6 +245,8 @@ pub(crate) fn div32_sat15(num: i32, den: i16) -> i32 {
 /// 1/sqrt(2)) and the exponent becomes `(e + 1) >> 1`. Result is returned in
 /// the high half with the low 16 bits cleared; `x == 0` returns 0 and leaves
 /// the exponent alone.
+///
+/// Reference routine: `0x1030b2d0`.
 pub(crate) fn sqrt_norm(x: i32, exp: &mut i16) -> i32 {
     if x == 0 {
         return 0;
@@ -260,13 +275,15 @@ pub(crate) fn sqrt_norm(x: i32, exp: &mut i16) -> i32 {
     acc
 }
 
-/// `0x1030b380` — square root of a block-floating-point value, rescaled to a
+/// Square root of a block-floating-point value, rescaled to a
 /// caller-chosen exponent and rounded to 16 bits.
 ///
 /// Wraps the layer-0 [`sqrt_norm`]: takes its mantissa/exponent result, shifts
 /// it by `exp_out - target` and rounds with `+0x8000 >> 16`. The exponent is
 /// passed to `sqrt_norm` through a stack slot that the callee only writes 16
 /// bits of, so only the low half of `exp` is ever significant.
+///
+/// Reference routine: `0x1030b380`.
 pub(crate) fn sqrt_to_exp(x: i32, exp: i16, target: i16) -> i32 {
     let mut e = exp;
     let m = sqrt_norm(x, &mut e);
@@ -274,17 +291,19 @@ pub(crate) fn sqrt_to_exp(x: i32, exp: i16, target: i16) -> i32 {
     shift32(m, s).wrapping_add(0x8000) >> 16
 }
 
-/// `0x1030a440` — compare two mantissa/exponent numbers: is `m1@e1 > m2@e2`?
+/// Compare two mantissa/exponent numbers: is `m1@e1 > m2@e2`?
 ///
 /// A zero mantissa borrows the other operand's exponent so that
 /// `0@anything == 0@anything`, then the smaller-exponent operand is shifted
 /// down to meet the larger. Past a 30-bit difference the shifted operand
-/// collapses to its sign (the original spells this as `m / 0x8001 + (m >> 31)`,
+/// collapses to its sign (the reference spells this as `m / 0x8001 + (m >> 31)`,
 /// which is 0 for a positive mantissa and -1 for a negative one).
 ///
-/// The `d > -1` test inside the first arm is dead in the original too: `d` has
+/// The `d > -1` test inside the first arm is dead in the reference too: `d` has
 /// just been negated from a strictly positive value. It is kept so the two arms
 /// stay visibly symmetric.
+///
+/// Reference routine: `0x1030a440`.
 pub(crate) fn mant_exp_gt(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
     let a = (m1 as i32) << 16;
     let b = (m2 as i32) << 16;
@@ -314,11 +333,13 @@ pub(crate) fn mant_exp_gt(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
     (m2 as i32) / 0x8001 + ((m2 as i32) >> 31) < a
 }
 
-/// `0x1030a4f0` — compare two block-floating values `m1·2^e1` and `m2·2^e2`.
+/// Compare two block-floating values `m1·2^e1` and `m2·2^e2`.
 ///
 /// Returns whether `m1·2^e1 < m2·2^e2`, aligning the two by their exponent
 /// difference (with the usual TI shift clamps and a `/0x8001` fallback for
 /// large gaps). Zero mantissas fold the exponent handling accordingly.
+///
+/// Reference routine: `0x1030a4f0`.
 pub(crate) fn compare_scaled(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
     let a = m1 as i32;
     let a_hi = a.wrapping_mul(0x10000);
@@ -356,7 +377,7 @@ pub(crate) fn compare_scaled(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
     a_hi < (b / 0x8001 + (b >> 0x1f))
 }
 
-/// `0x1030aec0` — scale `x` by `2^(exp - 15)` and round the result *up* to a
+/// Scale `x` by `2^(exp - 15)` and round the result *up* to a
 /// whole multiple of 65536, saturating.
 ///
 /// Returned with the low 16 bits cleared, so the caller reads the high half as
@@ -364,6 +385,8 @@ pub(crate) fn compare_scaled(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
 /// where a length or harmonic count must not be under-estimated. Rounding up is
 /// done by adding 0xffff before truncating; only that add is saturated, the
 /// shift itself is not.
+///
+/// Reference routine: `0x1030aec0`.
 pub(crate) fn scale_ceil16(x: i32, exp: i16) -> i32 {
     let s = exp.wrapping_sub(0xf);
     let v = shift32(x, s);
@@ -376,13 +399,15 @@ pub(crate) fn scale_ceil16(x: i32, exp: i16) -> i32 {
     (r as u32 & 0xffff_0000) as i32
 }
 
-/// `0x1030af10` — take the 16-bit mantissa of `x` at exponent `exp`, left in
+/// Take the 16-bit mantissa of `x` at exponent `exp`, left in
 /// the high half of the return value (the low 16 bits are zeroed).
 ///
 /// The nominal shift is `exp - 15`; a shift below -30 collapses to a sign
 /// fill. Ghidra's `uint` return is really a Q31 accumulator whose low word has
 /// been discarded, so this is "round `x` down to 16-bit precision at exponent
 /// `exp`".
+///
+/// Reference routine: `0x1030af10`.
 fn hi16_at_exp(x: i32, exp: i16) -> i32 {
     let s = exp.wrapping_sub(0xf);
     let v = if s < 0 {
@@ -393,7 +418,7 @@ fn hi16_at_exp(x: i32, exp: i16) -> i32 {
     (v as u32 & 0xffff_0000) as i32
 }
 
-/// `0x1030b230` — the residual of `x` below the 16-bit mantissa at exponent
+/// The residual of `x` below the 16-bit mantissa at exponent
 /// `exp`, returned scaled by `exp`.
 ///
 /// Takes the top 16 bits of `x` at exponent `exp`, truncating *towards zero*
@@ -401,6 +426,8 @@ fn hi16_at_exp(x: i32, exp: i16) -> i32 {
 /// to `x`'s scale, subtracts it, and rescales the remainder by `exp`. Used to
 /// split a wide accumulator into mantissa and residual for extended-precision
 /// multiplies.
+///
+/// Reference routine: `0x1030b230`.
 pub(crate) fn frac_at_exp(x: i32, exp: i16) -> i32 {
     let s = exp.wrapping_sub(0xf);
     let hi = if s < 0 {
@@ -432,13 +459,15 @@ pub(crate) fn frac_at_exp(x: i32, exp: i16) -> i32 {
     }
 }
 
-/// `0x10319000` — split a value at an exponent into an integer part rounded up
+/// Split a value at an exponent into an integer part rounded up
 /// and the (negated) fractional remainder.
 ///
 /// `*out_int` is [`scale_ceil16`] of `x` at `exp`, i.e. `ceil(x * 2^(exp-15))`.
 /// `*out_frac` is the difference between that integer and the un-rounded value,
 /// scaled by 2^15 — a Q15 measure of how much the ceiling over-shot. Used where
 /// a harmonic count must be an integer but the residual phase still matters.
+///
+/// Reference routine: `0x10319000`.
 pub(crate) fn ceil_and_residual(out_int: &mut i16, out_frac: &mut i16, x: i16, exp: i16) {
     let v = (x as i32) << 16;
     let n = (scale_ceil16(v, exp) >> 16) as i16;
@@ -448,7 +477,7 @@ pub(crate) fn ceil_and_residual(out_int: &mut i16, out_frac: &mut i16, x: i16, e
     *out_frac = ((((n as i32) << 16).wrapping_sub(shifted)).wrapping_shl(15) >> 16) as i16;
 }
 
-/// `0x10319080` — `a + 1/d`, split into an integer part and a Q15 remainder.
+/// `a + 1/d`, split into an integer part and a Q15 remainder.
 ///
 /// `d` is block-normalised, `0x40000000 @ exp 1` (i.e. 1.0) is divided by it
 /// with [`div_norm`], the reciprocal is added to the block-floating value
@@ -458,6 +487,8 @@ pub(crate) fn ceil_and_residual(out_int: &mut i16, out_frac: &mut i16, x: i16, e
 /// an integer lag plus a fractional phase.
 ///
 /// **A zero `d` faults inside the divide.**
+///
+/// Reference routine: `0x10319080`.
 pub(crate) fn add_recip_split(int_out: &mut i16, frac_out: &mut i16, a: i16, a_exp: i16, d: i16) {
     let v = (d as i32) << 16;
     let n = norm_bsr_or_zero(v) as u16 as u32;
@@ -478,12 +509,14 @@ pub(crate) fn add_recip_split(int_out: &mut i16, frac_out: &mut i16, a: i16, a_e
     *frac_out = high16(shifted.wrapping_sub((hi as i32) << 16).wrapping_shl(0xf));
 }
 
-/// `0x103196a0` — the Q15 ratio `num / den`, both given as plain `i16`.
+/// The Q15 ratio `num / den`, both given as plain `i16`.
 ///
 /// Both operands are normalised to Q30 with a -4 exponent bias, divided by
-/// `div_norm` (`0x1030a660`), and the quotient is brought back to Q15 by the
+/// `div_norm`, and the quotient is brought back to Q15 by the
 /// resulting exponent less 15, with round-to-nearest. **A zero `den` faults**
-/// inside `div_norm`, exactly as in the original.
+/// inside `div_norm`, exactly as in the reference.
+///
+/// Reference routine: `0x103196a0`.
 #[inline(never)]
 pub(crate) fn ratio_q15(num: i16, den: i16) -> i32 {
     let dv = (den as i32) << 16;
@@ -500,13 +533,15 @@ pub(crate) fn ratio_q15(num: i16, den: i16) -> i32 {
     shift_round16((q as i32) << 16, e.wrapping_sub(0xf))
 }
 
-/// `0x103148e0` — the Q16 ratio `num / den`.
+/// The Q16 ratio `num / den`.
 ///
 /// `den` is block-normalised first, the quotient is taken with
 /// [`div32_half`] after a conditional pre-halving of the numerator (so the
 /// 16-bit quotient never overflows), and the result is shifted back by the
 /// accumulated exponent. Equal operands short-circuit to exactly `0x10000`
 /// (1.0). **A zero `den` faults inside the divide.**
+///
+/// Reference routine: `0x103148e0`.
 pub(crate) fn ratio_q16(num: i16, den: i16) -> i32 {
     if num == den {
         return 0x10000;
@@ -526,13 +561,15 @@ pub(crate) fn ratio_q16(num: i16, den: i16) -> i32 {
     shift32(v, sh)
 }
 
-/// `0x1031c390` — `1 - num/den` in Q15, floored at zero.
+/// `1 - num/den` in Q15, floored at zero.
 ///
 /// Divides with [`div_norm`] and, provided the quotient's exponent is
 /// non-positive (i.e. the ratio is below 1), brings it to Q15 and subtracts it
 /// from `0x7fff`. A non-positive denominator short-circuits to `0x7fff` (ratio
 /// zero) and a ratio at or above 1 to `0`. Only the low 16 bits of the return
 /// are meaningful.
+///
+/// Reference routine: `0x1031c390`.
 pub(crate) fn one_minus_ratio(num: i16, num_exp: i16, den: i16, den_exp: i16) -> u16 {
     if den < 1 {
         return 0x7fff;
@@ -549,18 +586,20 @@ pub(crate) fn one_minus_ratio(num: i16, num_exp: i16, den: i16, den_exp: i16) ->
     ((0x7fff_0000u32 as i32).wrapping_sub(v) >> 16) as u16
 }
 
-/// `0x1031b180` — one minus a normalised ratio, in Q15.
+/// One minus a normalised ratio, in Q15.
 ///
 /// The tail of `tail` starting at `off = (hint · 2^(hint_exp-16)) + 1` and
-/// running to index 32 is summed (`sum_i16`, `0x103172c0`); a non-positive sum
+/// running to index 32 is summed (`sum_i16`, [`sum_i16`]); a non-positive sum
 /// short-circuits to `0x7fff`. Otherwise `num@num_exp` is divided by that sum
-/// with `div_norm` (`0x1030a660`) and the Q15 result is subtracted from
+/// with `div_norm` and the Q15 result is subtracted from
 /// `0x7fff`. A quotient whose exponent is positive — i.e. a ratio of 1 or more
 /// — returns 0. Used to turn "how much of the band energy is accounted for"
 /// into a voicing measure.
 ///
-/// The offset must land inside `tail`; the original computes it as a raw
+/// The offset must land inside `tail`; the reference computes it as a raw
 /// pointer and would read out of bounds for a wild `hint`.
+///
+/// Reference routine: `0x1031b180`.
 pub(crate) fn unvoiced_ratio(
     num: i16,
     num_exp: i16,
@@ -595,7 +634,7 @@ pub(crate) fn unvoiced_ratio(
     ((val.wrapping_neg().wrapping_add(0x7fff_0000) >> 16) as u32 & 0xffff) as u16
 }
 
-/// `0x1031b5c0` — `a / (b - a)` as a percentage, capped at 100.
+/// `a / (b - a)` as a percentage, capped at 100.
 ///
 /// Both operands are normalised, divided with [`div_norm`], and the quotient is
 /// accepted only if its exponent is below 8 — i.e. the ratio is under 256. At
@@ -606,12 +645,14 @@ pub(crate) fn unvoiced_ratio(
 ///
 /// `a` is treated as a full 32-bit value, `b - a` likewise; `b <= a` takes the
 /// capped path.
+///
+/// Reference routine: `0x1031b5c0`.
 pub(crate) fn ratio_percent(a: u32, b: i32, exp: &mut i16) -> i16 {
     let d = (b as u32).wrapping_sub(a);
     let mut shifted = a;
     if (d as i32) > 0 {
         let na = norm_bsr_or_zero(a as i32) as u16;
-        // The difference is known positive here, so the original's magnitude
+        // The difference is known positive here, so the reference's magnitude
         // fold is skipped and the top-bit search runs on `d` directly.
         let mut i = 31i32;
         if d != 0 {
@@ -648,7 +689,7 @@ pub(crate) fn ratio_percent(a: u32, b: i32, exp: &mut i16) -> i16 {
     }
 }
 
-/// `0x10316350` — sum `n` words into a 32-bit accumulator, normalise it, and
+/// Sum `n` words into a 32-bit accumulator, normalise it, and
 /// return the sum's block exponent.
 ///
 /// `*out` receives the top 16 bits of the left-normalised sum and the return
@@ -658,7 +699,9 @@ pub(crate) fn ratio_percent(a: u32, b: i32, exp: &mut i16) -> i16 {
 ///
 /// A sum of exactly -1 hits [`norm_shift_batch1`]'s degenerate case: the shift becomes
 /// 0xffff, the mantissa is shifted by 31 and the exponent returned is 17 below
-/// the input. That is the original's behaviour, reproduced deliberately.
+/// the input. That is the reference's behaviour, reproduced deliberately.
+///
+/// Reference routine: `0x10316350`.
 pub(crate) fn sum_norm(out: &mut i16, v: &[i16], exp: i32, n: u16) -> i32 {
     let mut sum: u32 = 0;
     if (n as i16) > 0 {
@@ -675,9 +718,9 @@ pub(crate) fn sum_norm(out: &mut i16, v: &[i16], exp: i32, n: u16) -> i32 {
     exp.wrapping_sub(sh as i32).wrapping_add(0x10)
 }
 
-/// The 64-bit accumulate-then-normalise idiom shared by `0x10317140` and
-/// `0x1031c310`: sign-extend and sum `n` 32-bit words into a 64-bit
-/// accumulator, ask `norm64` (`0x10310150`) how far it must move to normalise,
+/// The 64-bit accumulate-then-normalise idiom shared by [`accumulate_exp`] and
+/// [`sum_mant_exp`]: sign-extend and sum `n` 32-bit words into a 64-bit
+/// accumulator, ask `norm64` how far it must move to normalise,
 /// shift it there with `__allshl`/`__allshr`, and *subtract* the shift from the
 /// caller's running exponent. Returns the low half of the shifted accumulator,
 /// which is where both callers take their result from.
@@ -698,7 +741,7 @@ fn sum_norm64(x: &[i32], n: i16, exp: &mut i16) -> u32 {
     r as u32
 }
 
-/// `0x10317140` — accumulate an energy vector and renormalise the caller's
+/// Accumulate an energy vector and renormalise the caller's
 /// block exponent.
 ///
 /// Sums `n` 32-bit words into a 64-bit accumulator, normalises it, and folds
@@ -707,23 +750,27 @@ fn sum_norm64(x: &[i32], n: i16, exp: &mut i16) -> u32 {
 /// original is a `void` function whose only visible effect is the exponent
 /// update. The low half is still left in `eax`, so it is returned here for the
 /// test to pin down.
+///
+/// Reference routine: `0x10317140`.
 pub(crate) fn accumulate_exp(x: &[i32], n: i16, exp: &mut i16) -> u32 {
     sum_norm64(x, n, exp)
 }
 
-/// `0x1031c310` — as [`accumulate_exp`], but returning the normalised sum as a
+/// As [`accumulate_exp`], but returning the normalised sum as a
 /// Q15 mantissa.
 ///
 /// Same 64-bit accumulate / normalise / `*exp -= shift`, then the mantissa is
 /// the high word of the shifted low half. This is the block-floating-point
 /// "sum a vector of energies" primitive: `(mantissa, *exp)` is the sum.
+///
+/// Reference routine: `0x1031c310`.
 pub(crate) fn sum_mant_exp(x: &[i32], n: i16, exp: &mut i16) -> i16 {
     ((sum_norm64(x, n, exp) as i32) >> 16) as i16
 }
 
 /// Sum 128 32-bit words into 64 bits, normalise with [`norm64`], and return the
 /// low 32 bits of the shifted sum together with the shift. This is the shared
-/// prologue of `0x1030df20` and `0x1031e8c0`; the original inlines a call to
+/// prologue of [`ratio_of_block_sums`] and [`log_mean_energy`]; the reference inlines a call to
 /// `__allshl` / `__allshr` and then reads only `eax`.
 pub(crate) fn norm_sum64(sum: i64) -> (u32, i16) {
     let sh = norm64(sum as u32, (sum >> 32) as u32) as i16;
@@ -735,14 +782,16 @@ pub(crate) fn norm_sum64(sum: i64) -> (u32, i16) {
     (shifted as u32, sh)
 }
 
-/// `0x103170a0` — dot product of two Q15 vectors with a 64-bit accumulator,
+/// Dot product of two Q15 vectors with a 64-bit accumulator,
 /// returned as a normalised 32-bit mantissa.
 ///
-/// Products are formed as `a*b*2` (wrapping at 32 bits, as the original does)
+/// Products are formed as `a*b*2` (wrapping at 32 bits, as the reference does)
 /// and accumulated in 64 bits, so no dynamic range is lost across a long
 /// vector. [`norm64`] then gives the shift that normalises the sum; the
 /// negated shift is written to `out_exp` and the shifted low 32 bits are
 /// returned. `n` is signed — a non-positive count yields `(0, 0)`.
+///
+/// Reference routine: `0x103170a0`.
 pub(crate) fn dot_norm64(out_exp: &mut i16, b: &[i16], a: &[i16], n: u16) -> i32 {
     let mut acc: i64 = 0;
     if (n as i16) > 0 {

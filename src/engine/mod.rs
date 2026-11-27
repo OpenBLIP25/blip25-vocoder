@@ -502,7 +502,7 @@ impl Encoder {
         let pk = enc_pack_tables();
 
         // The frame tail's two parameter blocks are locals of the reference's
-        // `0x1030ff60`; a fresh (zeroed) pair every frame is what the scrubbed
+        // `frame_tail`; a fresh (zeroed) pair every frame is what the scrubbed
         // reference produces.
         let mut blk0 = [0i16; BLK_WORDS];
         let mut blk1 = [0i16; BLK_WORDS];

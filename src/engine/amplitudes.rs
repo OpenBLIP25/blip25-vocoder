@@ -2,6 +2,7 @@
 //! — quantising the encoder's log magnitudes into payload fields, or
 //! rebuilding them from the fields the decoder unpacked — so that both sides
 //! track the same prediction state.
+
 use crate::engine::bfp::div32;
 use crate::engine::bitpack::{emit_bits, read_field};
 use crate::engine::fixed::{high16, shl_sat};
@@ -16,18 +17,18 @@ use crate::engine::vector::{
     avg_and_extend, mean_i16, resample_lerp, scale_bias_vec, vec_add3_clamp, vsub_sat,
 };
 
-/// `0x10311470` — code (or decode) a frame's gain and then its harmonic
+/// Code (or decode) a frame's gain and then its harmonic
 /// amplitudes.
 ///
 /// Two calls in sequence:
 ///
-/// 1. [`quantise_gain`] (`0x1031fe40`) codes the frame energy against the
+/// 1. [`quantise_gain`] codes the frame energy against the
 ///    32-entry Q11 gain codebook at `0x10382160`, using `cfg[6]` as the field
 ///    width and `prev[0x42]` as the one-frame predictor.
-/// 2. [`code_amplitudes`] (`0x10311250`) codes the amplitude vector *relative
+/// 2. [`code_amplitudes`] codes the amplitude vector *relative
 ///    to that gain*.
 ///
-/// **The gain travels through the `cfg` argument slot.** The original passes
+/// **The gain travels through the `cfg` argument slot.** The reference passes
 /// `&param_3` — the address of its own third argument — as the gain
 /// out-parameter, having saved the real `cfg` pointer in a register first.
 /// `quantise_gain` writes two bytes there, so the slot ends up holding
@@ -40,6 +41,8 @@ use crate::engine::vector::{
 /// `prev` is the previous frame's parameter block — only word `0x42`, the gain
 /// predictor, is written. `cur` is the block being coded. `bits`/`pos` are the
 /// payload bit array and cursor.
+///
+/// Reference routine: `0x10311470`.
 pub(crate) fn code_gain_and_amplitudes(
     prev: &mut [i16],
     cur: &mut [i16],
@@ -81,18 +84,18 @@ pub(crate) fn code_gain_and_amplitudes(
     );
 }
 
-/// `0x1031fe40` — quantise (or dequantise) the frame gain, with a one-frame
+/// Quantise (or dequantise) the frame gain, with a one-frame
 /// predictor.
 ///
 /// On the **encode** side (`encode != 0`) the gain to be coded is derived from
-/// the log-magnitude vector: the mean of `mags` ([`mean_i16`], `0x103171d0`)
-/// plus `log2(L)` at Q5 ([`log2_at_q`], `0x1030b1f0`) — i.e. the mean log
+/// the log-magnitude vector: the mean of `mags` ([`mean_i16`])
+/// plus `log2(L)` at Q5 ([`log2_at_q`]) — i.e. the mean log
 /// amplitude corrected for the harmonic count, so the value coded is the frame
 /// energy rather than the per-harmonic level — minus half the previous frame's
 /// gain, which is the predictor. Every step saturates. Mode 2 then adds
 /// `0x1000`.
 ///
-/// [`codebook_field`] (`0x1031fd80`) codes or decodes that scalar against the
+/// [`codebook_field`] codes or decodes that scalar against the
 /// 32-entry Q11 gain codebook at `0x10382160`, leaving the reconstructed value
 /// in `gain[0]`; mode 2 removes its `0x1000` offset again afterwards.
 ///
@@ -104,6 +107,8 @@ pub(crate) fn code_gain_and_amplitudes(
 /// Domain: `nmags >= 1` (a zero count faults in `mean_i16`'s divide), and
 /// `nbits` at most 5 — beyond that `vq_search` runs off the end of the
 /// 32-entry codebook.
+///
+/// Reference routine: `0x1031fe40`.
 fn quantise_gain(
     gain: &mut [i16],
     mode: i16,
@@ -119,7 +124,7 @@ fn quantise_gain(
     if encode != 0 {
         gain[0] = mean_i16(mags, nmags as u16) as i16;
         let lg = log2_at_q(nmags, 0xf, 5) as i16;
-        // The original takes the saturation limit from the second operand
+        // The reference takes the saturation limit from the second operand
         // (`mean << 16`). For a two-operand `L_add` that is indistinguishable
         // from the first — an add can only overflow when both operands share a
         // sign — so the choice is immaterial here; see the module notes.
@@ -159,21 +164,21 @@ const COEF_BOOK_OFF: [usize; 4] = [0, 128, 192, 256];
 /// Field widths, in bits, of those four codebooks.
 const COEF_BOOK_BITS: [i16; 4] = [5, 4, 4, 3];
 
-/// `0x10311250` — code (or decode) a frame's spectral amplitudes.
+/// Code (or decode) a frame's spectral amplitudes.
 ///
 /// This is the amplitude half of the payload, and it is symmetric: `encode`
 /// selects the direction and every stage below runs either way.
 ///
 /// The log-magnitude vector is coded as a *prediction residual*. The previous
 /// frame's envelope in `prev[8..]` is resampled onto this frame's `L`
-/// harmonics ([`resample_lerp`], `0x10311910`) and scaled by `0x5333/2^16`
+/// harmonics ([`resample_lerp`]) and scaled by `0x5333/2^16`
 /// (0.65) with a DC correction taken from the resample's own sum
-/// ([`scale_bias_vec`], `0x10312400`) — that is the prediction. `L` also
+/// ([`scale_bias_vec`]) — that is the prediction. `L` also
 /// selects a **block split**: the word at `0x103800d0 + 2·(L−9)` packs four
 /// nibbles, and block `k` is `nibble_k + 2` harmonics long. The four lengths
 /// sum to exactly `L` for every `L` in `9..=56`.
 ///
-/// On encode, [`prba_transform`] (`0x10312090`) subtracts the prediction,
+/// On encode, [`prba_transform`] subtracts the prediction,
 /// takes each block's first two DCT coefficients, rotates the pairs by 45° and
 /// runs an 8-point DCT over the result; the eight PRBA coefficients that come
 /// out are coded as two vector-quantised fields — 3 words at 9 bits from the
@@ -184,9 +189,9 @@ const COEF_BOOK_BITS: [i16; 4] = [5, 4, 4, 3];
 /// harmonics long has no coefficients of its own, and its bit field is skipped
 /// (read and discarded, or emitted as zero) so the bit budget stays aligned.
 ///
-/// [`expand_prba_to_log_mags`] (`0x103121d0`) then rebuilds the `L` log
+/// [`expand_prba_to_log_mags`] then rebuilds the `L` log
 /// magnitudes from the decoded PRBA vector, block coefficients and `gain`, and
-/// [`avg_and_extend`] (`0x103111b0`) averages the prediction back in and
+/// [`avg_and_extend`] averages the prediction back in and
 /// edge-extends the tail out to harmonic 55.
 ///
 /// `cfg` is the bit-allocation block: word 7 is the field width available for
@@ -196,6 +201,8 @@ const COEF_BOOK_BITS: [i16; 4] = [5, 4, 4, 3];
 ///
 /// `cur[8..]` is used as the transform's own scratch, so it must hold the full
 /// `0x38` words even when `L` is small.
+///
+/// Reference routine: `0x10311250`.
 fn code_amplitudes(
     prev: &[i16],
     cur: &mut [i16],
@@ -218,7 +225,7 @@ fn code_amplitudes(
     scale_bias_vec(&mut pred, sum, l as i16, 0x5333);
 
     // Four block lengths from one packed word; the shift is a 16-bit `sar`.
-    // The original's shift is a 16-bit `sar`, but only four bits are kept and
+    // The reference's shift is a 16-bit `sar`, but only four bits are kept and
     // it runs at most three times, so a logical shift is indistinguishable —
     // mutating it does not fail. It is spelled arithmetically anyway.
     let mut packed = block_lens[(l as i16).wrapping_sub(9) as usize] as u16;
@@ -230,7 +237,7 @@ fn code_amplitudes(
 
     let mut prba = [0i16; 8];
     if encode != 0 {
-        // `scratch` and `a` are the same buffer in the original; the residual
+        // `scratch` and `a` are the same buffer in the reference; the residual
         // is written element-wise so a copy of `a` is exactly equivalent.
         let mut a = [0i16; 0x38];
         a.copy_from_slice(&cur[8..8 + 0x38]);
@@ -313,11 +320,11 @@ fn code_amplitudes(
     avg_and_extend(&mut cur[8..], &pred, l);
 }
 
-/// `0x10311fa0` — code (or decode) the log-magnitude residual, bracketing it
+/// Code (or decode) the log-magnitude residual, bracketing it
 /// with the voicing attenuation so the quantiser only ever sees the *voiced*
 /// spectrum.
 ///
-/// [`attenuate_unvoiced_bands`] (`0x10316f40`) subtracts a level-dependent
+/// [`attenuate_unvoiced_bands`] subtracts a level-dependent
 /// log-domain offset from every harmonic in an unvoiced band. It is applied
 /// in place to `cur[8..]`:
 ///
@@ -328,7 +335,7 @@ fn code_amplitudes(
 ///   and *applying* it on the decode side, which is how the decoder gets the
 ///   unvoiced bands back at the right level.
 ///
-/// Between them, [`code_log_mag_residual`] (`0x10311ba0`) does the actual
+/// Between them, [`code_log_mag_residual`] does the actual
 /// coding.
 ///
 /// The `encode` guard on the *first* attenuation is a decode-side no-op rather
@@ -345,6 +352,8 @@ fn code_amplitudes(
 /// `mask` is the packed voicing bit vector (one bit per band, LSB = lowest
 /// band). `cur[6]` supplies the attenuation level and `cur[2]` the harmonic
 /// count from which the band count is derived.
+///
+/// Reference routine: `0x10311fa0`.
 pub(crate) fn code_log_mags_with_voicing(
     prev: &mut [i16],
     cur: &mut [i16],
@@ -377,7 +386,7 @@ pub(crate) fn code_log_mags_with_voicing(
     }
 }
 
-/// `0x10311ba0` — code (or decode) a frame's log-magnitude residual and its
+/// Code (or decode) a frame's log-magnitude residual and its
 /// gain.
 ///
 /// Where [`code_amplitudes`] predicts from the previous frame's *envelope*,
@@ -385,23 +394,23 @@ pub(crate) fn code_log_mags_with_voicing(
 /// codes the difference as six blocks of harmonic-DCT coefficients plus a
 /// scalar gain. It is the second, and larger, half of the amplitude payload.
 ///
-/// The prediction is [`unvoiced_envelope`] (`0x10311ee0`): `prev`'s magnitudes
+/// The prediction is [`unvoiced_envelope`]: `prev`'s magnitudes
 /// attenuated according to its voicing mask, resampled onto `cur`'s `L`
 /// harmonics and widened as `L` grows.
 ///
 /// `L` is split into six blocks as evenly as it allows — with `q = L/6` and
 /// `r = L mod 6`, the first `6 − r` blocks are `q` long and the last `r` are
 /// `q + 1`, so the lengths sum to exactly `L`. On encode the prediction is
-/// subtracted ([`vsub_sat`]) and [`block_dft_dc`] (`0x10311870`) transforms
+/// subtracted ([`vsub_sat`]) and [`block_dft_dc`] transforms
 /// each block in place and collects its DC term; a six-point harmonic DFT over
 /// those six DC terms yields the block-mean vector. On decode the same
-/// geometry runs backwards through [`expand_rows_idct`] (`0x103118c0`).
+/// geometry runs backwards through [`expand_rows_idct`].
 ///
 /// The block-mean vector's own DC term is the frame gain. It is coded
 /// separately against the 64-entry Q11 codebook at `0x10381370`
 /// ([`quantize_codebook64`], six bits), while the other five means go through
-/// [`code_higher_order_coeffs`] (`0x103114d0`) and the per-block coefficients
-/// through [`quantize_coeffs_six_blocks`] (`0x10311620`). For a class-3 (tone)
+/// [`code_higher_order_coeffs`] and the per-block coefficients
+/// through [`quantize_coeffs_six_blocks`]. For a class-3 (tone)
 /// frame the gain is measured instead as [`band_pair_mean`] of the residual —
 /// once before coding to form the value, once after to remove it again.
 ///
@@ -411,6 +420,8 @@ pub(crate) fn code_log_mags_with_voicing(
 ///
 /// `alloc` is the per-coefficient bit allocation: its first five nibbles
 /// belong to the block means and the rest to the block coefficients.
+///
+/// Reference routine: `0x10311ba0`.
 fn code_log_mag_residual(
     bits: &mut [i16],
     pos: &mut i32,
@@ -494,18 +505,18 @@ fn code_log_mag_residual(
     prev[0x42] = gain;
 }
 
-/// `0x10311ee0` — build the unvoiced (noise) spectral envelope for one frame
+/// Build the unvoiced (noise) spectral envelope for one frame
 /// and resample it onto `n` synthesis bins.
 ///
 /// Three steps, all in the log-magnitude domain:
 ///
-/// 1. [`attenuate_unvoiced_bands`] (`0x10316f40`) copies the 56 harmonic
+/// 1. [`attenuate_unvoiced_bands`] copies the 56 harmonic
 ///    magnitudes into scratch, pushing every harmonic that falls in a *voiced*
 ///    band down by a level-dependent offset — what is left is the noise floor.
-/// 2. [`resample_lerp`] (`0x10311910`) stretches those 56 points onto `n`
+/// 2. [`resample_lerp`] stretches those 56 points onto `n`
 ///    output bins, `l` setting the phase increment, and returns the summed
 ///    output (the envelope's mean energy).
-/// 3. [`scale_bias_vec`] (`0x10312400`) mean-removes and gain-scales the
+/// 3. [`scale_bias_vec`] mean-removes and gain-scales the
 ///    result in place.
 ///
 /// The gain ramps with the output width: `0x3333` (0.4) below 16 bins,
@@ -516,6 +527,8 @@ fn code_log_mag_residual(
 ///
 /// Domain: `l >= 1`, or the attenuation pass writes nothing and the scratch
 /// buffer is read uninitialised.
+///
+/// Reference routine: `0x10311ee0`.
 fn unvoiced_envelope(out: &mut [i16], n: i16, mags: &[i16], l: i16, level: i16, mask: i16) {
     let mut scratch = [0i16; 0x38];
     attenuate_unvoiced_bands(&mut scratch, mags, mask, level, l, 0);
@@ -530,7 +543,7 @@ fn unvoiced_envelope(out: &mut [i16], n: i16, mags: &[i16], l: i16, level: i16, 
     scale_bias_vec(out, sum, n, coef);
 }
 
-/// `attenuate_unvoiced_bands` with `out == inp`, as the original calls it. The
+/// `attenuate_unvoiced_bands` with `out == inp`, as the reference calls it. The
 /// sweep runs downwards and reads `inp[i]` before writing `out[i]`, so a
 /// snapshot of the source is equivalent to the aliased call.
 fn attenuate_in_place(cur: &mut [i16], mask: i16, negate: i16) {
@@ -541,15 +554,15 @@ fn attenuate_in_place(cur: &mut [i16], mask: i16, negate: i16) {
     attenuate_unvoiced_bands(&mut cur[8..], &src, mask, level, nbits, negate);
 }
 
-/// `0x10316f40` — copy a 56-harmonic magnitude vector, attenuating the
+/// Copy a 56-harmonic magnitude vector, attenuating the
 /// harmonics that fall in unvoiced bands by a fixed log-domain offset.
 ///
-/// The offset is derived from `level` by `log2_q` (`0x1030b100`) at exponent 4:
+/// The offset is derived from `level` by `log2_q` at exponent 4:
 /// `off = high16( (log2_q(level, 4) << 10) − 0x314fc01 )`, negated when
 /// `negate` is non-zero. `0x314fc01` is the bias that puts a unity level at a
 /// zero offset.
 ///
-/// `nbits` is turned into a band count by `0x10312480` ([`triads_capped`]) —
+/// `nbits` is turned into a band count by [`triads_capped`] ([`triads_capped`]) —
 /// `(nbits+2)/3` capped at 12 — and the vector is then walked **downwards**
 /// from harmonic `0x37` to `0`, three harmonics per band. `mask` supplies one
 /// voicing bit per band, LSB first and shifted right (arithmetically) as the
@@ -563,6 +576,8 @@ fn attenuate_in_place(cur: &mut [i16], mask: i16, negate: i16) {
 ///
 /// `out` and `inp` must hold 0x38 words; `out` is only written in the swept
 /// range, which reaches 0 whenever `bands >= 1`.
+///
+/// Reference routine: `0x10316f40`.
 fn attenuate_unvoiced_bands(
     out: &mut [i16],
     inp: &[i16],

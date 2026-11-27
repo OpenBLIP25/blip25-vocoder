@@ -31,13 +31,13 @@ use crate::engine::vector::{copy16, fill16};
 pub(crate) struct DecTables<'a> {
     /// The frame decoder's codebooks; see [`FrameTables`].
     pub frame: FrameTables<'a>,
-    /// `0x10381c18` — 10 Hilbert / differentiating taps (SPEC §5).
+    /// `0x10381c18` — 10 Hilbert / differentiating taps.
     pub hilbert: &'a [i16],
     /// `0x10381c30` — 81 × `round(32767·sqrt(i/80))`.
     pub sqrt_tbl: &'a [i16],
 }
 
-/// `0x10309cd0` — `dec_init(state, mode)`: the decoder's power-on reset.
+/// `dec_init(state, mode)`: the decoder's power-on reset.
 ///
 /// This is the public `dec_init` entry point of SPEC §2. Word indices below are
 /// halved byte offsets from the state base; the state block is a little under
@@ -47,7 +47,7 @@ pub(crate) struct DecTables<'a> {
 ///    trailing configuration tail.
 /// 2. Seed two configuration words: `+0x7c2 = -30` and `+0x7be = 0x1c94`
 ///    (7316), the initial level/exponent pair the output AGC starts from.
-/// 3. Call [`frame_size_class`] (`0x1030cdb0`) on 0x20 and **discard the
+/// 3. Call [`frame_size_class`] on 0x20 and **discard the
 ///    result** — the compiler kept the call for its (absent) side effects.
 /// 4. Store the frame-type code `0x20` at `+0x79c` and derive its starting gain
 ///    into `+0x79e` with [`gain_for_rate`] at −10 dB.
@@ -58,10 +58,12 @@ pub(crate) struct DecTables<'a> {
 ///    zeroed, so the noise sequence is identical on every `dec_init` — that is
 ///    why a decode is reproducible.
 /// 7. Build the bit-allocation vector at `+0x7a0` and the AGC defaults at
-///    `+0x580` for `mode` ([`init_bit_alloc_and_agc`], `0x1030b8e0`).
+///    `+0x580` for `mode` ([`init_bit_alloc_and_agc`]).
 ///
 /// `state` must be at least `0x3e2` words long (and rather more for the
 /// callees; `0x400` words is the natural size).
+///
+/// Reference routine: `0x10309cd0`.
 pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
     fill16(state, 0, 0x3f4);
     state[S_SHAPE_EXP] = -0x1e;
@@ -88,7 +90,7 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
     let _ = init_bit_alloc_and_agc(mode, alloc, &mut lo[S_PREV_PARAMS..]);
 }
 
-/// `0x1030c920` — reset the 0x86-byte adaptive-level tracker to its power-on
+/// Reset the 0x86-byte adaptive-level tracker to its power-on
 /// state.
 ///
 /// Word 0 is a mode/stage marker, words 1..2 a 32-bit counter seeded to
@@ -96,6 +98,8 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
 /// of `0x4000`, words 8..0x3f a 56-entry history primed to `0x6666` (0.8),
 /// words 0x40..0x41 a second cleared accumulator and word 0x42 an exponent of
 /// -18.
+///
+/// Reference routine: `0x1030c920`.
 #[inline(never)]
 fn init_param_block(s: &mut [i16]) {
     s[0] = 2;
@@ -111,7 +115,7 @@ fn init_param_block(s: &mut [i16]) {
     s[0x42] = -0x12;
 }
 
-/// `0x10309d80` — `dec_ctrl`: latch the 52-byte control block into the decoder
+/// `dec_ctrl`: latch the 52-byte control block into the decoder
 /// state at byte offset `0x614`.
 ///
 /// This is the public `dec_ctrl(state, ctrl)` entry point of FINDINGS §3. The
@@ -119,6 +123,8 @@ fn init_param_block(s: &mut [i16]) {
 /// words, two words) purely because the compiler unrolled a struct assignment;
 /// the effect is a flat 26-word copy. `state` is indexed in words from the DSP
 /// state base, so the destination is word `0x30a`.
+///
+/// Reference routine: `0x10309d80`.
 pub(crate) fn dec_ctrl(state: &mut [i16], ctrl: &[i16]) {
     const D: usize = S_CTRL;
     copy16(&mut state[D..], &ctrl[..14], 14);
@@ -131,13 +137,13 @@ pub(crate) fn dec_ctrl(state: &mut [i16], ctrl: &[i16]) {
 }
 
 /// The half-frame length is clamped to `[0x4c, 0x54]` = 76…84 samples
-/// (SPEC §6) before anything else happens, and the clamped value — not the
+/// before anything else happens, and the clamped value — not the
 /// requested one — is what both callees see.
 fn clamp_half_frame(n: i16) -> i16 {
     n.clamp(0x4c, 0x54)
 }
 
-/// `0x10309dd0` — `dec_synth(pcm, n, bits, rate, flags, half, state)`:
+/// `dec_synth(pcm, n, bits, rate, flags, half, state)`:
 /// synthesise one 10 ms half-frame of PCM.
 ///
 /// The public decode entry point. A 20 ms frame is two calls, `half = 0` then
@@ -146,7 +152,7 @@ fn clamp_half_frame(n: i16) -> i16 {
 /// 1. Clamp `n` to `[76, 84]` and publish the nominal half-frame length 0x50
 ///    at `+0x170`.
 /// 2. `half == 0`: zero a scratch parameter block, run
-///    [`decode_frame_params`] (`0x1030d5d0`) — which decodes the payload into
+///    [`decode_frame_params`] — which decodes the payload into
 ///    the state's block at `+0x3e8` and mirrors it into the scratch copy, or
 ///    substitutes a hold / give-up template when the frame is unusable — then
 ///    synthesise from the scratch copy. The return value is that function's
@@ -156,12 +162,14 @@ fn clamp_half_frame(n: i16) -> i16 {
 ///    second half-frame.
 ///
 /// `pcm` receives `n` samples; `bits` is one payload bit per word, MSB first
-/// (SPEC §2). `rate` is the channel-unit / sub-mode selector, `flags` the
+///. `rate` is the channel-unit / sub-mode selector, `flags` the
 /// forcing word — bit 2 repeat, bit 3 mute, bit 14 replay the cached tone —
 /// which is OR-ed with the control block's own flags word inside.
 ///
 /// `state` must be at least [`DEC_STATE_WORDS`] long and zero-initialised by
-/// `dec_init` (`0x10309cd0`) before the first call.
+/// `dec_init` before the first call.
+///
+/// Reference routine: `0x10309dd0`.
 pub(crate) fn dec_synth(
     pcm: &mut [i16],
     n: i16,

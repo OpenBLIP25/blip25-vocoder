@@ -1,5 +1,6 @@
 //! The frame tail: classify the finished 20 ms frame and hand the analysis
 //! to the packer.
+
 use crate::engine::encode::pack::{pack_frame, FrameCtx, PackTables};
 use crate::engine::encode::slot::SlotCtx;
 use crate::engine::encode::state::{
@@ -22,13 +23,13 @@ pub(crate) mod disposition {
     pub const ACTIVE: u16 = 0x0002;
 }
 
-/// `0x1030ff60` — classify the finished 20 ms frame and hand the analysis to
+/// Classify the finished 20 ms frame and hand the analysis to
 /// the packer.
 ///
 /// `enc_frame` calls this on the **odd** half-frame only, after [`front_end`]
 /// has filled the state block for both halves, and it is where the encoder
 /// decides what kind of frame to transmit. Its `gain` is the AGC follower's
-/// per-frame value, `0x1030db40` scaled by `0x1542c / 2^16`, and zero unless
+/// per-frame value, [`level_follow_gain`] scaled by `0x1542c / 2^16`, and zero unless
 /// bit `0x2000` of `flags` is set. Four steps:
 ///
 /// 1. **A gate and a timer.** Bit `0x800` of `flags` — the caller's request for
@@ -36,7 +37,7 @@ pub(crate) mod disposition {
 ///    vector's mode word at `S+0x138a` is zero, i.e. **IMBE never emits one**;
 ///    an IMBE frame is always class 1 or class 3.
 ///
-///    Then [`rearm_timer`] (`0x1031d680`) reloads the activity countdown at
+///    Then [`rearm_timer`] reloads the activity countdown at
 ///    tracker `+0x40` with 1024000 if either bit of the pair at bit
 ///    `cfg[1] + 2` is set in the tracker's flag word at `+0x44` — the same word
 ///    the packer's per-slot activity mask comes from. The decompiler types that
@@ -49,13 +50,13 @@ pub(crate) mod disposition {
 ///    never collide, because the class-2 arm is reachable only when the timer
 ///    did *not* fire.
 ///
-/// 2. **The class**, one of three, in the order the original tests them:
-///    * **3, signalling tone.** [`take_signalling_entry`] (`0x103100e0`) found
+/// 2. **The class**, one of three, in the order the reference tests them:
+///    * **3, signalling tone.** [`take_signalling_entry`] found
 ///      a pending entry, either forced by bit `0x4000` or waiting in one of the
 ///      tracker's two slots. Its two-word data pair is biased by `gain` and
 ///      becomes the packer's `peaks`; the disposition gains `0x8002`.
 ///    * **2, background level.** Only when the timer did *not* re-arm and bit
-///      `0x800` survived step 1. [`band_level_floor`] (`0x1031d6c0`) writes the
+///      `0x800` survived step 1. [`band_level_floor`] writes the
 ///      16 log-domain band levels, biased by `gain`, into the packer's
 ///      `template`, and **replaces** the disposition with its own result — `2`
 ///      if the minimum-statistics noise floor moved down this frame, `0` if
@@ -67,12 +68,12 @@ pub(crate) mod disposition {
 ///    So the AGC gain lands in exactly one of three places depending on what
 ///    the frame turned out to be, and never in more than one.
 ///
-/// 3. **The signalling sequence tracker** ([`tone_seq_track`], `0x1030d2c0`,
+/// 3. **The signalling sequence tracker** ([`tone_seq_track`], [`tone_seq_track`],
 ///    always mode 1) sees the entry's tag whatever the class was, and while its
 ///    countdown runs it *substitutes* a scripted symbol for it. The packer
-///    receives the substituted tag as its channel-unit word, not the original.
+///    receives the substituted tag as its channel-unit word, not the reference.
 ///
-/// 4. **The packer** ([`pack_frame`], `0x1030b660`) turns all of that into the
+/// 4. **The packer** ([`pack_frame`]) turns all of that into the
 ///    channel frame, with `flags & 0x200` as the tone flag and `flags & 0x80`
 ///    as the high-band permission. Its 0x4c-byte context is `0x1030fe40`'s
 ///    block of nineteen interior pointers into the state — the sub-band history
@@ -87,12 +88,12 @@ pub(crate) mod disposition {
 /// the high-pitch permission, is **unreachable from here**: it only changes the
 /// answer when the reconstructed fundamental clears `0x6bca`, and the AMBE
 /// pitch codebook's own reconstruction is bounded below that, so no input to
-/// `0x1030ff60` can exercise it. And `S+0xac2` — word 3 of the retained
+/// [`frame_tail`] can exercise it. And `S+0xac2` — word 3 of the retained
 /// parameter block — is written from one of the two stack blocks that no path
 /// ever fills, so its value is stack residue; nothing reads it back.
 ///
 /// Returns the disposition word and the packer's two sink dispatches (see
-/// [`pack_frame`]); the original performs the calls, which bit `0x40` of
+/// [`pack_frame`]); the reference performs the calls, which bit `0x40` of
 /// `flags` enables and which are disabled on every path the P25 wrapper takes.
 ///
 /// **The two `0x44`-word parameter blocks are uninitialised stack in the
@@ -105,6 +106,8 @@ pub(crate) mod disposition {
 /// Domain: `st` the whole [`ENC_STATE_WORDS`]-word encoder state after a
 /// [`front_end`] pair; `bits` at least the payload; `blk0`/`blk1` at least
 /// `0x44` words.
+///
+/// Reference routine: `0x1030ff60`.
 pub(crate) fn frame_tail(
     st: &mut [i16],
     bits: &mut [i16],
@@ -166,7 +169,7 @@ pub(crate) fn frame_tail(
     } else {
         class = 1;
         code |= disposition::ACTIVE;
-        // The original bumps the context view's own log-magnitude bias word,
+        // The reference bumps the context view's own log-magnitude bias word,
         // which `0x1030fe40` had just set to zero.
         level_bias = level_bias.wrapping_add(gain);
     }
@@ -187,7 +190,7 @@ pub(crate) fn frame_tail(
     //
     // No snapshot is taken: the two written regions are a strict suffix of the
     // state and every view the context hands out lives below them, so a pair of
-    // `split_at_mut`s reproduces the original's aliasing exactly and for free.
+    // `split_at_mut`s reproduces the reference's aliasing exactly and for free.
     // `pblk` (`S+0xabc`) and `cfg` (`S+0x138a`) overlapped in the snapshot form
     // — `cfg` was copied back last and therefore won — and here they are simply
     // adjacent, which is the same thing as long as the packer never reaches
@@ -230,7 +233,7 @@ pub(crate) fn frame_tail(
     code
 }
 
-/// `0x1031d6c0` — convert the 16 band energies to the log domain and update the
+/// Convert the 16 band energies to the log domain and update the
 /// running background minimum.
 ///
 /// `state` is addressed by byte offset: 16 band mantissas at `+0x52`, their 16
@@ -258,6 +261,8 @@ pub(crate) fn frame_tail(
 /// does the function return `2`; otherwise `0`. It is therefore a
 /// minimum-statistics noise-floor tracker: it follows the level down quickly
 /// and never follows it up.
+///
+/// Reference routine: `0x1031d6c0`.
 fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
     const MANT: usize = 0x52 / 2;
     const EXPS: usize = 0x72 / 2;
@@ -284,7 +289,7 @@ fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
                 // Limit chosen from the *second* operand. `a` is always
                 // negative here (the `corr < 0` guard), so an overflow implies
                 // `b < 0` too and the choice of operand is not separately
-                // observable at this site — but it is what the original does.
+                // observable at this site — but it is what the reference does.
                 (0x7fffffffu32.wrapping_add((b < 0) as u32)) as i32
             } else {
                 s
@@ -309,13 +314,15 @@ fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
     0
 }
 
-/// `0x103100e0` — fetch the active signalling entry, or synthesise one from
+/// Fetch the active signalling entry, or synthesise one from
 /// the caller's flags.
 ///
 /// With bit 0x4000 set in `flags` the entry is taken straight from the state
 /// block (`state[2]` as the tag, `state[1]` duplicated into both data words)
 /// and `state[0]` is armed with 1; otherwise [`find_active_entry`] scans the
 /// two slots and `state[0]` is cleared. Returns whether an entry was produced.
+///
+/// Reference routine: `0x103100e0`.
 fn take_signalling_entry(
     out_tag: &mut i16,
     out_pair: &mut [i16; 2],
@@ -338,13 +345,15 @@ fn take_signalling_entry(
     found
 }
 
-/// `0x10316ee0` — select the first "active" entry in a two-slot table.
+/// Select the first "active" entry in a two-slot table.
 ///
 /// The state block holds two tag words at byte offsets 10 and 12; the first
 /// whose tag != 0xff is chosen, its tag stored to `out_tag` and its two data
 /// words (at `+0xe/+0x10` for slot 0, `+0x12/+0x14` for slot 1) copied to
 /// `out_pair`. Returns whether an active entry was found (`tag != 0xff`).
 /// `out_pair` is left untouched when nothing is active.
+///
+/// Reference routine: `0x10316ee0`.
 fn find_active_entry(state: &[u8], out_tag: &mut i16, out_pair: &mut [i16; 2]) -> bool {
     let rd = |off: usize| i16::from_le_bytes([state[off], state[off + 1]]);
     *out_tag = 0xff;
@@ -360,13 +369,15 @@ fn find_active_entry(state: &[u8], out_tag: &mut i16, out_pair: &mut [i16; 2]) -
     *out_tag != 0xff
 }
 
-/// `0x1031d680` — if either bit of the pair selected by `sel` is set in the
+/// If either bit of the pair selected by `sel` is set in the
 /// flag word at state `+0x44`, re-arm the timer at state `+0x40` to 0xfa000.
 ///
 /// The decompiled `-(ushort)(cond) & 0x400` is just the compiler materialising
 /// a boolean; the mask value is irrelevant to the branch. The pair mask is
 /// `3 << (sel + 2)`, so `sel` selects a two-bit field starting at bit 2.
 /// 0xfa000 = 1024000, a countdown reload.
+///
+/// Reference routine: `0x1031d680`.
 fn rearm_timer(flags: i16, sel: i8, timer: &mut i32) {
     let mask = 3i32.wrapping_shl((sel as i32 + 2) as u32 & 0x1f);
     if mask & (flags as i32) != 0 {
@@ -374,11 +385,13 @@ fn rearm_timer(flags: i16, sel: i8, timer: &mut i32) {
     }
 }
 
-/// `0x1030b8d0` — read the second 16-bit field of a structure.
+/// Read the second 16-bit field of a structure.
 ///
 /// Ghidra types this `undefined2 f(int)`; it is `mov ax, [arg+2]`, so only the
 /// low half of the returned register is meaningful. Used as an accessor for a
 /// packed pair whose first word is the one the caller already has.
+///
+/// Reference routine: `0x1030b8d0`.
 fn get_word1(p: &[i16]) -> i16 {
     p[1]
 }

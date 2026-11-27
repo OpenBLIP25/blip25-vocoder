@@ -4,7 +4,7 @@
 //! idioms its compiler emitted everywhere: shifts whose count is a signed
 //! exponent, 16-bit halves of a 32-bit accumulator, and the 64-bit shift
 //! helpers of its runtime library. Each is written once here, with the edge
-//! behaviour the original has, because the codec's bit-exactness depends on
+//! behaviour the reference has, because the codec's bit-exactness depends on
 //! those edges.
 
 /// Shift a 32-bit accumulator by a signed exponent.
@@ -160,13 +160,15 @@ pub fn norm_clz_or_zero(x: i32) -> i32 {
     }
 }
 
-/// `0x103101b0` — saturating variable shift.
+/// Saturating variable shift.
 ///
 /// Right shifts (negative count) behave like [`shift32`]. Left shifts first
 /// test whether any significant bit would be shifted out — the mask
 /// `-1 << (31 - s)` must be all-zero for a positive input, or all-ones for a
 /// negative one — and return ±INT_MAX/MIN instead of wrapping. This is the
 /// C5x `SFTS`-with-saturation.
+///
+/// Reference routine: `0x103101b0`.
 pub(crate) fn shl_sat(x: i32, s: i16) -> i32 {
     if s < 0 {
         return if s < -0x1e {
@@ -217,7 +219,7 @@ pub(crate) fn shift32_wide(v: i32, s: i32) -> i32 {
 
 /// MSVC's `__allshl` / `__allshr` pair (`0x10305930` / `0x10320530`) as the
 /// callers here use them: a 64-bit value shifted by a small signed count, of
-/// which only the low 32 bits are ever consumed (SPEC §4.2).
+/// which only the low 32 bits are ever consumed.
 pub(crate) fn shift64_masked(v: i64, s: i16) -> i64 {
     let c = (s as i32).unsigned_abs() & 0x3f;
     if s < 0 {
@@ -233,7 +235,7 @@ pub(crate) fn shift64_masked(v: i64, s: i16) -> i64 {
     }
 }
 
-/// 64-bit variable shift as the original spells it: a non-negative count goes
+/// 64-bit variable shift as the reference spells it: a non-negative count goes
 /// to `__allshl`, a negative one is negated and goes to `__allshr`. Both take
 /// the count in `cl`, so only its low byte is significant.
 #[inline]
@@ -265,7 +267,7 @@ pub(crate) fn sat64(v: i64) -> i32 {
     }
 }
 
-/// Symmetric Q15 clamp — `-0x8000` is not representable here (SPEC §4).
+/// Symmetric Q15 clamp — `-0x8000` is not representable here.
 #[inline]
 pub(crate) fn sat15(v: i32) -> i16 {
     v.clamp(-0x7fff, 0x7fff) as i16
@@ -276,12 +278,14 @@ pub(crate) fn mul_round(a: i16, b: i16) -> i16 {
     (((a as i32).wrapping_mul(b as i32).wrapping_mul(2)).wrapping_add(0x8000) >> 16) as i16
 }
 
-/// `0x1030b3d0` — shift `x` to a Q15-ish scale (by `sh - 15`) and round to a
+/// Shift `x` to a Q15-ish scale (by `sh - 15`) and round to a
 /// 16-bit magnitude, preserving sign and saturating.
 ///
 /// Positive net shift is a left shift; negative is arithmetic-right (full sign
 /// fill below -30). The result keeps only the top 16 bits (`& 0xffff0000`),
 /// with `0x80000000` saturating to `0x7fffffff`.
+///
+/// Reference routine: `0x1030b3d0`.
 pub(crate) fn shift_trunc_mag16(x: i32, sh: i16) -> u32 {
     let s = sh - 0xf;
     let mut u = shift32(x, s) as u32;
@@ -300,19 +304,21 @@ pub(crate) fn shift_trunc_mag16(x: i32, sh: i16) -> u32 {
 }
 
 /// `shift32` followed by the library's round-to-`i16` tail
-/// (`+ 0x8000`, then `>> 16`). The original leaves the result in `eax`, so the
+/// (`+ 0x8000`, then `>> 16`). The reference leaves the result in `eax`, so the
 /// full 32-bit value is returned; callers generally keep only `ax`.
 #[inline(never)]
 pub(crate) fn shift_round16(v: i32, sh: i16) -> i32 {
     shift32(v, sh).wrapping_add(0x8000) >> 16
 }
 
-/// `0x10310220` — one conditional-subtract division step (`SUBC`).
+/// One conditional-subtract division step (`SUBC`).
 ///
 /// Computes `acc - (divisor << 15)`; on a non-negative result the accumulator
 /// takes that difference shifted left with a 1 shifted in, otherwise it is
 /// restored and shifted left with a 0. Sixteen iterations produce a 16-bit
 /// quotient in the low half.
+///
+/// Reference routine: `0x10310220`.
 pub(crate) fn subc(divisor: i16, acc: &mut i32) {
     let diff = acc.wrapping_sub((divisor as i32) << 15);
     *acc = if diff < 0 {
@@ -322,14 +328,16 @@ pub(crate) fn subc(divisor: i16, acc: &mut i32) {
     };
 }
 
-/// `0x10310150` — normalisation shift count of a 64-bit value `{hi:lo}`.
+/// Normalisation shift count of a 64-bit value `{hi:lo}`.
 ///
 /// Returns how far the 64-bit number must be shifted to normalise it: the
 /// leading-zero count of its magnitude (one's complement for a negative
 /// value), biased so that a value with bit 30 on top returns 0. Only the low
-/// 40 bits are examined — the original scans a mask down from bit 39 — so
+/// 40 bits are examined — the reference scans a mask down from bit 39 — so
 /// anything larger reports as if those bits were clear, and a value with none
 /// of the low 40 set returns 31. `{0:0}` returns 0.
+///
+/// Reference routine: `0x10310150`.
 pub(crate) fn norm64(lo: u32, hi: u32) -> i32 {
     let value = (((hi as u64) << 32) | lo as u64) as i64;
     if value == 0 {
@@ -386,7 +394,7 @@ pub(crate) fn norm_pair(x: i32) -> (i16, i16) {
 }
 
 /// Block exponent of a non-zero magnitude: `0x1e - bsr(x)`, i.e. the left shift
-/// that normalises `x` to Q30 (SPEC §4). Zero is handled by the callers, which
+/// that normalises `x` to Q30. Zero is handled by the callers, which
 /// short-circuit the `bsr` — see the note on the `-1` trap in SPEC §4.1: every
 /// use here is on an already-absolute value, so the trap is not reachable.
 #[inline]
@@ -396,10 +404,12 @@ pub(crate) fn norm_shift_abs(x: u32) -> u16 {
     (0x1eu32.wrapping_sub(bsr)) as u16
 }
 
-/// `0x1031ecc0` — population count over the low `n` bits of a word.
+/// Population count over the low `n` bits of a word.
 ///
 /// The word is shifted arithmetically, so for a negative `x` and an `n` past
 /// bit 31 the sign bit keeps contributing. A non-positive `n` counts nothing.
+///
+/// Reference routine: `0x1031ecc0`.
 pub(crate) fn popcount_low(x: u32, n: u16) -> i32 {
     let mut acc = 0i32;
     if (n as i16) > 0 {
@@ -412,11 +422,13 @@ pub(crate) fn popcount_low(x: u32, n: u16) -> i32 {
     acc
 }
 
-/// `0x1031d640` — population count of the low `n` bits of a 16-bit value.
+/// Population count of the low `n` bits of a 16-bit value.
 ///
 /// Counts set bits while repeatedly arithmetic-shifting the value as a signed
 /// 16-bit word (the sign bit is replicated, but only `n` low bits are ever
 /// examined). `n <= 0` returns 0.
+///
+/// Reference routine: `0x1031d640`.
 pub(crate) fn popcount_bits(mut x: u32, n: u16) -> i32 {
     let mut count: i32 = 0;
     if (n as i16) > 0 {
@@ -430,11 +442,13 @@ pub(crate) fn popcount_bits(mut x: u32, n: u16) -> i32 {
     count
 }
 
-/// `0x1030b2b0` — advance a 16-bit LCG in place.
+/// Advance a 16-bit LCG in place.
 ///
 /// Multiplier 0xAD, increment 0x3619, wrapping at 16 bits. Used to drive the
 /// unvoiced (noise) branch of synthesis, which is why decoded noise is
 /// reproducible frame-to-frame rather than truly random.
+///
+/// Reference routine: `0x1030b2b0`.
 #[inline(never)]
 pub(crate) fn rand_step(seed: &mut i16) {
     *seed = seed.wrapping_mul(0xADu16 as i16).wrapping_add(0x3619);
@@ -444,7 +458,7 @@ pub(crate) fn rand_step(seed: &mut i16) {
 mod norm64_tests {
     use super::norm64;
 
-    /// The original's bit-serial scan, transcribed literally.
+    /// The reference's bit-serial scan, transcribed literally.
     fn norm64_bitserial(lo: u32, hi: u32) -> i32 {
         if lo == 0 && hi == 0 {
             return 0;

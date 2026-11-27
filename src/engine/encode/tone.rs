@@ -1,5 +1,6 @@
 //! Signalling-tone detection on the encode side: single tones, dual-tone
 //! pairs, and the per-half-frame classification with hold.
+
 use crate::engine::bfp::{accumulate_exp, mant_exp_gt};
 use crate::engine::encode::state::trk;
 use crate::engine::fixed::{high16, norm_scan, norm_scan_or_zero, norm_shift_abs, shift32};
@@ -29,15 +30,17 @@ pub(crate) struct ToneTables<'a> {
     pub bin_hi_b: &'a [i16],
 }
 
-/// `0x10381c08` — the four candidate tone bands, as (first bin, last bin)
+/// The four candidate tone bands, as (first bin, last bin)
 /// pairs: (10, 13), (13, 14), (14, 19) and (10, 16). At the 256-point FFT's
 /// 31.25 Hz resolution those cover 312–406, 406–437, 437–594 and 312–500 Hz.
+///
+/// Reference data: `0x10381c08`.
 pub(crate) const TONE_BANDS: [i16; 8] = [10, 13, 13, 14, 14, 19, 10, 16];
 
-/// `0x1030f920` — decide whether this half-frame carries a signalling tone, and
+/// Decide whether this half-frame carries a signalling tone, and
 /// keep the decision alive across a short dropout.
 ///
-/// The classifier proper is [`classify_frame_tone`] (`0x10315e20`), which runs
+/// The classifier proper is [`classify_frame_tone`], which runs
 /// the dual-tone, single-tone and band-tone detectors over the frame's
 /// magnitude-squared spectrum in priority order and answers with a class or
 /// `0xff` for "speech". This function is the **latch** around it, and the two
@@ -65,6 +68,8 @@ pub(crate) const TONE_BANDS: [i16; 8] = [10, 13, 13, 14, 14, 19, 10, 16];
 /// Domain: `half` is the half-frame index, 0 or 1; `trk` must be at least
 /// `0x20` words (what the detectors' shared state block needs) and `energy` at
 /// least `0x80` bins.
+///
+/// Reference routine: `0x1030f920`.
 pub(crate) fn tone_class_half_frame(
     trk: &mut [i16],
     energy: &[i32],
@@ -86,14 +91,14 @@ pub(crate) fn tone_class_half_frame(
         return;
     }
 
-    // The original reuses the `flags` argument slot as this two-word scratch,
+    // The reference reuses the `flags` argument slot as this two-word scratch,
     // seeding it from the tracker before the call and reading it back after
     // (SPEC §4.2, reused argument slots).
     //
     // The seeding is **not observable**: all three detectors write both words
     // whenever they set a class, and the caller only stores the pair back when
     // a class was set, so no input distinguishes this from starting at zero.
-    // Confirmed by mutation. Kept because the original does it, and because a
+    // Confirmed by mutation. Kept because the reference does it, and because a
     // future detector path that declined to write would make it load-bearing.
     let mut amps = [trk[amp_w], trk[amp_w + 1]];
     let cls = classify_frame_tone(&mut amps, energy, exp, 0, trk, enable, dual, bands);
@@ -129,7 +134,7 @@ pub(crate) fn tone_class_half_frame(
     trk[trk::LAST] = trk[cls_w];
 }
 
-/// `0x10315e20` — classify the frame as one of the signalling tones, or as
+/// Classify the frame as one of the signalling tones, or as
 /// ordinary speech.
 ///
 /// This is the gate that keeps the vocoder from trying to code in-band
@@ -137,26 +142,26 @@ pub(crate) fn tone_class_half_frame(
 /// three detectors over the same magnitude-squared spectrum in strict priority
 /// order and stops at the first that fires:
 ///
-/// 1. [`detect_dual_tone`] (`0x10315ef0`) — a *pair* of tones, one from each of
+/// 1. [`detect_dual_tone`] — a *pair* of tones, one from each of
 ///    two frequency groups. Its hysteresis input is the previously latched
 ///    class held at `st[4]`.
-/// 2. [`detect_signalling_tone`] (`0x10316bf0`) — a single isolated spectral
+/// 2. [`detect_signalling_tone`] — a single isolated spectral
 ///    peak.
-/// 3. [`tone_detect`] (`0x10315650`) — the four fixed-band tones.
+/// 3. [`tone_detect`] — the four fixed-band tones.
 ///
 /// Only the *first* of these is allowed to consume a frame: the later ones are
 /// not consulted once one has claimed it, so a dual-tone reading always beats a
 /// single-tone reading of the same spectrum.
 ///
 /// **The common reference the three share** is computed once here.
-/// [`accumulate_exp`] (`0x10317140`) sums the first `0x80` bins into a
+/// [`accumulate_exp`] sums the first `0x80` bins into a
 /// normalised (mantissa, exponent) pair; the mantissa's high word is the
 /// frame's energy reference and the exponent replaces the caller's. Two
 /// short-circuits follow: a zero mantissa (a silent frame) and an exponent
 /// below `-0x1a` (an absurdly small total) both return `0xff`, the
 /// "not a tone" code, without running any detector.
 ///
-/// **The exponent is passed on zero-extended.** The original reuses its own
+/// **The exponent is passed on zero-extended.** The reference reuses its own
 /// `exp` argument slot as the out-parameter, having first written the argument
 /// back into it through a `movzx`; the callee then writes only the low 16 bits.
 /// The `i32` reference exponent the three detectors see is therefore
@@ -169,6 +174,8 @@ pub(crate) fn tone_class_half_frame(
 /// different arguments carrying different meanings.
 ///
 /// Returns the tone class, or `0xff` for "speech".
+///
+/// Reference routine: `0x10315e20`.
 fn classify_frame_tone(
     result: &mut [i16],
     energy: &[i32],
@@ -214,7 +221,7 @@ fn classify_frame_tone(
     cls as u16
 }
 
-/// `0x10316bf0` — decide whether this frame is a single signalling tone, and if
+/// Decide whether this frame is a single signalling tone, and if
 /// so report which one.
 ///
 /// This is the encoder's counterpart of the decoder's tone path (SPEC §7.1's
@@ -232,7 +239,7 @@ fn classify_frame_tone(
 ///    biased back by 5, gives the peak bin — the returned tone identity. Bins
 ///    below 5 are excluded, i.e. below roughly 156 Hz.
 /// 3. **Peak level.** The five bins centred on the peak are summed and
-///    normalised ([`accumulate_exp`], `0x10317140`) and converted to a log
+///    normalised ([`accumulate_exp`]) and converted to a log
 ///    level with [`log2_at_q`] plus the caller's `offset`, clamped by
 ///    [`clamp_level`].
 /// 4. **Floor level.** `ref_level << 16` (the caller's frame-energy reference)
@@ -255,8 +262,8 @@ fn classify_frame_tone(
 ///    high-frequency tone is made harder than entering one, which is
 ///    hysteresis in the wrong direction for entry and the right one for hold.
 /// 7. **Shape test.** Finally the same five bins are renormalised
-///    ([`block_normalise_to_q15`], `0x103173a0`) and put through
-///    [`spread_test`] (`0x10315b00`), a second-moment-versus-mean-squared test
+///    ([`block_normalise_to_q15`]) and put through
+///    [`spread_test`], a second-moment-versus-mean-squared test
 ///    that rejects a five-bin window whose energy is spread rather than
 ///    concentrated. Only if that passes is the frame declared a tone.
 ///
@@ -267,6 +274,8 @@ fn classify_frame_tone(
 ///
 /// Domain: `spec` at least 125 words; `st` at least 13 words (bytes `+8`,
 /// `+0x16`, `+0x18`).
+///
+/// Reference routine: `0x10316bf0`.
 fn detect_signalling_tone(
     peak_out: &mut i16,
     result: &mut [i16],
@@ -376,7 +385,7 @@ fn detect_signalling_tone(
 /// The `0.875·prev + 0.125·(x + 4)` one-pole used by the tone detector to
 /// smooth its two levels across consecutive frames.
 ///
-/// `0xdffe` is an **unsigned** Q16 fraction (57342 ≈ 0.875, SPEC §4.1), and the
+/// `0xdffe` is an **unsigned** Q16 fraction (57342 ≈ 0.875), and the
 /// `+ 4` on the new sample is a half-LSB rounding offset for the `<< 13`
 /// (= `0.125` in Q16) that follows it.
 #[inline]
@@ -387,7 +396,7 @@ fn tone_smooth(prev: i16, x: i16) -> i16 {
 }
 
 /// Clamp a log-domain level into the transmission range `[-0x1400, 0x7800]`,
-/// the same span [`log_amp_clamped`] (`0x103164b0`) uses.
+/// the same span [`log_amp_clamped`] uses.
 #[inline]
 fn clamp_level(v: i16) -> i16 {
     if v > 0x7800 {
@@ -399,7 +408,7 @@ fn clamp_level(v: i16) -> i16 {
     }
 }
 
-/// `0x10315650` — decide whether the frame is one of the four signalling tones,
+/// Decide whether the frame is one of the four signalling tones,
 /// and if so report its identity and level.
 ///
 /// The decoder's frame dispositions include a *signalling tone* class; this is
@@ -409,7 +418,7 @@ fn clamp_level(v: i16) -> i16 {
 /// The bands come from [`TONE_BANDS`]; the tone identity is `0xa0 + index`.
 /// If the state already holds an identity in `0xa0..=0xa3` (word `state[4]`,
 /// byte `+0x08`) that band is re-tested, giving hysteresis; otherwise
-/// [`pick_best_band`] (`0x10315cc0`) picks the strongest of the four.
+/// [`pick_best_band`] picks the strongest of the four.
 ///
 /// Four independent rejection tests, in order:
 ///
@@ -419,7 +428,7 @@ fn clamp_level(v: i16) -> i16 {
 ///    partials of comparable size, so a single dominant peak is not one.
 /// 2. **Level.** The whole band (from one bin below the first, for
 ///    `last - first + 5` bins) is accumulated and converted to a log amplitude
-///    by [`log_amp_clamped`] (`0x103164b0`). A second log amplitude measures
+///    by [`log_amp_clamped`]. A second log amplitude measures
 ///    how far the band sits *below* the caller's reference level
 ///    `ref_level @ ref_exp` — the frame energy. The tone is rejected unless
 ///    `band_log - 0x23e0 >= deficit_log`, so it must stand out from the frame
@@ -429,7 +438,7 @@ fn clamp_level(v: i16) -> i16 {
 ///    comparison — an eight-frame one-pole, so a tone has to persist.
 /// 4. **Spread.** For a narrow band (`last - first < 4`) the five bins centred
 ///    on `(first + last + 2)/2` are renormalised ([`block_normalise_to_q15`],
-///    `0x103173a0`) and put through [`spread_test`] (`0x10315b00`); a spectrum
+///    [`block_normalise_to_q15`]) and put through [`spread_test`]; a spectrum
 ///    that is not concentrated is rejected. Wide bands skip this.
 ///
 /// On acceptance `*id` gets the identity, both words of `mag` get
@@ -440,6 +449,8 @@ fn clamp_level(v: i16) -> i16 {
 /// `exp` and `ref_exp` are block exponents; `offset` is the log-domain origin
 /// forwarded to [`log_amp_clamped`]. `energy` must be indexable to bin 21 (the
 /// widest band plus `pick_best_band`'s three-bin overhang).
+///
+/// Reference routine: `0x10315650`.
 fn tone_detect(
     id: &mut i16,
     mag: &mut [i16],
@@ -547,13 +558,15 @@ fn tone_detect(
     1
 }
 
-/// `0x10315cc0` — pick the band index maximising a (difference of) energy sum.
+/// Pick the band index maximising a (difference of) energy sum.
 ///
 /// For each of `count` candidate bands described by `pairs` (a start index and a
 /// span), sums 64-bit energies from `energy`, optionally subtracting a second
 /// span when the band exceeds `split`, and records the argmax. Writes the winning
 /// band index to `out`. `energy` is 32-bit; indices come from `pairs` and
 /// `split`, so callers keep them in range.
+///
+/// Reference routine: `0x10315cc0`.
 fn pick_best_band(out: &mut i16, count: i16, energy: &[i32], pairs: &[i16], split: i16) {
     let mut best: u32 = 0xffff_ffff;
     let mut best_saved: u32 = 0xffff_ffff;
@@ -633,7 +646,7 @@ fn pick_best_band(out: &mut i16, count: i16, energy: &[i32], pairs: &[i16], spli
     *out = span;
 }
 
-/// `0x10315b00` — decide whether a weighted spectrum is concentrated enough.
+/// Decide whether a weighted spectrum is concentrated enough.
 ///
 /// Forms two moments of `v[1..n]`, `S1 = sum 2*i*v[i]` and
 /// `S2 = sum 2*i^2*v[i]`, normalises each to a 16-bit mantissa with its own
@@ -641,6 +654,8 @@ fn pick_best_band(out: &mut i16, count: i16, energy: &[i32], pairs: &[i16], spli
 /// exponent) against `0.6 * thr^2` — a second-moment-versus-mean-squared test,
 /// i.e. a spread/peakiness decision. `exp0` and `exp1` are the incoming block
 /// exponents of the accumulator and of `v`.
+///
+/// Reference routine: `0x10315b00`.
 fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     let mut s1: u32 = 0;
     if n > 1 {
@@ -695,7 +710,7 @@ fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     m2.wrapping_mul(t).wrapping_mul(2).wrapping_sub(lhs_sq) < rhs
 }
 
-/// `0x10315ef0` — detect a two-tone signalling pair in the energy spectrum.
+/// Detect a two-tone signalling pair in the energy spectrum.
 ///
 /// The codec carries in-band signalling tones (SPEC §5, `0x1037fea8`) that must
 /// be transmitted as *symbols*, not vocoded, because a parametric coder
@@ -712,20 +727,20 @@ fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
 ///
 /// Per group:
 ///
-/// 1. [`argmax_block_sum`] (`0x10316510`) picks, out of four candidate bin
+/// 1. [`argmax_block_sum`] picks, out of four candidate bin
 ///    offsets in each of the group's two tables, the one whose five-bin energy
-///    sum is largest. Ties take the **last** candidate (SPEC §4.1).
-/// 2. [`band_pair_at_common_exp`] (`0x10316290`) re-sums those two winners onto
+///    sum is largest. Ties take the **last** candidate.
+/// 2. [`band_pair_at_common_exp`] re-sums those two winners onto
 ///    one shared exponent, giving the pair `(a, b)`.
 /// 3. The class matrix at `0x10381ba8`, indexed `(i + 4·j) & 0xf` by the two
 ///    winning candidate indices, plus the group's offset, names the tone.
-/// 4. [`dual_peak_gate`] (`0x10315a40`) requires *both* winners to look like
+/// 4. [`dual_peak_gate`] requires *both* winners to look like
 ///    isolated spectral peaks. That test is **skipped** when the resulting class
 ///    already equals `expected` — hysteresis, so a tone already being tracked
 ///    survives a frame in which the peak shape degrades.
 ///
 /// If both groups pass, the louder pair wins: the two sums are halved, each
-/// normalised, and compared by [`mant_exp_gt`] (`0x1030a440`). If only one
+/// normalised, and compared by [`mant_exp_gt`]. If only one
 /// passes it is used; if neither, the frame is not a tone.
 ///
 /// The surviving pair then has to clear two more tests before the detection is
@@ -738,7 +753,9 @@ fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
 ///   `exp - floor + 1`, must reach `threshold · 0xf810`.
 ///
 /// On success `*class_out` receives the tone class and `amps[0..2]` the two log
-/// amplitudes ([`log_amp_clamped`], `0x103164b0`), and 1 is returned.
+/// amplitudes ([`log_amp_clamped`]), and 1 is returned.
+///
+/// Reference routine: `0x10315ef0`.
 fn detect_dual_tone(
     class_out: &mut i16,
     amps: &mut [i16],
@@ -876,13 +893,13 @@ fn detect_dual_tone(
     0
 }
 
-/// `0x10315a40` — run the weighted-slope peak test on two windows of the same
+/// Run the weighted-slope peak test on two windows of the same
 /// 32-bit table and report whether **both** pass.
 ///
 /// Each window is five consecutive `i32` from `table`, taken at `idx_a` and
-/// `idx_b`, brought to Q15 words by [`block_normalise_to_q15`] (`0x103173a0`)
+/// `idx_b`, brought to Q15 words by [`block_normalise_to_q15`]
 /// with a common starting exponent `exp`, and handed to [`peak_test`]
-/// (`0x10315970`). Note that the window offset is also the seventh argument of
+/// ([`peak_test`]). Note that the window offset is also the seventh argument of
 /// the test itself, so the *position* of the candidate participates in the
 /// decision, not just the five samples around it.
 ///
@@ -894,6 +911,8 @@ fn detect_dual_tone(
 /// when the first fails.
 ///
 /// Domain: `idx_a` and `idx_b` must satisfy `0 <= idx <= table.len() - 5`.
+///
+/// Reference routine: `0x10315a40`.
 fn dual_peak_gate(
     gate_a: i16,
     gate_b: i16,
@@ -923,11 +942,13 @@ fn dual_peak_gate(
     }
 }
 
-/// `0x10315970` — weighted-slope peak test over `a[1..n]`.
+/// Weighted-slope peak test over `a[1..n]`.
 ///
 /// Forms `2 * sum(k * a[k])`, block-shifts it by `exp - ref_exp`, adds linear terms
 /// in `gate`, and compares the magnitude against a `thresh`-scaled threshold.
 /// Returns the boolean comparison (false when `gate <= 0`).
+///
+/// Reference routine: `0x10315970`.
 fn peak_test(
     a: &[i16],
     exp: i16,
@@ -982,12 +1003,14 @@ fn peak_test(
     result
 }
 
-/// `0x10316510` — pick the candidate lag whose windowed energy sum is largest.
+/// Pick the candidate lag whose windowed energy sum is largest.
 ///
 /// For each of `ncand` candidates it sums `win` consecutive 32-bit values
 /// starting at `table[offs[k]]` in a 64-bit accumulator, scales by 1/8, and
 /// keeps the largest. The comparison is `<=`, so ties resolve to the **last**
 /// candidate. Writes the winning value and its index.
+///
+/// Reference routine: `0x10316510`.
 fn argmax_block_sum(
     best: &mut u32,
     best_idx: &mut i16,
@@ -1023,10 +1046,10 @@ fn argmax_block_sum(
     *best_idx = idx;
 }
 
-/// `0x10316290` — sum two five-bin runs of an energy spectrum and return both
+/// Sum two five-bin runs of an energy spectrum and return both
 /// at one shared block exponent.
 ///
-/// Each run is accumulated with [`accumulate_exp`] (`0x10317140`), which sums
+/// Each run is accumulated with [`accumulate_exp`], which sums
 /// five `i32` in 64 bits, normalises, and folds the normalisation into a copy
 /// of the caller's exponent `exp`. The two results generally land on different
 /// exponents; the larger is chosen as the common one and both mantissas are
@@ -1038,9 +1061,11 @@ fn argmax_block_sum(
 /// The exponent out-parameters alias 32-bit stack slots that the caller
 /// pre-loads with the zero-extended `exp`, and the callee writes only their low
 /// half — so the shift counts are differences of *zero-extended* `u16`
-/// exponents, not sign-extended ones (SPEC §4.2). The returned value is the
-/// common exponent; the original leaves stale high bits in `eax`, which the
+/// exponents, not sign-extended ones. The returned value is the
+/// common exponent; the reference leaves stale high bits in `eax`, which the
 /// caller masks off.
+///
+/// Reference routine: `0x10316290`.
 fn band_pair_at_common_exp(
     out_a: &mut i16,
     out_b: &mut i16,
@@ -1063,13 +1088,15 @@ fn band_pair_at_common_exp(
     common as u16
 }
 
-/// `0x103164b0` — one block-floating-point magnitude to a clamped log amplitude.
+/// One block-floating-point magnitude to a clamped log amplitude.
 ///
 /// The scalar counterpart of the per-band conversion inside
 /// [`harmonic_log_mags`]: `log2_at_q(mant, exp + 0x1e, 5) + offset`, then
 /// clamped to `[-0x1400, 0x7800]`. A zero mantissa or an exponent below `-0x3b`
 /// short-circuits to the low clamp. The two limits are the log-domain dynamic
 /// range the amplitude quantiser expects — a span of `0x8c00`.
+///
+/// Reference routine: `0x103164b0`.
 fn log_amp_clamped(mant: i16, exp: i32, offset: i16) -> i32 {
     if (exp as i16) >= -0x3b && mant != 0 {
         let l = log2_at_q(mant, (exp as i16).wrapping_add(0x1e), 5) as i16;

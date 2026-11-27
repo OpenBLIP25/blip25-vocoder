@@ -1,6 +1,7 @@
 //! Sub-band analysis: the hop-by-hop 16-band transform over the input
 //! history, the eight-band energy spectrum built from it, and the
 //! speech-activity measures that spectrum feeds.
+
 use crate::engine::bfp::{add_norm, compare_scaled, mant_exp_gt, sqrt_to_exp};
 use crate::engine::encode::front_end::apply_sym_window;
 use crate::engine::encode::tracker::frame_tracker_step;
@@ -15,32 +16,32 @@ use crate::engine::vector::{
     normalise_to_exp, rebase_block_exp, scale_block_exp, snap, vec_max,
 };
 
-/// `0x1030e5a0` — advance the encoder's sub-band front end by the hops the new
+/// Advance the encoder's sub-band front end by the hops the new
 /// audio affords, then build the eight-band spectrum from them.
 ///
 /// Four steps, in order:
 ///
-/// 1. [`subband_analysis_frame`] (`0x1031af90`) converts `advance` new samples
+/// 1. [`subband_analysis_frame`] converts `advance` new samples
 ///    into `hops` eight-sample analysis hops — the phase accumulator at
 ///    `sub[0x6dc]` carries the remainder between calls — and produces a
 ///    16 × 11 grid of sub-band amplitudes plus the 16 `i32` energy
 ///    accumulators. It also ages the band hold counters and peak trackers that
 ///    live immediately above the history in `sub[0x620 … 0x63c]`.
-/// 2. [`frame_tracker_step`] (`0x1031d810`) folds those 16 energies into the
+/// 2. [`frame_tracker_step`] folds those 16 energies into the
 ///    long-term level and gain trackers held in `trk`, with `2 · hops` as the
 ///    divisor and `2 · sub[0x62c] + 7` as the energy exponent.
-/// 3. [`subband_spectrum_frame`] (`0x1030e100`), **only when `active > 0`**,
+/// 3. [`subband_spectrum_frame`], **only when `active > 0`**,
 ///    tiles the 784-word band history against the fresh grid into eight bands ×
 ///    two half-frames and produces the per-band spectra, their exponents, and
 ///    the summed spectrum. The peak/counter pair the previous step just aged is
 ///    what it uses as its per-segment block exponents and band edges.
-/// 4. [`shift_band_history`] (`0x1030e530`) slides all sixteen 49-word history
+/// 4. [`shift_band_history`] slides all sixteen 49-word history
 ///    rows left by `hops` and appends the fresh grid — so step 3 always sees
 ///    the history *before* this call's samples were folded in, and the next
 ///    call sees them.
 ///
 /// **The caller aliases three of these buffers**, and an implementation is free
-/// to keep them separate. `0x1030e020` passes one 64-byte stack slot as both
+/// to keep them separate. [`analyse_frame`] passes one 64-byte stack slot as both
 /// `acc` and `total`, which is safe because `acc` is consumed in step 2 before
 /// `total` is written in step 3; and it places `spec` so that its last 64 bytes
 /// *are* that slot, which is safe because those bytes are band 7's `i32`
@@ -52,6 +53,8 @@ use crate::engine::vector::{
 /// `pcm` is the 383-word analysis ring, indexed from its base with
 /// `origin = 0x17f`. `sub` needs `0x370` words, of which `0 .. 0x310` is the
 /// 16 × 49 band history.
+///
+/// Reference routine: `0x1030e5a0`.
 pub(crate) fn subband_analysis_step(
     total: &mut [i16],
     spec: &mut [i16],
@@ -66,7 +69,7 @@ pub(crate) fn subband_analysis_step(
     interp_coef: &[i16],
     win: &[i16],
 ) {
-    // The original's 352-byte stack local: the 16 x 11 grid of fresh samples.
+    // The reference's 352-byte stack local: the 16 x 11 grid of fresh samples.
     let mut fresh = [0i16; 16 * 11];
     let mut rows: i16 = 0;
 
@@ -108,14 +111,16 @@ pub(crate) fn subband_analysis_step(
     shift_band_history(sub, &fresh, hops as i16);
 }
 
-/// `0x1030e530` — advance sixteen 49-word band histories by `n` samples.
+/// Advance sixteen 49-word band histories by `n` samples.
 ///
 /// The buffer is a 16 × 49 `i16` matrix. Each row is shifted left by `n` words
 /// and the vacated tail is filled from `src`, which is read with a stride of 11
 /// words per row. This is the analysis delay line's per-frame update.
 ///
-/// `n` must lie in `0..=0x31`: the original computes `0x31 - n` as a word count
+/// `n` must lie in `0..=0x31`: the reference computes `0x31 - n` as a word count
 /// and indexes the row at that offset.
+///
+/// Reference routine: `0x1030e530`.
 fn shift_band_history(buf: &mut [i16], src: &[i16], n: i16) {
     let keep = 0x31i16.wrapping_sub(n);
     let mut row = 0usize;
@@ -132,7 +137,7 @@ fn shift_band_history(buf: &mut [i16], src: &[i16], n: i16) {
     }
 }
 
-/// `0x1031af90` — advance the encoder's sub-band analysis by however many
+/// Advance the encoder's sub-band analysis by however many
 /// 8-sample hops the newly-arrived audio provides, and age the band trackers by
 /// the same amount.
 ///
@@ -154,7 +159,7 @@ fn shift_band_history(buf: &mut [i16], src: &[i16], n: i16) {
 ///   hold-and-decay peak tracker the pitch/voicing decision reads.
 /// * `*rows` receives `2 · hops` — the number of 16-bin spectral rows the
 ///   sub-band analysis is about to produce.
-/// * `acc` (16 `i32`) is zeroed, then [`subband_analysis`] (`0x1031ab80`) runs
+/// * `acc` (16 `i32`) is zeroed, then [`subband_analysis`] runs
 ///   the hops: 32-point transforms, magnitude-squared accumulation into `acc`
 ///   at exponent `2·exp + 7`, square roots into the 16 × 11 output grid `out`,
 ///   with the 0x50-word history at `state + 0x63c` carrying the filter's
@@ -162,11 +167,13 @@ fn shift_band_history(buf: &mut [i16], src: &[i16], n: i16) {
 ///
 /// Returns the hop count.
 ///
-/// Domain: the original's stack scratch is 116 words of input and 112 of
+/// Domain: the reference's stack scratch is 116 words of input and 112 of
 /// working buffer, so `hops` must satisfy `8·hops + 0x1c <= 116`, i.e.
 /// `hops <= 11`; the output grid has 11 columns, one per hop, which is the same
 /// bound. `pcm` is indexed from the pointer the caller passes (the 383-word
 /// analysis ring, with `origin = 0x17f`).
+///
+/// Reference routine: `0x1031af90`.
 fn subband_analysis_frame(
     state: &mut [i16],
     out: &mut [i16],
@@ -191,7 +198,7 @@ fn subband_analysis_frame(
     let nwords = (hops.wrapping_mul(8).wrapping_add(0x1c)) as u16;
     state[PHASE] = rem;
 
-    // 116 words: the original's stack buffer. Only `nwords` of it is ever read.
+    // 116 words: the reference's stack buffer. Only `nwords` of it is ever read.
     let mut inbuf = [0i16; 116];
     let start = (origin as i32) - (rem as i32) - (nwords as i16 as i32);
     copy16(&mut inbuf, &pcm[start as usize..], nwords as i16);
@@ -215,7 +222,7 @@ fn subband_analysis_frame(
     }
 
     *rows = (hops.wrapping_mul(2)) as u16 as i16;
-    // The original memsets 0x20 *words* — exactly the 16 `i32` accumulators.
+    // The reference memsets 0x20 *words* — exactly the 16 `i32` accumulators.
     acc[..0x10].fill(0);
 
     let mut exp: i16 = 0;
@@ -247,7 +254,7 @@ fn subband_analysis_frame(
     hops as u16
 }
 
-/// `0x1031ab80` — the encoder's sub-band analysis loop: 32-point transform per
+/// The encoder's sub-band analysis loop: 32-point transform per
 /// 10 ms hop, magnitude, square root, and interpolation onto the output grid.
 ///
 /// For each of `frames` hops (two 16-bin rows per hop, i.e. one row per 8-sample
@@ -263,7 +270,7 @@ fn subband_analysis_frame(
 ///    at the caller's exponent ([`acc_add_shifted`]);
 /// 5. writes bin 0 as a floored-at-zero DC term and bins 1..15 as
 ///    `sqrt(power)` rescaled to the caller's exponent ([`sqrt_to_exp`]);
-/// 6. advances the input by 4 samples — the original's `add edi, 8` is a
+/// 6. advances the input by 4 samples — the reference's `add edi, 8` is a
 ///    *byte* pointer bump, so consecutive rows overlap by 28 of their 32
 ///    samples and one hop covers 8 new samples.
 ///
@@ -273,7 +280,7 @@ fn subband_analysis_frame(
 /// lets the 7-tap interpolation filter reach backwards.
 ///
 /// Every time the hop counter reaches the phase marker, [`interp_filter`]
-/// (`0x1031adf0`, taps at `0x1037fef4`) resamples the accumulated rows into
+/// ([`interp_filter`], taps at `0x1037fef4`) resamples the accumulated rows into
 /// `out` — 16 output bands, row stride 11 — and the working buffer is either
 /// slid down by 0x20 words (the common case, keeping the history prefix
 /// aligned) or, on the final hop, the tail is copied back into `hist` for the
@@ -287,6 +294,8 @@ fn subband_analysis_frame(
 /// and returns); `input` must hold `0x20 + 4·(2·frames - 1)` words; `work`
 /// must hold `0x50 + 0x20·frames` words; `out` must hold
 /// `16·11` words from `off = 0`.
+///
+/// Reference routine: `0x1031ab80`.
 fn subband_analysis(
     hist: &mut [i16],
     hist_exp: &mut i16,
@@ -351,7 +360,7 @@ fn subband_analysis(
         // iteration, so with the argument shape the callers use they never
         // diverge and this test is always true — the interpolation runs once
         // per hop with a width of one column. The comparison is kept because
-        // the original makes it.
+        // the reference makes it.
         if (hop16 as i16) == (marker as i16) {
             interp_filter(out, interp_coef, work, (hop16 - col + 1) as i16, col as i16);
             if hop == last {
@@ -378,7 +387,7 @@ fn subband_analysis(
     *hist_exp = exp;
 }
 
-/// `0x1031adf0` — the 16-band, 7-tap interpolation filter used to expand a
+/// The 16-band, 7-tap interpolation filter used to expand a
 /// coarse spectral grid into the synthesis grid.
 ///
 /// Sixteen output rows of `n` columns each (row stride 11 words in the output,
@@ -388,6 +397,8 @@ fn subband_analysis(
 /// words that may individually wrap, but they are summed in 48 bits — that is
 /// what Ghidra's `CARRY4` chain encodes — then rounded with `+ 0x10000` and
 /// shifted right by 17 to a 16-bit result.
+///
+/// Reference routine: `0x1031adf0`.
 fn interp_filter(out: &mut [i16], coef: &[i16], src: &[i16], n: i16, off: i16) {
     let c = [
         coef[0] as i32,
@@ -424,7 +435,7 @@ fn interp_filter(out: &mut [i16], coef: &[i16], src: &[i16], n: i16, off: i16) {
     }
 }
 
-/// `0x1031ffa0` — 32-point real DFT, in place.
+/// 32-point real DFT, in place.
 ///
 /// The input is folded into its even (sum) and odd (difference) halves with a
 /// 1/2 scale, then each of bins 1..15 is formed by a 15-tap dot product against
@@ -434,6 +445,8 @@ fn interp_filter(out: &mut [i16], coef: &[i16], src: &[i16], n: i16, off: i16) {
 /// `(real, imag)` pairs.
 ///
 /// `buf` must be 32 words.
+///
+/// Reference routine: `0x1031ffa0`.
 fn dft32_real(buf: &mut [i16]) {
     let mut t = [0i16; 32];
     t[0] = buf[0] >> 1;
@@ -477,7 +490,7 @@ fn dft32_real(buf: &mut [i16]) {
     }
 }
 
-/// [`dft32_real`]'s coefficient rows: `[m-1][j]` is the twiddle the original
+/// [`dft32_real`]'s coefficient rows: `[m-1][j]` is the twiddle the reference
 /// reaches at step `j` of bin `m`, i.e. entry `m·(j+1) mod 32` of the
 /// interleaved `(cos, sin)` table. The cosine row has 16 taps (15 folded pairs
 /// and the centre sample); the sine row has 15 and a zero pad.
@@ -504,46 +517,46 @@ static DFT32_COS: [[i16; 16]; 15] = dft32_rows(false);
 
 static DFT32_SIN: [[i16; 16]; 15] = dft32_rows(true);
 
-/// `0x1030e100` — build the encoder's eight-band sub-band spectrum and the
+/// Build the encoder's eight-band sub-band spectrum and the
 /// summed spectrum that goes with it.
 ///
 /// Eight bands × two half-frames = sixteen 58-sample analysis segments, each
 /// turned into a 32-bin power spectrum by [`subband_power_spectrum`]
-/// (`0x1030e460`), weighted, and accumulated two ways: per band into `spec`,
+/// ([`subband_power_spectrum`]), weighted, and accumulated two ways: per band into `spec`,
 /// and across everything into `total`.
 ///
 /// **Geometry.** `hist` advances 49 words and `fresh` 11 words per segment, so
 /// the sixteen segments tile a 784-word history against 176 fresh samples. That
-/// is exactly what `0x1030e460` wants: it keeps `0x3a - 11 = 47` history words
+/// is exactly what [`subband_power_spectrum`] wants: it keeps `0x3a - 11 = 47` history words
 /// starting nine words back and appends the 11 new ones to make 58. `edges` and
 /// `exps` are the same seven-entry pair for every segment, and their maximum
-/// (`vec_max`, `0x103174e0`) is the common block exponent every segment is
+/// (`vec_max`, [`vec_max`]) is the common block exponent every segment is
 /// rebased to.
 ///
 /// **The weight depends on the band.** [`speech_activity_gate`]
-/// (`0x1030dd30`) runs once. If it says the frame is not speech, no weight is
+/// ([`speech_activity_gate`]) runs once. If it says the frame is not speech, no weight is
 /// applied at all — every segment enters the total unscaled. Otherwise:
 ///
-/// * **Band 0** uses [`log_energy_to_gain`] (`0x1030eed0`), *called separately
+/// * **Band 0** uses [`log_energy_to_gain`], *called separately
 ///   for each half-frame* with the half index — the automatic-gain term. Band 0
 ///   alone also has its own per-band spectrum scaled in place by the same gain
 ///   and its exponent raised by it, so the AGC follows band 0 into `spec` as
 ///   well as into `total`.
-/// * **Bands 1..7** use [`voicing_threshold`] (`0x1030ed30`) indexed by the
+/// * **Bands 1..7** use [`voicing_threshold`] indexed by the
 ///   running segment number `0 ..= 15`, i.e. a per-(band, half-frame)
 ///   threshold, applied only to the copy that enters `total`.
 ///
 /// **`spec` is used at two widths.** During a band it holds 32 `i32` power
 /// bins at byte offset `band · 0x40`; [`block_normalise_to_q15`]
-/// (`0x103173a0`) then rewrites the first 64 bytes of that as 32 `i16` and
+/// ([`block_normalise_to_q15`]) then rewrites the first 64 bytes of that as 32 `i16` and
 /// leaves the exponent in `band_exp[band]`. Because the `i32` form is 128 bytes
 /// and the stride is 64, each band's upper half is scratch that the next band
 /// overwrites — and band 7's upper half is simply left behind. The result is
 /// the eight contiguous 32-word blocks that [`band_voicing_decision`]
-/// (`0x1031c960`) reads.
+/// ([`band_voicing_decision`]) reads.
 ///
 /// `total` receives the same 32 bins summed over all sixteen segments with
-/// [`block_add_sat`] (`0x1030f820`), whose exponent starts at `-30`; the
+/// [`block_add_sat`], whose exponent starts at `-30`; the
 /// running exponent is truncated to 16 bits after every step and discarded at
 /// the end.
 ///
@@ -553,6 +566,8 @@ static DFT32_SIN: [[i16; 16]; 15] = dft32_rows(true);
 /// Domains: `spec` at least `0x120` words (576 bytes), `total` and `band_exp`
 /// 32 and 8 words, `hist` `16·49` words, `fresh` `16·11`, `new_len` 11 (the
 /// value the geometry above is built on).
+///
+/// Reference routine: `0x1030e100`.
 fn subband_spectrum_frame(
     total: &mut [i16],
     spec: &mut [i16],
@@ -571,9 +586,9 @@ fn subband_spectrum_frame(
     let mut lexp = 0i16;
     let mut vflag = 0i16;
     let gate = speech_activity_gate(state, &mut level, &mut lexp, &mut vflag) as u16 as i16;
-    // The original zero-extends these three out-parameters into 32-bit slots
+    // The reference zero-extends these three out-parameters into 32-bit slots
     // before the call, so the callee's 16-bit writes leave the high halves
-    // clear and the two `i32` arguments below are never negative (SPEC §4.2).
+    // clear and the two `i32` arguments below are never negative.
     let lexp32 = lexp as u16 as i32;
     let flag32 = vflag as u16 as i32;
 
@@ -683,14 +698,14 @@ fn subband_spectrum_frame(
     block_normalise_to_q15(total, &acc, 0x20, &mut e);
 }
 
-/// `0x1030e460` — assemble one 58-sample analysis segment from the history ring
+/// Assemble one 58-sample analysis segment from the history ring
 /// plus the newest samples, put its seven sub-bands on a common block exponent,
 /// and take its 64-point power spectrum.
 ///
 /// This is the sub-band front end of the voicing decision. The seven bands come
 /// out of the filterbank at seven *different* block exponents; a single
 /// transform of the concatenation is only meaningful once they share one, which
-/// is what the [`rebase_block_exp`] (`0x103172f0`) loop does.
+/// is what the [`rebase_block_exp`] loop does.
 ///
 /// 1. `0x3a - new_len` words of history are copied from `hist` ending 9 words
 ///    before `hist[new_len]`, then `new_len` words of `fresh` are appended, so
@@ -700,14 +715,16 @@ fn subband_spectrum_frame(
 ///    `exps[0..7]` their exponents. Bands `0..6` run to the next edge; band 6
 ///    runs from `edges[6]` to 58. Each is shifted to the common exponent
 ///    `target`.
-/// 3. [`windowed_power_spectrum`] (`0x1030d810`) windows the 58 samples with
+/// 3. [`windowed_power_spectrum`] windows the 58 samples with
 ///    the 29-tap half-window at [`T_SUBBAND_WINDOW`], writing the halves either
 ///    side of offset `0x1d`, takes the 64-point real transform in place and
 ///    squares the 32 retained bins into `mag`.
 ///
 /// The returned exponent is `2 ×` the transform's, because the bins are
-/// squared; the original discards it but it is the value the caller's spectrum
+/// squared; the reference discards it but it is the value the caller's spectrum
 /// is scaled by.
+///
+/// Reference routine: `0x1030e460`.
 fn subband_power_spectrum(
     mag: &mut [i32],
     hist: &[i16],
@@ -744,21 +761,21 @@ fn subband_power_spectrum(
     windowed_power_spectrum(Some(mag), input, target, win, 0, 0x3a, 0x1d, work, 6, 0)
 }
 
-/// `0x1030d810` — window a signal segment, transform it, and optionally form
+/// Window a signal segment, transform it, and optionally form
 /// its power spectrum. This is the encoder's spectral analysis front door.
 ///
 /// Three stages, exactly as the MBE analysis model prescribes:
 ///
-/// 1. [`apply_sym_window`] (`0x1030d960`) multiplies `win_count` input samples
+/// 1. [`apply_sym_window`] multiplies `win_count` input samples
 ///    by a symmetric window stored as its right half, writing the halves to
 ///    opposite ends of `fft` and zero-filling the gap. `fft` is `n = 1 << log2n`
 ///    words long (plus the two the real transform needs for the Nyquist bin),
 ///    so the window is zero-padded up to the transform length.
-/// 2. [`rfft_forward`] (`0x1031a2f0`) takes the real transform in place. Its
+/// 2. [`rfft_forward`] takes the real transform in place. Its
 ///    block-exponent input is the **sum** of the two exponents the caller
 ///    carries, `exp_sig + exp_win`, and its return is the running scaling
 ///    credit (SPEC §4.3 — zero-extended from 16 bits before use).
-/// 3. When `mag` is supplied, [`cplx_mag_sq_x2`] (`0x10317610`) squares
+/// 3. When `mag` is supplied, [`cplx_mag_sq_x2`] squares
 ///    `n/2 + extra` complex bins into it, and the returned exponent is
 ///    **doubled** because the magnitudes are squares. `extra` is normally 1,
 ///    which makes the count `n/2 + 1` — the full set of retained bins of a real
@@ -776,6 +793,8 @@ fn subband_power_spectrum(
 ///
 /// Domain: `4 <= log2n <= 8` (the inner complex FFT wants `log2n - 1` in
 /// `[2, 7]`), and `out_off` must be 0 or at least `win_count / 2`.
+///
+/// Reference routine: `0x1030d810`.
 fn windowed_power_spectrum(
     mag: Option<&mut [i32]>,
     input: &[i16],
@@ -801,7 +820,7 @@ fn windowed_power_spectrum(
     }
 }
 
-/// `0x1030ed30` — adaptive voicing threshold for one harmonic band.
+/// Adaptive voicing threshold for one harmonic band.
 ///
 /// Builds a threshold that falls with harmonic index (the two ramps
 /// `0x10000000 - k*0x2222` and `-0x30000000 - k*0x4444`, whichever is lower,
@@ -814,6 +833,8 @@ fn windowed_power_spectrum(
 /// mantissa/exponent pair via [`pow2_frac`]; a non-negative margin saturates
 /// the result at `0x4000@1` = 1.0. Returns the exponent, writes the mantissa
 /// to `out_mant`.
+///
+/// Reference routine: `0x1030ed30`.
 fn voicing_threshold(
     out_mant: &mut i16,
     st: &[i16],
@@ -866,7 +887,7 @@ fn voicing_threshold(
     1
 }
 
-/// `0x1030eed0` — convert an accumulated log-energy into a block-floating gain.
+/// Convert an accumulated log-energy into a block-floating gain.
 ///
 /// Combines the two 32-bit log terms at `state[0x9a]`/`state[0x9b]` (halved so
 /// their sum cannot overflow); on the second half-frame the sum is instead
@@ -874,13 +895,15 @@ fn voicing_threshold(
 /// puts it in the log domain the exponential expects: a non-negative remainder
 /// means the gain has railed, and `0x4000 · 2^1` is returned. Otherwise the
 /// value is scaled by the split 32×16 constant `0xaac0.5560` (≈ 0.6669),
-/// shifted down by 9 and fed to `pow2_frac` (`0x1030a7a0`); the mantissa is
+/// shifted down by 9 and fed to `pow2_frac`; the mantissa is
 /// renormalised and clamped from below at `0x51eb · 2^-6` (≈ 0.32) using
-/// `compare_scaled` (`0x1030a4f0`).
+/// `compare_scaled`.
 ///
-/// Returns the exponent; the mantissa is written to `out`. The original leaves
+/// Returns the exponent; the mantissa is written to `out`. The reference leaves
 /// stale bits in the high half of `eax` on the non-clamped path, so only the
 /// low 16 bits are meaningful.
+///
+/// Reference routine: `0x1030eed0`.
 fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
     let mut acc =
         (((state[0x9b] as i32) << 16) >> 1).wrapping_add(((state[0x9a] as i32) << 16) >> 1);
@@ -908,7 +931,7 @@ fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
     e
 }
 
-/// `0x1030dd30` — the speech-activity gate.
+/// The speech-activity gate.
 ///
 /// Three tests over the tracker state decide whether the frame carries speech:
 /// the largest of the sixteen band levels at `state[0x29..0x39]` (mantissas)
@@ -924,6 +947,8 @@ fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
 /// On a positive decision the mean of the first eight band levels, aligned to
 /// exponent 5 and floored at `-0x7000`, is written to `*level` with `*exp = 5`,
 /// and 1 is returned; a rejected frame returns 0 and writes nothing.
+///
+/// Reference routine: `0x1030dd30`.
 fn speech_activity_gate(state: &[i16], level: &mut i16, exp: &mut i16, flag: &mut i16) -> i32 {
     let mut best_m = state[0x29];
     let mut best_e = state[0x39];

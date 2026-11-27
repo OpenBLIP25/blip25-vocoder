@@ -1,6 +1,7 @@
 //! Quantiser building blocks used in both directions: uniform scalar
 //! quantisers for the higher-order coefficients, codebook search, and the
 //! small cosine transforms the amplitude coder is built on.
+
 use crate::engine::bfp::{div32, div32_half};
 use crate::engine::bitpack::{emit_bits, emit_bits_i16, read_field};
 use crate::engine::fixed::{high16, norm64, sar64, sat15, shift32, shl16, shl64, shl_sat, subc};
@@ -8,21 +9,25 @@ use crate::engine::math::log2_at_q;
 use crate::engine::tables;
 use crate::engine::vector::{copy16, fill16, shift_copy16};
 
-/// `0x103813f0` — per-coefficient scale for the five scalar-quantised
+/// Per-coefficient scale for the five scalar-quantised
 /// higher-order cepstral coefficients. Monotonically decreasing: the later
 /// coefficients carry less energy and get a proportionally smaller step.
+///
+/// Reference data: `0x103813f0`.
 const HOC_SCALE: [i16; 5] = [20316, 13173, 11010, 9503, 8651];
 
-/// `0x1038140e` — step-size normaliser indexed by the *number of bits* a field
+/// Step-size normaliser indexed by the *number of bits* a field
 /// gets, i.e. the standard-deviation multiplier of a uniform quantiser with
 /// `2^b` levels. Index 0 is unused (a zero-bit field is skipped). Entries
 /// saturate at 20972 from 7 bits up; the table runs out at index 12, where the
 /// packed-nibble allocation table at `0x10381428` begins.
+///
+/// Reference data: `0x1038140e`.
 const HOC_STEP: [i16; 13] = [
     0, 4915, 6963, 10650, 13107, 18350, 19661, 20972, 20972, 20972, 20972, 20972, 20972,
 ];
 
-/// `0x103114d0` — scalar quantise (or dequantise) the five higher-order
+/// Scalar quantise (or dequantise) the five higher-order
 /// cepstral coefficients through the frame's bit cursor.
 ///
 /// Five coefficients live at `params[1..6]`; `nbits[i]` is the field width
@@ -39,7 +44,7 @@ const HOC_STEP: [i16; 13] = [
 /// `nbits[i]` [`subc`] steps over a Q16 accumulator: a negative numerator
 /// floors to index 0 and a numerator at or past the top of the range clamps to
 /// `2^b - 1`, which is the codec's *floor*-toward-negative-infinity quantiser
-/// (SPEC §4). The index is then emitted at the cursor with [`emit_bits`].
+///. The index is then emitted at the cursor with [`emit_bits`].
 /// With `encode` clear the index is read back from the cursor with
 /// [`read_field`] instead.
 ///
@@ -54,6 +59,8 @@ const HOC_STEP: [i16; 13] = [
 ///
 /// Domain: `nbits[i]` in `0..=12` — index 13 and up runs off the end of
 /// `HOC_STEP` into the packed-nibble allocation table at `0x10381428`.
+///
+/// Reference routine: `0x103114d0`.
 pub(crate) fn code_higher_order_coeffs(
     bits: &mut [i16],
     pos: &mut i32,
@@ -105,9 +112,9 @@ pub(crate) fn code_higher_order_coeffs(
     }
 }
 
-/// `0x10311620` — spread `total` higher-order spectral coefficients over
+/// Spread `total` higher-order spectral coefficients over
 /// **six** blocks as evenly as the count allows, and quantise each block with
-/// [`quantize_coeff_blocks`] (`0x103116b0`).
+/// [`quantize_coeff_blocks`].
 ///
 /// With `q = total / 6` ([`div32`]) and `r = 6·(q + 1) − total`, the split is
 /// `r` blocks of `q` coefficients followed by `6 − r` blocks of `q + 1`, so the
@@ -119,11 +126,13 @@ pub(crate) fn code_higher_order_coeffs(
 /// The two calls therefore hand the second pass `vals + q·r` and
 /// `allocs + 5 + (q−1)·r`, both computed with 16-bit multiplies.
 ///
-/// Decompiler artefact (SPEC §4.2): the routine parks `q − 1` in its own
+/// Decompiler artefact: the routine parks `q − 1` in its own
 /// `total` argument slot and reloads it for the second call, which Ghidra
 /// renders as an assignment to the parameter.
 ///
 /// Domain: `total >= 6` so that `q >= 1` and both offsets are non-negative.
+///
+/// Reference routine: `0x10311620`.
 pub(crate) fn quantize_coeffs_six_blocks(
     payload: &mut [i16],
     pos: &mut i32,
@@ -164,7 +173,7 @@ pub(crate) fn quantize_coeffs_six_blocks(
     );
 }
 
-/// `0x103116b0` — the uniform scalar quantiser / dequantiser for the
+/// The uniform scalar quantiser / dequantiser for the
 /// higher-order spectral coefficients, run over `blocks` blocks of
 /// `per_block` coefficients.
 ///
@@ -180,8 +189,8 @@ pub(crate) fn quantize_coeffs_six_blocks(
 /// With `encode != 0` the value is quantised: the index is
 /// `(x + step/2) / step` computed as `bits` [`subc`] steps, clamped to
 /// `[0, 2^bits − 1]`, and written to the payload by [`emit_bits`]
-/// (`0x10310310`). With `encode == 0` the index is read back instead
-/// ([`read_field`], `0x103102e0`).
+/// ([`emit_bits`]). With `encode == 0` the index is read back instead
+/// ([`read_field`]).
 ///
 /// Either way the coefficient is then **reconstructed at the cell centre**,
 /// `(2·idx + 1 − 2^bits) · step`, and rescaled by `2^(14 − bits)` so every
@@ -196,6 +205,8 @@ pub(crate) fn quantize_coeffs_six_blocks(
 /// produces `2^bits − 1`, which is what the clamp branch writes anyway. Every
 /// (bits, coefficient) pair was checked; the two branches agree on the
 /// boundary by construction.
+///
+/// Reference routine: `0x103116b0`.
 fn quantize_coeff_blocks(
     payload: &mut [i16],
     pos: &mut i32,
@@ -269,14 +280,14 @@ fn quantize_coeff_blocks(
     }
 }
 
-/// `0x1031fd80` — encode or decode one vector-quantised field, and hand back
+/// Encode or decode one vector-quantised field, and hand back
 /// the codebook entry it names.
 ///
 /// With `encode != 0` the `nwords`-long vector already in `out` is matched
-/// against the codebook by [`vq_search`] (`0x1031fc50`) and the winning index
-/// is written to the bit stream through `emit_bits` (`0x10310310`); with
+/// against the codebook by [`vq_search`] and the winning index
+/// is written to the bit stream through `emit_bits`; with
 /// `encode == 0` the index is read back out of the bit stream by `read_field`
-/// (`0x103102e0`). Either way `out` is then overwritten with the codebook
+/// ([`read_field`]). Either way `out` is then overwritten with the codebook
 /// entry, so the two directions leave the caller holding the same quantised
 /// vector.
 ///
@@ -285,11 +296,13 @@ fn quantize_coeff_blocks(
 /// `1 << (nbits − bits_avail)`, i.e. the codebook is decimated instead of the
 /// index. Both the shift and the stride multiply are 16-bit and wrap; the
 /// shift count is masked to five bits, so a gap of 16 or more collapses the
-/// stride to zero (§4.2).
+/// stride to zero.
 ///
 /// `bits` is the one-bit-per-word payload array and `pos` the shared word
-/// cursor into it. Returns the codebook index (the original leaves junk in the
+/// cursor into it. Returns the codebook index (the reference leaves junk in the
 /// high half of `eax`; only `ax` is meaningful).
+///
+/// Reference routine: `0x1031fd80`.
 pub(crate) fn codebook_field(
     out: &mut [i16],
     nwords: u16,
@@ -337,7 +350,7 @@ pub(crate) fn codebook_field(
     idx
 }
 
-/// `0x1031fc50` — codebook search: index of the entry minimising the summed
+/// Codebook search: index of the entry minimising the summed
 /// squared error against `target`.
 ///
 /// `book` is scanned `cand` times with a word stride of `stride`; each
@@ -345,6 +358,8 @@ pub(crate) fn codebook_field(
 /// saturating 32-bit accumulators with the difference taken in the high half
 /// (so it clamps to a 16-bit range), and `(-32768)^2` is forced to
 /// `0x7fffffff`. Ties keep the earliest index.
+///
+/// Reference routine: `0x1031fc50`.
 fn vq_search(target: &[i16], book: &[i16], n: i16, cand: i16, stride: i16) -> i16 {
     if cand <= 0 {
         return 0;
@@ -375,7 +390,7 @@ fn vq_search(target: &[i16], book: &[i16], n: i16, cand: i16, stride: i16) -> i1
     best
 }
 
-/// `0x10312330` — nearest-neighbour search of the 64-entry [`tables::GAIN64`].
+/// Nearest-neighbour search of the 64-entry [`tables::GAIN64`].
 ///
 /// Replaces `*x` with the closest codebook entry and returns its index. The
 /// distance is `(x - c)^2` computed on saturating 32-bit differences, so a
@@ -384,6 +399,8 @@ fn vq_search(target: &[i16], book: &[i16], n: i16, cand: i16, stride: i16) -> i1
 /// the `-0x8000` guard the loop applies, so a difference of exactly −32768
 /// against entry 0 wraps to a large negative metric and wins; that quirk is
 /// reproduced.
+///
+/// Reference routine: `0x10312330`.
 pub(crate) fn quantize_codebook64(x: &mut i16) -> i16 {
     let a = (*x as i32).wrapping_mul(0x10000);
 
@@ -407,7 +424,7 @@ pub(crate) fn quantize_codebook64(x: &mut i16) -> i16 {
     best_i
 }
 
-/// `0x1031f9e0` — resample a harmonic-amplitude vector through a cosine
+/// Resample a harmonic-amplitude vector through a cosine
 /// transform.
 ///
 /// The `n` input words are copied to a scratch buffer, then each of the first
@@ -417,7 +434,9 @@ pub(crate) fn quantize_codebook64(x: &mut i16) -> i16 {
 /// bin and `base = step_acc/2 + 0x40` (the half-bin offset). Written in place.
 ///
 /// `cos_tbl` is the 512-word table at `0x1037f978`. `n` must be in `0..=56`:
-/// the original's scratch buffer is 56 words and `tables::RECIP_N` has no entry beyond.
+/// the reference's scratch buffer is 56 words and `tables::RECIP_N` has no entry beyond.
+///
+/// Reference routine: `0x1031f9e0`.
 pub(crate) fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16]) {
     let mut local = [0i16; 64];
     let ni = n as i16;
@@ -453,11 +472,11 @@ pub(crate) fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16])
     }
 }
 
-/// `0x1031fb40` — inverse harmonic cosine transform: expand `count` spectral
+/// Inverse harmonic cosine transform: expand `count` spectral
 /// coefficients back into `n` harmonic amplitudes, in place.
 ///
 /// `count` is first clamped to `n`. The coefficients are copied to a 56-word
-/// scratch with every term *except the DC one* doubled (`0x103173e0` with a
+/// scratch with every term *except the DC one* doubled ([`shift_copy16`] with a
 /// shift of 1 — the standard DCT-I half-weighting of the DC term), and output
 /// `k` is
 ///
@@ -473,6 +492,8 @@ pub(crate) fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16])
 ///
 /// Domain: `1 <= n <= 56` (the reciprocal table ends at 56 and the scratch
 /// holds 56 words); a non-positive `n` is a no-op.
+///
+/// Reference routine: `0x1031fb40`.
 pub(crate) fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]) {
     let cnt = if count >= n { n } else { count };
 
@@ -504,11 +525,11 @@ pub(crate) fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]
     }
 }
 
-/// `0x10311870` — take the DC coefficient of each of `count` consecutive
+/// Take the DC coefficient of each of `count` consecutive
 /// `n`-point harmonic cosine transforms.
 ///
 /// Walks `src` in blocks of `n` words, runs the in-place harmonic DFT
-/// (`0x1031f9e0`, [`harmonic_dft`]) over each block with both its length and
+/// ([`harmonic_dft`], [`harmonic_dft`]) over each block with both its length and
 /// its output count set to `n`, and copies the block's first (DC) output word
 /// into `dst`. **`src` is rewritten in place** — every block is replaced by its
 /// own transform — so a caller that still needs the input must copy it first.
@@ -517,6 +538,8 @@ pub(crate) fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]
 /// original leaves in `eax`. A non-positive `count` does nothing and returns 0.
 ///
 /// Domain: `1 <= n <= 56` (the callee's scratch buffer and reciprocal table).
+///
+/// Reference routine: `0x10311870`.
 pub(crate) fn block_dft_dc(
     dst: &mut [i16],
     src: &mut [i16],
@@ -535,20 +558,22 @@ pub(crate) fn block_dft_dc(
     off
 }
 
-/// `0x103118c0` — walk a `count × n` matrix of harmonic coefficients, seeding
+/// Walk a `count × n` matrix of harmonic coefficients, seeding
 /// each row's DC term from `src` and expanding the row in place.
 ///
 /// For row `i` the routine writes `src[i]` into word 0 of the row and then runs
-/// [`harmonic_idct`] (`0x1031fb40`) over the row with `n` points and `n`
+/// [`harmonic_idct`] over the row with `n` points and `n`
 /// coefficients. **Only the DC word is written by this function** — the rest of
 /// the row is whatever the caller left there, and the transform reads all `n`
 /// of them, so the caller owns the higher coefficients.
 ///
 /// Returns the word offset one past the last row, i.e. `count · n`, which is
-/// the original's returned end pointer (a `count <= 0` returns `dst`
+/// the reference's returned end pointer (a `count <= 0` returns `dst`
 /// untouched).
 ///
 /// Domain: `1 <= n <= 56` — [`harmonic_idct`]'s reciprocal table ends at 56.
+///
+/// Reference routine: `0x103118c0`.
 pub(crate) fn expand_rows_idct(
     dst: &mut [i16],
     src: &[i16],
@@ -569,7 +594,7 @@ pub(crate) fn expand_rows_idct(
     off as usize
 }
 
-/// `0x10312090` — the PRBA (pitch-refinement block average) transform: four
+/// The PRBA (pitch-refinement block average) transform: four
 /// band DCTs, a 45° rotation of each output pair, and an 8-point DCT.
 ///
 /// `scratch[i] = sat(a[i] - b[i])` over `n` words (symmetric Q15, clamped to
@@ -587,6 +612,8 @@ pub(crate) fn expand_rows_idct(
 ///
 /// Domain: exactly four `lens`, each in `6..=56` (the DFT's reciprocal table
 /// stops at 56 — SPEC §5), and `scratch` at least `sum(lens)` words long.
+///
+/// Reference routine: `0x10312090`.
 pub(crate) fn prba_transform(
     out: &mut [i16],
     scratch: &mut [i16],
@@ -629,18 +656,18 @@ pub(crate) fn prba_transform(
     harmonic_dft(out, 8, 8, cos_tbl);
 }
 
-/// `0x103121d0` — rebuild the `L` log2 spectral magnitudes from the decoded
+/// Rebuild the `L` log2 spectral magnitudes from the decoded
 /// PRBA vector, the higher-order coefficients and the frame gain.
 ///
 /// This is the inverse of the encoder's amplitude analysis, and runs in four
 /// stages:
 ///
 /// 1. **PRBA inverse transform.** `prba` holds eight coded values; an 8-point
-///    inverse harmonic cosine transform ([`harmonic_idct`], `0x1031fb40`)
+///    inverse harmonic cosine transform ([`harmonic_idct`])
 ///    expands them in place.
 /// 2. **Radix-2 butterfly.** Each adjacent pair becomes
 ///    `(a + b)/2, (a − b)/2 · 0x16a08/2^16`, i.e. sum and scaled difference at
-///    `1/sqrt(2) = 0xb504/2^16` (an *unsigned* Q16 constant, SPEC §4.1). The
+///    `1/sqrt(2) = 0xb504/2^16` (an *unsigned* Q16 constant). The
 ///    four sums are the four blocks' mean log-magnitudes.
 /// 3. **Per-block expansion.** Block `i` covers `block_len[i]` harmonics. Its
 ///    first two words are seeded from the butterfly output; the remaining four
@@ -657,6 +684,8 @@ pub(crate) fn prba_transform(
 ///
 /// Domain: `1 <= L`, `1 <= block_len[i] <= 56` (the transform's reciprocal
 /// table stops at 56), `Σ block_len[i] <= mags.len()`.
+///
+/// Reference routine: `0x103121d0`.
 pub(crate) fn expand_prba_to_log_mags(
     out: &mut [i16],
     l: u16,

@@ -21,11 +21,11 @@ use crate::engine::params::{
 };
 use crate::engine::vector::copy16;
 
-/// `0x1030ba70` — decode one AMBE half-rate frame's payload into a parameter
+/// Decode one AMBE half-rate frame's payload into a parameter
 /// block.
 ///
 /// The 49-bit payload opens with a **6-bit frame-type code**, read *without*
-/// advancing the cursor (`pack_bits_i16`, `0x10310250`), which sorts the frame into
+/// advancing the cursor (`pack_bits_i16`, [`pack_bits_i16`]), which sorts the frame into
 /// four classes:
 ///
 /// | code | class | meaning |
@@ -37,7 +37,7 @@ use crate::engine::vector::copy16;
 ///
 /// **Bit allocation first.** `alloc` is the 13-word allocation descriptor of
 /// SPEC §3. A zero word 0 means "not yet built" and gets the IMBE vector
-/// ([`imbe_bit_alloc`], `0x1030c300`); otherwise it is rebuilt for the AMBE
+/// ([`imbe_bit_alloc`]); otherwise it is rebuilt for the AMBE
 /// sub-mode selected by `rate` through the seven-entry table at `0x1037fd78`,
 /// as `0x31 - table[rate]`. That table holds `0x31, 0x30, 0x2f, 0x2e, 0x2d,
 /// 0x2d, 0x2d`, i.e. sub-modes `0, 1, 2, 3, 4, 4, 4` — the five reduced
@@ -45,28 +45,28 @@ use crate::engine::vector::copy16;
 /// a wide string `L"10/.---"` is this table.)
 ///
 /// **Speech and silence (classes 1 and 2).** The frame is de-interleaved in
-/// place by [`frame_bit_permute`] (`0x10312cb0`) — the AMBE-only two-pass
+/// place by [`frame_bit_permute`] — the AMBE-only two-pass
 /// permutation — and then parsed in payload order:
 ///
 /// 1. `b1` bits: the pitch lag;
 /// 2. `b0` bits: an index into the pre-baked voicing patterns
-///    ([`voicing_from_table`], `0x103125d0`), which writes the dibit word of
+///    ([`voicing_from_table`]), which writes the dibit word of
 ///    *both* blocks. Class 2 clears them instead;
-/// 3. [`split_voiced_freq_code`] (`0x103132b0`) reinterprets the lag as a joint
+/// 3. [`split_voiced_freq_code`] reinterprets the lag as a joint
 ///    frequency code across the two blocks' voiced bands. If it accepts, the
 ///    frame is a **dual tone**: both blocks are forced to `w0 = 0x1079`,
 ///    `L = 0x38`. If it rejects, the lag is an ordinary pitch and
-///    [`fundamental_from_lag`] (`0x10310ff0`) turns it into `w0` and `L`;
+///    [`fundamental_from_lag`] turns it into `w0` and `L`;
 /// 4. the gain and amplitude codec ([`code_gain_and_amplitudes`],
-///    `0x10311470`) consumes the rest of the payload;
-/// 5. [`suppress_spectral_peaks`] (`0x10314f30`) post-processes the envelope.
+///    [`code_gain_and_amplitudes`]) consumes the rest of the payload;
+/// 5. [`suppress_spectral_peaks`] post-processes the envelope.
 ///
-/// **Tone (class 3).** [`decode_tone_frame`] (`0x10310330`) does the whole
+/// **Tone (class 3).** [`decode_tone_frame`] does the whole
 /// frame. A non-zero status is returned straight to the caller.
 ///
 /// **Tail, common to every accepted frame.** [`select_repeat_params`]
-/// (`0x10314980`) decides what `synth` should actually play, [`copy_params_padded`]
-/// (`0x10311a20`) promotes `cur` to `prev`, and the frame tracker
+/// ([`select_repeat_params`]) decides what `synth` should actually play, [`copy_params_padded`]
+/// ([`copy_params_padded`]) promotes `cur` to `prev`, and the frame tracker
 /// `prev[0x44]` is stamped with `-3` — unconditionally, including on the
 /// rejected paths. The AMBE side never uses the tracker as a counter; it just
 /// keeps it pinned so an IMBE frame arriving on the same stream starts from a
@@ -78,8 +78,10 @@ use crate::engine::vector::copy16;
 /// Domain: `alloc[0] != 0` (an AMBE vector) for classes 1–3 —
 /// [`frame_bit_permute`]'s fixed 35-bit first pass and
 /// [`decode_tone_frame`]'s eight-word repeat buffer both overrun on the 88-bit
-/// IMBE vector (SPEC §3.1). `rate` indexes the sub-mode table and must be in
+/// IMBE vector. `rate` indexes the sub-mode table and must be in
 /// `0..=6`. `bits` must hold at least `alloc[2]` payload bits.
+///
+/// Reference routine: `0x1030ba70`.
 pub(crate) fn decode_frame_ambe(
     cur: &mut [i16],
     synth: &mut [i16],
@@ -202,11 +204,11 @@ pub(crate) fn decode_frame_ambe(
     0
 }
 
-/// `0x1030bfd0` — decode one IMBE frame's payload into a parameter block.
+/// Decode one IMBE frame's payload into a parameter block.
 ///
 /// The 88-bit payload has no frame-type code; instead its leading pitch field
 /// doubles as the sanity check. The **top 6 bits** are peeked first
-/// (`pack_bits_i16`, `0x10310250`) and a value of `0x34` or more rejects the frame:
+/// (`pack_bits_i16`, [`pack_bits_i16`]) and a value of `0x34` or more rejects the frame:
 /// `prev[0x48]` becomes `0xffff` and the call returns 4 without touching either
 /// parameter block.
 ///
@@ -214,14 +216,14 @@ pub(crate) fn decode_frame_ambe(
 ///
 /// 1. the coarse 6-bit pitch is scaled back up to the field's full width
 ///    (`<< (b1 - 6)`, a 16-bit shift) and run through
-///    [`set_pitch_params`] (`0x10310f80`) to get a provisional *L*;
-/// 2. that *L* drives [`unpack_nibbles`] (`0x10311b00`), which reads the
+///    [`set_pitch_params`] to get a provisional *L*;
+/// 2. that *L* drives [`unpack_nibbles`], which reads the
 ///    per-harmonic bit allocation out of the packed table at `0x10381428`, and
-///    then [`pack_imbe_frame`] (`0x10312fa0`) permutes the payload in place;
+///    then [`pack_imbe_frame`] permutes the payload in place;
 /// 3. the pitch is re-read at full width from the permuted payload and
 ///    `set_pitch_params` is applied again — this is the *L* everything
 ///    downstream uses;
-/// 4. `triads_capped(L)` (`0x10312480`) bits of voicing field follow.
+/// 4. `triads_capped(L)` bits of voicing field follow.
 ///
 /// `prev[0x48]` records the frame as `pitch << 8 | voicing`, the voicing field
 /// first right-shifted down to 8 bits when it is wider.
@@ -237,12 +239,12 @@ pub(crate) fn decode_frame_ambe(
 /// i.e. the stream is treated as carrying a genuine 56-entry voicing pattern.
 /// A non-zero voicing field bypasses the tracker entirely and indexes at
 /// `field + 0x38`, folding down onto eight fixed frequency bands
-/// ([`map_voicing_bits`], `0x10312620`) when there are more than eight.
+/// ([`map_voicing_bits`]) when there are more than eight.
 ///
-/// The index is expanded by [`voicing_pattern`] (`0x103124b0`) against the
-/// previous frame's dibits ([`gather_dibits`], `0x10317060`) and written into
-/// both blocks by [`expand_dibits`] (`0x10312570`); two chained
-/// [`voiced_offset`] calls (`0x10313e60`) then derive each block's pitch
+/// The index is expanded by [`voicing_pattern`] against the
+/// previous frame's dibits ([`gather_dibits`]) and written into
+/// both blocks by [`expand_dibits`]; two chained
+/// [`voiced_offset`] calls ([`voiced_offset`]) then derive each block's pitch
 /// refinement from the other's.
 ///
 /// **`voicing_pattern`'s third argument is not lost.** Ghidra shows the call
@@ -252,9 +254,9 @@ pub(crate) fn decode_frame_ambe(
 /// transcription silently substitutes garbage.
 ///
 /// The rest is the spectral codec ([`code_log_mags_with_voicing`],
-/// `0x10311fa0`), the band voicing decision ([`voicing_decision`],
-/// `0x103153a0`, which updates the band mask in place), peak suppression, the
-/// signalling-tone detector ([`detect_tone_frame`], `0x103165e0`) over a
+/// [`code_log_mags_with_voicing`]), the band voicing decision ([`voicing_decision`],
+/// [`voicing_decision`], which updates the band mask in place), peak suppression, the
+/// signalling-tone detector ([`detect_tone_frame`]) over a
 /// three-word symbol history that is shifted down one place at the very top of
 /// the call, and the same `select_repeat_params` / `copy_params_padded` tail as the
 /// AMBE decoder. `cur[0]` is forced back to 1 after the tone detector, so a
@@ -264,8 +266,10 @@ pub(crate) fn decode_frame_ambe(
 ///
 /// Domain: `alloc[0] == 0` (an IMBE vector) — [`pack_imbe_frame`] is IMBE-only.
 /// `L` must be at least 24 for [`detect_tone_frame`], whose scratch beyond `L`
-/// is left uninitialised by the original while the dual-tone table can name
+/// is left uninitialised by the reference while the dual-tone table can name
 /// harmonic 23.
+///
+/// Reference routine: `0x1030bfd0`.
 pub(crate) fn decode_frame_imbe(
     cur: &mut [i16],
     synth: &mut [i16],
@@ -312,7 +316,7 @@ pub(crate) fn decode_frame_imbe(
     let widen = (alloc[5] as i32).wrapping_sub(6);
     set_pitch_params(cur, shl16(coarse, widen as u32) as i16);
 
-    // The original's 112-byte stack local: the per-harmonic bit allocation.
+    // The reference's 112-byte stack local: the per-harmonic bit allocation.
     let mut hbits = [0u16; 56];
     unpack_nibbles(&mut hbits, cur[P_L], nib_tbl);
     let mut hbits_i = [0i16; 56];
@@ -430,7 +434,7 @@ pub(crate) fn decode_frame_imbe(
     // `detect_tone_frame` are both indistinguishable in the differential
     // sweep, because no payload found makes the detector accept — it needs a
     // decoded envelope whose loudest harmonic carries 99 % of the frame's
-    // energy, which cannot be steered through the bit stream. `0x103165e0`
+    // energy, which cannot be steered through the bit stream. `detect_tone_frame`
     // itself is covered directly by `diff_aL2b2`; what is untested here is
     // only that this decoder resets the class the detector may have set to 3.
     cur[P_CLASS] = 1;
@@ -439,23 +443,25 @@ pub(crate) fn decode_frame_imbe(
     0
 }
 
-/// `0x10310ff0` — pick the frame's fundamental from a coarse pitch-lag index,
+/// Pick the frame's fundamental from a coarse pitch-lag index,
 /// or fall back to a fixed default outside AMBE mode.
 ///
 /// For `mode != 1` (i.e. IMBE, whose pitch arrives already quantised elsewhere)
 /// this just writes the constants `w0 = 0x4027`, `L = 0xf` and returns.
 ///
 /// For AMBE the lag index is turned into a base-2 logarithm and handed to
-/// [`fundamental_from_log2`] (`0x10310e60`). The lag is taken at half-sample
+/// [`fundamental_from_log2`]. The lag is taken at half-sample
 /// resolution — `2·lag + 1` — scaled by `0x2a52` and divided by
 /// `2·(0x3c << (win − 6))`, the analysis window length for the current
-/// sub-sampling factor, by [`div32`] (`0x1030b430`). The quotient is a Q12
+/// sub-sampling factor, by [`div32`]. The quotient is a Q12
 /// log-period which is negated and biased by `-0x44fd` to become the Q12
 /// log-frequency the fundamental helper expects.
 ///
 /// Note the divisor is formed in **16-bit** arithmetic: `0x3c << k` wraps, so
 /// `k >= 13` yields a zero divisor and faults inside `div32`. `k` is
 /// `(win − 6) & 0x1f`.
+///
+/// Reference routine: `0x10310ff0`.
 fn fundamental_from_lag(mode: i16, w0: &mut i16, l: &mut i16, lag: i16, win: i16, allow_high: i16) {
     if mode != 1 {
         *w0 = 0x4027;

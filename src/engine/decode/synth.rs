@@ -1,5 +1,6 @@
 //! One half-frame of synthesis: prepare the spectrum, run the voiced and
 //! unvoiced synthesisers, and filter the sum into PCM.
+
 use crate::engine::decode::enhance::{
     expand_log_mags, refine_mags, shape_spectrum_by_voicing, smooth_level_if_voiced,
     spectral_slope, weight_harmonics_by_freq_sq,
@@ -16,7 +17,7 @@ use crate::engine::fixed::{mul_q15, read_i32, write_i32};
 use crate::engine::params::{copy_params_reset_phase, TAG_WORDS};
 use crate::engine::vector::{fill16, round_block_i32};
 
-/// `0x1030c520` — synthesise one 10 ms half-frame of PCM from a decoded
+/// Synthesise one 10 ms half-frame of PCM from a decoded
 /// parameter block.
 ///
 /// This is the decoder's inner sequencer: it conditions the parameter block,
@@ -27,38 +28,38 @@ use crate::engine::vector::{fill16, round_block_i32};
 ///    frame is repeated):
 ///    * mode 1 writes the spectral slope of the harmonic vector into the
 ///      voiced state's phase-residual window ([`spectral_slope`],
-///      `0x103178a0`); every other mode zeroes those 0x38 words. The slope
+///      [`spectral_slope`]); every other mode zeroes those 0x38 words. The slope
 ///      shares storage with the residual, so a mode-1 frame deliberately
 ///      re-seeds it;
-///    * [`expand_log_mags`] (`0x103176b0`) turns the coded log magnitudes into
+///    * [`expand_log_mags`] turns the coded log magnitudes into
 ///      linear amplitudes with a common block exponent in word `0x42`;
-///    * mode 1 additionally runs [`shape_spectrum_by_voicing`] (`0x10317aa0`),
+///    * mode 1 additionally runs [`shape_spectrum_by_voicing`],
 ///      which folds the voicing decision into the amplitudes and updates the
 ///      shaper's leaky level at `state[0x7c0]`;
 ///    * mode 2 (a signalling tone) snapshots the block into the tone slot at
 ///      byte `0x4f8`.
 /// 2. **Voicing tags.** Each block's word-`0x40` pointer is aimed at a 0x38-word
-///    stack vector and [`voicing_setup`] (`0x1030cc90`) fills it — once for the
+///    stack vector and [`voicing_setup`] fills it — once for the
 ///    current block, once for the previous. Those vectors are locals here.
 /// 3. **Parameter fixups**, three mutually exclusive cases:
 ///    * `params[1] == 0xff` is ordinary speech: on `half == 0` the tracked
-///      level is advanced by [`smooth_level_if_voiced`] (`0x10317780`), then
-///      [`weight_harmonics_by_freq_sq`] (`0x1030cb40`) applies the `f²` tilt
-///      and [`refine_mags`] (`0x1030c700`) renormalises the vector;
+///      level is advanced by [`smooth_level_if_voiced`], then
+///      [`weight_harmonics_by_freq_sq`] applies the `f²` tilt
+///      and [`refine_mags`] renormalises the vector;
 ///    * otherwise word 1 is a signalling code. With `state[0x7a0] == 1` the
 ///      previous block is treated as a pitch message
-///      ([`retune_from_pitch_msg`], `0x1030ca70`); otherwise the block is
-///      forced to a pure tone ([`tone_frame_fixup`], `0x1030c970`).
+///      ([`retune_from_pitch_msg`]); otherwise the block is
+///      forced to a pure tone ([`tone_frame_fixup`]).
 /// 4. **Synthesis** into an `n`-sample Q31 accumulator: the unvoiced bands via
-///    [`synthesise_noise_subframe`] (`0x103181f0`), then the voiced harmonics
-///    cross-faded in by [`synthesise_voiced_subframe`] (`0x10318b00`). Both are
+///    [`synthesise_noise_subframe`], then the voiced harmonics
+///    cross-faded in by [`synthesise_voiced_subframe`]. Both are
 ///    driven by the same tracked level.
 /// 5. **Output**: the DC blocker / resonator cascade [`resonator3`]
 ///    (`0x1030fca0`) runs *in place* over the accumulator, and
-///    [`round_block_i32`] (`0x10317480`) rounds Q31 exponent `0x11` down to
+///    [`round_block_i32`] rounds Q31 exponent `0x11` down to
 ///    `i16` exponent `0xf` — the fixed 1/16384 conversion of SPEC §7.2.
 /// 6. The current block is promoted to "previous frame"
-///    ([`copy_params_reset_phase`], `0x1030c8b0`) after its own tag pointer is
+///    ([`copy_params_reset_phase`]) after its own tag pointer is
 ///    cleared.
 ///
 /// **The previous block's voicing tags are dead.** The second `voicing_setup`
@@ -66,7 +67,7 @@ use crate::engine::vector::{fill16, round_block_i32};
 /// downstream of it — ever reads: the voiced synthesiser takes the *current*
 /// block's tags, and the vector's storage dies with the frame. Deleting the
 /// call is bit-exactly indistinguishable (confirmed by mutation). It is kept
-/// here because the original does it.
+/// here because the reference does it.
 ///
 /// **The previous block's tag pointer is left dangling.** Step 2 stores a stack
 /// address into `state[0x4f0/0x4f2]` and nothing ever clears it, so after the
@@ -78,9 +79,11 @@ use crate::engine::vector::{fill16, round_block_i32};
 /// `out` receives `n` PCM samples. `state` must be at least
 /// [`DEC_STATE_WORDS`] long; `params` is the 0x44-word block.
 ///
-/// Domain: `1 <= n <= 84` — the original's accumulator is a 336-byte stack
+/// Domain: `1 <= n <= 84` — the reference's accumulator is a 336-byte stack
 /// buffer, and a longer half-frame overruns it. SPEC §6 clamps the request to
 /// `[76, 84]`.
+///
+/// Reference routine: `0x1030c520`.
 pub(crate) fn dec_synth_subframe(
     params: &mut [i16],
     out: &mut [i16],
@@ -129,7 +132,7 @@ pub(crate) fn dec_synth_subframe(
     // is not modelled (see the note above).
     let mut tags = [0i16; TAG_WORDS];
     voicing_setup(params, &mut tags);
-    // The original also runs `voicing_setup` over the *previous* block into a
+    // The reference also runs `voicing_setup` over the *previous* block into a
     // second stack vector. Nothing — here or downstream — ever reads it (see
     // the note above), so the call and its 0x38-word buffer are dropped.
 
@@ -148,7 +151,7 @@ pub(crate) fn dec_synth_subframe(
         tone_frame_fixup(params, cos_tbl);
     }
 
-    // The original clears `2·n` words of a 336-byte stack buffer; a fresh
+    // The reference clears `2·n` words of a 336-byte stack buffer; a fresh
     // zeroed array is the same thing.
     let mut acc = [0i32; 84];
     let level = state[S_LEVEL];

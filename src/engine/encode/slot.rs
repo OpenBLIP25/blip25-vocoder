@@ -1,5 +1,6 @@
 //! Per-slot analysis for the packer: band weights and levels for one
 //! half-frame, and the harmonic log magnitudes the amplitude coder quantises.
+
 use crate::engine::encode::pitch::pitch_select;
 use crate::engine::encode::state::{SPEC_ROW_WORDS, S_SPEC, S_SPEC_EXP};
 use crate::engine::fixed::{high16, mul_q15, norm64, read_i32, sar64, shl64, shl_sat, up16};
@@ -7,8 +8,8 @@ use crate::engine::math::{log2_at_q, log2_q};
 use crate::engine::quant::harmonic_dft;
 use crate::engine::vector::copy16;
 
-/// The pointer block the slot driver at `0x1030c3f0` is handed. Byte offsets
-/// into the original structure are given for traceability; the engine builds it
+/// The pointer block the slot driver at [`slot_analysis`] is handed. Byte offsets
+/// into the reference structure are given for traceability; the engine builds it
 /// once per frame and walks the slots.
 pub(crate) struct SlotCtx<'a> {
     /// `+0x00` — the sub-band history matrix, eight words per slot.
@@ -29,37 +30,39 @@ pub(crate) struct SlotCtx<'a> {
     pub active_mask: i32,
 }
 
-/// `0x1030c3f0` — drive one analysis slot: spectral weights, band levels and
+/// Drive one analysis slot: spectral weights, band levels and
 /// the pitch choice.
 ///
 /// `slot = (base + half) & 0xffff` selects the slot; `half` is the half-frame
 /// index, so consecutive calls walk the analysis history. Three stages, in
 /// order:
 ///
-/// 1. [`slot_band_weights`] (`0x10310c50`) turns the slot's magnitudes into
+/// 1. [`slot_band_weights`] turns the slot's magnitudes into
 ///    eight `-log2` weights in `weights`, floors the same magnitudes into
 ///    `clamped`, and produces a spectral-tilt bit. The neighbour stride it is
 ///    given is `1` for slot ≤ 1 and `2` above — i.e. the very first slots
 ///    compare against their immediate neighbour and later ones skip one.
-/// 2. [`log_band_levels`] (`0x10310a80`) maps the slot's eight band energies,
+/// 2. [`log_band_levels`] maps the slot's eight band energies,
 ///    at that slot's own block exponent, to `levels`. The tilt argument is a
 ///    hard zero here: the high-band de-emphasis is *not* used on this path.
-/// 3. [`pitch_select`] (`0x10310540`) picks among the five pitch candidates,
+/// 3. [`pitch_select`] picks among the five pitch candidates,
 ///    using `slot` as the candidate index and `1 - half` as the fallback, and
 ///    the doubled result is stored to `out[6]` (byte `+0x0c` of the caller's
 ///    frame block).
 ///
 /// The tilt bit `slot_band_weights` returns is written back into the *caller's
 /// own argument slot* for `half` and then discarded — `pitch_select` still sees
-/// the original `half`, because the compiler had already copied it to a
+/// the reference `half`, because the compiler had already copied it to a
 /// register. That is SPEC §4.2's "a reused stack slot rendered as a write to a
 /// parameter"; it is not observable and this port does not model it.
 ///
-/// The original passes a ninth argument to `0x10310c50` (the difference of two
+/// The reference passes a ninth argument to [`slot_band_weights`] (the difference of two
 /// state words at `+0x44`/`+0x46`) that the callee never reads. It is dropped.
 ///
 /// Domain: `slot` in `0..` such that `slot ± stride` index `bands`, and
 /// `slot` in `0..5` so `pitch_select`'s candidate index is in range.
+///
+/// Reference routine: `0x1030c3f0`.
 pub(crate) fn slot_analysis(
     out: &mut [i16],
     weights: &mut [i16],
@@ -99,7 +102,7 @@ pub(crate) fn slot_analysis(
     out[6] = p as i16;
 }
 
-/// `0x10310a80` — map eight band energies to a log-domain level, with an
+/// Map eight band energies to a log-domain level, with an
 /// optional high-band tilt.
 ///
 /// For each band, `log2_at_q(src[i], exp, 6)` gives `log2` of the energy at
@@ -112,6 +115,8 @@ pub(crate) fn slot_analysis(
 ///
 /// A zero energy short-circuits to `0x7fff` rather than taking the logarithm of
 /// zero.
+///
+/// Reference routine: `0x10310a80`.
 fn log_band_levels(out: &mut [i16], src: &[i16], exp: i16, tilt: i16) {
     for i in 0..8usize {
         let x = src[i];
@@ -131,7 +136,7 @@ fn log_band_levels(out: &mut [i16], src: &[i16], exp: i16, tilt: i16) {
     }
 }
 
-/// `0x10310c50` — per-slot spectral weights and a spectral-tilt bit.
+/// Per-slot spectral weights and a spectral-tilt bit.
 ///
 /// One analysis slot's eight sub-band magnitudes are turned into eight
 /// inverse-energy weights, plus a single flag that says whether the slot's
@@ -160,9 +165,11 @@ fn log_band_levels(out: &mut [i16], src: &[i16], exp: i16, tilt: i16) {
 ///
 /// The activity mask is read as a 16-bit register, so the shift count is masked
 /// to 5 bits and a count of 16..31 is a full sign fill of the *low half*; the
-/// caller's high half is never consulted (SPEC §4.2).
+/// caller's high half is never consulted.
 ///
 /// Domain: `slot - stride` and `slot + stride` must be valid slot indices.
+///
+/// Reference routine: `0x10310c50`.
 fn slot_band_weights(
     out: &mut [i16],
     clamped: &mut [i16],
@@ -235,13 +242,15 @@ fn slot_band_weights(
     log_weight8(out, &acc, &shifts);
 }
 
-/// `0x10310b10` — eight-band `min(max(prev, next), cur)`, promoted to Q31.
+/// Eight-band `min(max(prev, next), cur)`, promoted to Q31.
 ///
 /// `flags` is a bitmap of which neighbouring bands are usable: bit `a+b+2`
 /// gates `next`, bit `b-a+2` gates `prev`, and a clear bit substitutes `cur`
 /// for that neighbour (making the corresponding term a no-op). The eight
 /// results are stored as `value << 16` in a 32-bit array. `a` and `b` are
-/// signed byte band indices in the original.
+/// signed byte band indices in the reference.
+///
+/// Reference routine: `0x10310b10`.
 fn band_min_of_max(
     out: &mut [i32],
     cur: &[i16],
@@ -276,7 +285,7 @@ fn band_min_of_max(
     }
 }
 
-/// `0x10310ba0` — scale eight spectral amplitudes according to two voicing
+/// Scale eight spectral amplitudes according to two voicing
 /// bits, producing Q31 accumulators.
 ///
 /// For each of the 8 words: if bit `(a + 2 + b)` and bit `(b + 2)` of `vmask`
@@ -286,6 +295,8 @@ fn band_min_of_max(
 /// truncated to 16 bits, and above that no scaling. Otherwise the input passes
 /// through as `src << 16`. Shift counts are taken modulo 32 on a 16-bit
 /// register, so out-of-range bit numbers select the sign bit.
+///
+/// Reference routine: `0x10310ba0`.
 fn voiced_scale8(dst: &mut [i32], src: &[i16], aux: &[i16], vmask: i16, a: i16, b: i16) {
     let sh1 = (a.wrapping_add(2).wrapping_add(b) as u16 & 0x1f) as u32;
     let sh2 = (b.wrapping_add(2) as u16 & 0x1f) as u32;
@@ -310,7 +321,7 @@ fn voiced_scale8(dst: &mut [i32], src: &[i16], aux: &[i16], vmask: i16, a: i16, 
     }
 }
 
-/// `0x10310dd0` — turn eight block-floating magnitudes into eight Q15 weights
+/// Turn eight block-floating magnitudes into eight Q15 weights
 /// on a log scale.
 ///
 /// For each band: shift the 32-bit magnitude by its per-band exponent with
@@ -319,6 +330,8 @@ fn voiced_scale8(dst: &mut [i32], src: &[i16], aux: &[i16], vmask: i16, a: i16, 
 /// clamped to `[0, 0x7fff]`. So a large magnitude gives a small weight — this
 /// is an inverse-energy weighting, and the `0xa934` offset is the log of the
 /// magnitude at which the weight reaches zero.
+///
+/// Reference routine: `0x10310dd0`.
 fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
     for i in 0..8 {
         let hi = high16(shl_sat(src[i], shifts[i]));
@@ -343,7 +356,7 @@ fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
     }
 }
 
-/// `0x1030c480` — finish one analysis slot's parameter block and hand it to the
+/// Finish one analysis slot's parameter block and hand it to the
 /// registered sink.
 ///
 /// `slot` is the sub-frame index and `base` the frame's slot base; their sum
@@ -356,7 +369,7 @@ fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
 /// * **class 2** (repeat/silence) copies it wholesale from `template[1..]`,
 ///   `par[2] = L` words. No spectrum is consulted, which is what makes a repeat
 ///   frame cost nothing.
-/// * otherwise [`slot_harmonic_levels`] (`0x10310750`) integrates the slot's
+/// * otherwise [`slot_harmonic_levels`] integrates the slot's
 ///   129-bin spectrum over the harmonic bands implied by the fundamental in
 ///   `par[6]`, biases and clamps it, and — because bit 0 of the voicing dibit
 ///   map at `par[4..6]` is the fundamental's own voicing bit — optionally
@@ -366,6 +379,8 @@ fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
 /// It is a plain cdecl call of ten arguments, seven of them opaque context
 /// words; the port returns them instead of calling, so a caller can dispatch
 /// however it likes and a test can compare them word for word.
+///
+/// Reference routine: `0x1030c480`.
 pub(crate) fn slot_amplitudes(
     par: &mut [i16],
     state: &mut [i16],
@@ -401,23 +416,25 @@ pub(crate) fn slot_amplitudes(
     }
 }
 
-/// `0x10310750` — harmonic log magnitudes for one analysis slot, biased and
+/// Harmonic log magnitudes for one analysis slot, biased and
 /// peak-smeared.
 ///
 /// The amplitude-estimation stage seen from one slot up:
 ///
-/// 1. [`harmonic_log_mags`] (`0x103108c0`) integrates that slot's 129-bin
+/// 1. [`harmonic_log_mags`] integrates that slot's 129-bin
 ///    magnitude spectrum — `spec` is a matrix of `0x204` bytes (129 `i32`) per
 ///    slot — over the harmonic bands implied by `step`, and writes `n` log
 ///    magnitudes to `out`. The slot's own block exponent comes from `exps`.
-/// 2. [`bias_clamp`] (`0x103106f0`) adds a fixed `+170` to every log magnitude
+/// 2. [`bias_clamp`] adds a fixed `+170` to every log magnitude
 ///    with saturation and clamps the result to `0x77ff`.
-/// 3. When bit 0 of `flags` is set, [`smooth_peak`] (`0x103107b0`) smears the
+/// 3. When bit 0 of `flags` is set, [`smooth_peak`] smears the
 ///    fundamental into the lowest bins of `out` and updates the leaky peak
 ///    tracker held at `state[0x40]` (byte `+0x80`).
 ///
 /// So the peak smear is optional per call while the bias/clamp is not: the
 /// caller turns it on only for the slot it is going to transmit.
+///
+/// Reference routine: `0x10310750`.
 fn slot_harmonic_levels(
     out: &mut [i16],
     step: i16,
@@ -444,7 +461,7 @@ fn slot_harmonic_levels(
     }
 }
 
-/// `0x103108c0` — integrate the magnitude spectrum over harmonic bands and
+/// Integrate the magnitude spectrum over harmonic bands and
 /// emit each band's log magnitude.
 ///
 /// This is the amplitude-estimation stage. `step` is the fundamental expressed
@@ -458,18 +475,20 @@ fn slot_harmonic_levels(
 ///   the 32×16 multiply of [`mul32x16_bL2b1`], the last by `frac` — and every whole
 ///   bin between them is added at full weight;
 /// * the total accumulates in 64 bits, is normalised by [`norm64`] and shifted
-///   with `__allshl`/`__allshr`, keeping only the low word (SPEC §4.4);
+///   with `__allshl`/`__allshr`, keeping only the low word;
 /// * the mantissa is `high16` of that word and the exponent is
 ///   `spec_exp − shift`.
 ///
 /// The log is taken by [`log2_at_q`] at Q5 and biased by `offset`. A band that
 /// normalises to a zero mantissa, or whose exponent has fallen below `−0x3b`,
-/// is floored at `-0x7800` — the same floor value that `0x103164b0` clamps to
-/// and that `0x1031d6c0` uses as its log-domain origin.
+/// is floored at `-0x7800` — the same floor value that [`log_amp_clamped`] clamps to
+/// and that [`band_level_floor`] uses as its log-domain origin.
 ///
 /// Domain: `step > 0` and small enough that the walk stays inside the 129-bin
 /// spectrum; `spec` is the raw state block words of the row, so it must be
 /// indexable to word `2 * 0x7f + 1`.
+///
+/// Reference routine: `0x103108c0`.
 pub(crate) fn harmonic_log_mags(
     out: &mut [i16],
     step: i16,
@@ -490,7 +509,7 @@ pub(crate) fn harmonic_log_mags(
     let mut oi = 0usize;
 
     loop {
-        // The original keeps the Q16 position split across two registers and
+        // The reference keeps the Q16 position split across two registers and
         // rejoins it here; per SPEC §4.2 this is an identity, `pos += inc`.
         let base = (up16(pos_hi as i16) as u32) | (pos_lo as u32);
         let acc = base.wrapping_add(inc as u32) as i32;
@@ -554,12 +573,14 @@ pub(crate) fn harmonic_log_mags(
     }
 }
 
-/// `0x103107b0` — spectral-envelope peak smear with leaky decay.
+/// Spectral-envelope peak smear with leaky decay.
 ///
 /// Spreads a scaled version of `step` into up to three low bins of `arr`
 /// (`arr[0..4]`), taking the running max, then updates the scalar `state` with
 /// a leaky-integrator blend of `step` and its previous value. `step >= 0x3334`
 /// skips the spread. `arr` must be ≥4 words.
+///
+/// Reference routine: `0x103107b0`.
 fn smooth_peak(arr: &mut [i16], state: &mut i16, step: i16) {
     let s2 = *state;
     if step < 0x3334 {
@@ -602,13 +623,15 @@ fn smooth_peak(arr: &mut [i16], state: &mut i16, step: i16) {
         >> 16) as i16;
 }
 
-/// `0x103106f0` — add a fixed 170 to each word with saturation, then clamp to
+/// Add a fixed 170 to each word with saturation, then clamp to
 /// 0x77ff.
 ///
 /// Works in the 32-bit domain (`x << 16` plus `170 << 16`) purely so the
 /// saturating add is the same primitive used elsewhere; the effect is a
 /// saturating `+170` on each 16-bit word followed by an upper clamp. This is a
 /// noise-floor bias applied to a log-magnitude spectrum.
+///
+/// Reference routine: `0x103106f0`.
 fn bias_clamp(v: &mut [i16], n: i16) {
     if n > 0 {
         for x in &mut v[..n as usize] {
@@ -629,7 +652,7 @@ fn bias_clamp(v: &mut [i16], n: i16) {
 ///
 /// Two independent places in the codec pin this:
 ///
-/// * `expand_log_mags` (`0x103176b0`) turns the vector back
+/// * `expand_log_mags` turns the vector back
 ///   into linear magnitudes with `pow2_scaled(word, 4, _)`, which evaluates
 ///   `2^(word · 2^(4−15))` = `2^(word / 2048)`, and derives the shared block
 ///   exponent as `word >> 11`;

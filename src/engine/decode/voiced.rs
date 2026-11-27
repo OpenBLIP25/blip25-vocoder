@@ -1,6 +1,7 @@
 //! Voiced synthesis: a bank of harmonic oscillators with interpolated phase
 //! and amplitude for the low harmonics, an inverse FFT for the rest, and the
 //! cross-fade between consecutive half-frames.
+
 use crate::engine::bfp::{
     add_norm, add_recip_split, ceil_and_residual, div_norm, frac_at_exp, ratio_q15, sqrt_norm,
     sub_norm,
@@ -13,7 +14,7 @@ use crate::engine::fixed::{
 use crate::engine::math::cos_lookup;
 use crate::engine::vector::{fill16, norm_exp_max_tagged};
 
-/// `0x10318b00` — synthesise one voiced half-frame and cross-fade it into the
+/// Synthesise one voiced half-frame and cross-fade it into the
 /// output accumulator.
 ///
 /// This is the voiced counterpart of [`synthesise_noise_subframe`] and the
@@ -27,21 +28,21 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 ///
 /// 1. `1/n` is formed once in block floating point ([`div_norm`]) and becomes
 ///    the cross-fade slope for both [`ramp_mix`] and [`mac_ramp`].
-/// 2. [`refine_pitch`] (`0x103193d0`) chooses between the two frames'
+/// 2. [`refine_pitch`] chooses between the two frames'
 ///    fundamentals — possibly halving or doubling one of them, which it reports
 ///    through the two flag words — and returns the running phase accumulator
 ///    advanced by this half-frame. Its high half is the number of harmonic
 ///    onsets that fall inside the frame.
 /// 3. If the previous frame was voiced, that many harmonics are laid down with
-///    [`synth_harmonic_bank`] (`0x10319330`) from the *previous* state, and the
+///    [`synth_harmonic_bank`] from the *previous* state, and the
 ///    result is faded **out** into `acc` by [`ramp_mix`].
 /// 4. The scratch is cleared and the current frame's spectrum built:
-///    [`build_voiced_spectrum`] (`0x10319140`) with tag 2 (and a starting
+///    [`build_voiced_spectrum`] with tag 2 (and a starting
 ///    harmonic taken from the Q15 ratio `kmin_freq / w0`) for the leading partial
 ///    harmonic, then, if the current frame is voiced, again with tags `0..1`
 ///    for the full bank. The phase state is advanced either by halving it —
 ///    when `refine_pitch` reported the "pitch halved" flag — or by
-///    [`pitch_advance`] (`0x10319570`).
+///    [`pitch_advance`].
 /// 5. [`mac_ramp`] fades that **in** to `acc`, the scratch's second half
 ///    becomes the new overlap state, and the leftover fractional harmonic
 ///    position is recomputed by [`sub_norm`] — or zeroed when neither frame was
@@ -60,6 +61,8 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 ///
 /// Domain: `n` in `1..=84`; `cur[6]` and `prev[6]` non-zero (both
 /// [`ratio_q15`] and [`pitch_advance`] divide by them unguarded).
+///
+/// Reference routine: `0x10318b00`.
 pub(crate) fn synthesise_voiced_subframe(
     acc: &mut [i32],
     n: i16,
@@ -259,12 +262,14 @@ pub(crate) fn synthesise_voiced_subframe(
     state[0xaa] = m;
 }
 
-/// `0x103193d0` — pitch/energy candidate refinement.
+/// Pitch/energy candidate refinement.
 ///
 /// Depending on the voicing flags `prev_voiced`/`cur_voiced`, picks between two pitch estimates
 /// `w0_prev`/`w0_cur` (or a doubled/halved variant, flagging the choice in the three
 /// output words), forms an energy term, adds the bias `phase`, and returns it
 /// block-normalised. `out_w0` receives the chosen pitch; `out_delta/4/5` the flags.
+///
+/// Reference routine: `0x103193d0`.
 #[inline(never)]
 fn refine_pitch(
     phase: i32,
@@ -340,12 +345,12 @@ fn refine_pitch(
 
     let diff = acc.wrapping_sub(0xf);
     let s4 = diff as i16;
-    // The original masks the count out of `diff`'s low byte; that agrees with
+    // The reference masks the count out of `diff`'s low byte; that agrees with
     // `s4` modulo 32, so this is just the library's signed shift.
     shift32(adv, s4)
 }
 
-/// `0x10319570` — advance the interpolated pitch state by one half-frame.
+/// Advance the interpolated pitch state by one half-frame.
 ///
 /// The state holds a 32-bit phase/period accumulator at word 0xa8. It is
 /// doubled; while its high half is still positive one unit (`0x10000`) is
@@ -357,6 +362,8 @@ fn refine_pitch(
 /// the pair is a magnitude and a phase, which is why only one of them clamps.
 ///
 /// Domain: `w != 0` whenever the divide is reached.
+///
+/// Reference routine: `0x10319570`.
 fn pitch_advance(
     out: &mut i32,
     io: &mut i32,
@@ -393,7 +400,7 @@ fn pitch_advance(
     *io = read_i32(st, 0xa8).wrapping_add((io0.wrapping_sub(prev)).wrapping_mul(2));
 }
 
-/// `0x10319a80` — accumulate a linearly-faded copy of `src` into `dst`.
+/// Accumulate a linearly-faded copy of `src` into `dst`.
 ///
 /// Each sample is `src[i] * (1 - g)` where `g` is the Q15 high half of a phase
 /// accumulator that advances by `step * 2^step_exp` every sample; the product
@@ -401,6 +408,8 @@ fn pitch_advance(
 /// `dst[i]` with 32-bit saturation. The accumulator itself saturates too, so
 /// once the ramp reaches full scale it stays there. This is the overlap-add
 /// cross-fade between the previous and current synthesis frame.
+///
+/// Reference routine: `0x10319a80`.
 fn ramp_mix(dst: &mut [i32], src: &[i32], step: i16, step_exp: i16, n: i16) {
     if n <= 0 {
         return;
@@ -420,13 +429,15 @@ fn ramp_mix(dst: &mut [i32], src: &[i32], step: i16, step_exp: i16, n: i16) {
     }
 }
 
-/// `0x10319b80` — accumulate a Q31 sequence scaled by a linearly ramping gain.
+/// Accumulate a Q31 sequence scaled by a linearly ramping gain.
 ///
 /// `dst[i] += src[i] * gain`, saturating, where `gain` is the high half of a
 /// phase accumulator that starts at zero and advances by `step << 16` shifted
 /// by `shift` (also saturating). The multiply is the usual 32x16 split:
 /// `(lo * g) >> 15` plus `hi * g * 2`. This is how one sinusoid is added into
 /// the synthesis buffer with an amplitude that tracks across the frame.
+///
+/// Reference routine: `0x10319b80`.
 fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
     if n <= 0 {
         return;
@@ -443,7 +454,7 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
     }
 }
 
-/// `0x10319140` — build the voiced half of the synthesis spectrum and inverse
+/// Build the voiced half of the synthesis spectrum and inverse
 /// transform it.
 ///
 /// This is the sparse-spectrum construction of SPEC §7.1. Harmonics `k` in
@@ -457,22 +468,22 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
 /// * the phase is `((w0·(k+1) + 0x20) + phase_resid[k]) << 10` — the
 ///   fundamental times the harmonic number plus the cached per-lag residual,
 ///   both left-shifted by 10 as SPEC §7.1 describes;
-/// * that goes through [`frac_at_exp`] (`0x1030b230`, exponent 6) to keep only
-///   the fractional turn, then `<< 10` and [`shift_trunc_mag16`] (`0x1030b3d0`,
+/// * that goes through [`frac_at_exp`] (exponent 6) to keep only
+///   the fractional turn, then `<< 10` and [`shift_trunc_mag16`] ([`shift_trunc_mag16`],
 ///   exponent 15), and the top nine bits index the 512-entry cosine table;
 /// * the imaginary index is the same one **minus 0x80**, formed as
 ///   `high16((i << 16) − 0x7f0001)`, i.e. a quarter period — sine and cosine
-///   share one table (SPEC §4.1);
+///   share one table;
 /// * both are multiplied by the harmonic's magnitude (`c·m·2`) and shifted by
 ///   `−e`, where `e` is the block exponent of the largest tagged magnitude
-///   ([`norm_exp_max_tagged`], `0x10319f80`).
+///   ([`norm_exp_max_tagged`]).
 ///
 /// The spectrum exponent handed to [`inverse_real_fft`] is
 /// `exp_in + 0x17 + e` with `e` **zero-extended** from 16 bits (`movzx eax,ax`
 /// — `e` is negative when anything matched, so this is a 65536 offset, not a
 /// no-op). It is not observable: `*exp_out` keeps only the low half and
 /// `fft_merge_stage` truncates its exponent to 16 bits too. Reproduced anyway,
-/// since the same idiom is load-bearing elsewhere (SPEC §4.3). If no harmonic
+/// since the same idiom is load-bearing elsewhere. If no harmonic
 /// matched, the transform is skipped entirely and the exponent is set to the
 /// −32 "silence" sentinel. Finally `spec[0x100]` is set to `spec[0]` — the
 /// wrap-around sample the overlap-add stage reads.
@@ -481,6 +492,8 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
 ///
 /// Domain: `spec` is 0x101 words; `0 <= kmin`, `kmax <= 127` so the last pair
 /// fits, and `freq`/`tags`/`mags` are at least `kmax` long.
+///
+/// Reference routine: `0x10319140`.
 fn build_voiced_spectrum(
     spec: &mut [i16],
     exp_out: &mut i16,
@@ -545,13 +558,13 @@ fn build_voiced_spectrum(
     cnt
 }
 
-/// `0x10319330` — lay a whole bank of voiced harmonics into the synthesis
+/// Lay a whole bank of voiced harmonics into the synthesis
 /// buffer.
 ///
-/// [`solve_quad_ramp`] (`0x10319760`) first solves the harmonic-position
+/// [`solve_quad_ramp`] first solves the harmonic-position
 /// quadratic for all `count` harmonics, producing a block-floating
 /// (mantissa, exponent) pair per harmonic; each pair is then handed to
-/// [`synth_harmonic_span`] (`0x10319c80`), which writes that harmonic's
+/// [`synth_harmonic_span`], which writes that harmonic's
 /// raised-cosine span into `dst` at the shared phase increment `step`, window
 /// `table` and block exponent `exp`. The last harmonic's position is returned
 /// through `last_pos` / `last_exp` so the caller can continue the ramp into the
@@ -561,6 +574,8 @@ fn build_voiced_spectrum(
 /// and the trailing read of element `count - 1` happens unconditionally, so a
 /// non-positive `count` reads off the front of the frame. `a` and `c` must be
 /// non-zero and `step` non-zero (both callees divide unguarded).
+///
+/// Reference routine: `0x10319330`.
 fn synth_harmonic_bank(
     dst: &mut [i32],
     last_pos: &mut i16,
@@ -590,7 +605,7 @@ fn synth_harmonic_bank(
     *last_exp = pexp[last];
 }
 
-/// `0x10319760` — solve `y·(2·ac + k·y) = m` for each of `count` harmonics.
+/// Solve `y·(2·ac + k·y) = m` for each of `count` harmonics.
 ///
 /// For harmonic `i` the driving term is `m = (i·2^16 - x0)·c`, and the answer is
 /// written in block-floating form as
@@ -604,6 +619,8 @@ fn synth_harmonic_bank(
 ///
 /// Domain: the denominator `ac + sqrt(...)` must be non-zero, which in practice
 /// means `a` and `c` non-zero; a zero denominator faults in the divide.
+///
+/// Reference routine: `0x10319760`.
 fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c: i16, count: u16) {
     if (count as i16) <= 0 {
         return;
@@ -676,7 +693,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
     }
 }
 
-/// `0x10319c80` — lay one harmonic down across the synthesis buffer with a
+/// Lay one harmonic down across the synthesis buffer with a
 /// raised-cosine rise, a flat body and a matching fall.
 ///
 /// `(pos, pos_exp)` is the harmonic's block-floating start position and `step`
@@ -700,6 +717,8 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
 ///
 /// Domain: `step` non-zero (the reciprocal divide faults); the integer start
 /// must land inside `dst`.
+///
+/// Reference routine: `0x10319c80`.
 fn synth_harmonic_span(
     dst: &mut [i32],
     pos: i16,
@@ -804,7 +823,7 @@ fn synth_harmonic_span(
     );
 }
 
-/// `0x10319e30` — accumulate one harmonic's contribution into the synthesis
+/// Accumulate one harmonic's contribution into the synthesis
 /// buffer.
 ///
 /// A 32-bit phase accumulator advances by `step << 5` (the decompilation's
@@ -821,6 +840,8 @@ fn synth_harmonic_span(
 /// into `dst` from index `*cursor`, which is advanced by `n`. Note the
 /// saturation limit takes its sign from the *addend*, not from the running
 /// sum: `0x7fffffff + (v < 0)`.
+///
+/// Reference routine: `0x10319e30`.
 fn synth_harmonic(
     phase: &mut i32,
     table: &[i16],

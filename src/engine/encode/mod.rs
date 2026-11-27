@@ -28,9 +28,9 @@ use crate::engine::fixed::{high16, write_i32};
 use crate::engine::params::gain_for_rate;
 use crate::engine::vector::fill16;
 
-/// `0x10309ea0` — `enc_init(state, mode, reset)`: the encoder's power-on state.
+/// `enc_init(state, mode, reset)`: the encoder's power-on state.
 ///
-/// The mirror of `dec_init` (`0x10309cd0`). `reset` guards everything except
+/// The mirror of `dec_init`. `reset` guards everything except
 /// the final call: with `reset == 0` only the bit allocation and AGC
 /// configuration are (re)installed, so the analysis history is preserved and
 /// the codec can be switched between AMBE and IMBE mid-stream. `mode` is the
@@ -66,12 +66,14 @@ use crate::engine::vector::fill16;
 /// `300` (`0xa0a`). `300` recurs at `0x986` and `0x984+2`, and `20000` at
 /// `0xa74`; these are the level-tracker's decay limits.
 ///
-/// `0x1030cdb0` ([`frame_size_class`]) is called with `0x20` and
+/// [`frame_size_class`] ([`frame_size_class`]) is called with `0x20` and
 /// its result **discarded** — `eax` is reloaded with `0x20` on the next
 /// instruction. It is a pure function, so the call is dead and is not
 /// reproduced here.
 ///
 /// `state` must be at least `0xb80` words (`0x1700` bytes).
+///
+/// Reference routine: `0x10309ea0`.
 pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
     if reset != 0 {
         fill16(st, 0, 0xb70);
@@ -131,24 +133,28 @@ pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
     init_bit_alloc_and_agc(mode, alloc, &mut lo[0x55e..]);
 }
 
-/// `0x1030da60` — install the default adaptive-gain parameter set at
+/// Install the default adaptive-gain parameter set at
 /// `state + 0x16a2`.
 ///
-/// A thin wrapper over `0x1030daa0`, which stores eleven 16-bit
+/// A thin wrapper over [`set_agc_params`], which stores eleven 16-bit
 /// parameters: the first is duplicated into two slots, five of them are scaled
 /// by 256 on the way in, and four are stored raw. The constants supplied here
 /// are `-40, 0x4000, 0xccc, 0x333, 0xa3, 10, 0x19`.
 ///
 /// `st` is the state block viewed as `i16`; the parameters land at word indices
 /// `0xb51 ..= 0xb5b`.
+///
+/// Reference routine: `0x1030da60`.
 fn set_agc_defaults(st: &mut [i16], a: i16, b: i16, c: i16) {
     set_agc_params(st, a, b, c, -0x28, 0x4000, 0xccc, 0x333, 0xa3, 10, 0x19);
 }
 
-/// `0x1030daa0` — the eleven-parameter store behind [`set_agc_defaults`].
+/// The eleven-parameter store behind [`set_agc_defaults`].
 ///
 /// Reproduced privately here rather than shared: it is a leaf of the AGC
 /// initialization path and has no other caller in scope.
+///
+/// Reference routine: `0x1030daa0`.
 fn set_agc_params(
     st: &mut [i16],
     level: i16,
@@ -191,11 +197,11 @@ const F_AGC_BIAS: u32 = 0x2000;
 ///
 /// It is a full 32-bit `imul` of the sign-extended `i16` follower output
 /// followed by an arithmetic `>> 16`; the product can exceed `i32` for a
-/// follower output near `0x7fff`, and the original wraps rather than
+/// follower output near `0x7fff`, and the reference wraps rather than
 /// saturating, so the multiply is `wrapping_mul`.
 const GAIN_SCALE: i32 = 0x1542c;
 
-/// `0x1030a0f0` — encode one 10 ms half-frame.
+/// Encode one 10 ms half-frame.
 ///
 /// Runs the analysis front end unconditionally, then — on odd half-frames only
 /// — the AGC level follower and the frame tail, which is what emits the
@@ -204,7 +210,7 @@ const GAIN_SCALE: i32 = 0x1542c;
 /// [`frame_tail`] reports them.
 ///
 /// `blk0`/`blk1` are the frame tail's two 136-byte parameter blocks. In the
-/// original they are *raw stack* inside `0x1030ff60`; for a speech frame every
+/// original they are *raw stack* inside [`frame_tail`]; for a speech frame every
 /// word anything reads is written before it is read, but the background-level
 /// and signalling-tone classes promote a handful of never-written words
 /// straight into the retained parameter block. They are arguments here for the
@@ -216,6 +222,8 @@ const GAIN_SCALE: i32 = 0x1542c;
 /// [`enc_init`]; `pcm` at least `clamp(nsamp)` words; `bits` at
 /// least the payload width of the configured mode; `blk0`/`blk1` at least
 /// `0x44` words.
+///
+/// Reference routine: `0x1030a0f0`.
 pub(crate) fn enc_frame(
     bits: &mut [i16],
     rate: i16,
@@ -235,9 +243,9 @@ pub(crate) fn enc_frame(
     //    `cmp ax,cx / cmovl` — both compares are 16-bit *signed*, so a
     //    negative request lands on the floor rather than the ceiling.
     //
-    //    The original works in `eax` and only the in-range path preserves the
+    //    The reference works in `eax` and only the in-range path preserves the
     //    caller's high half; the callee reads 16 bits, so an `i16` is exact.
-    // Spelled out rather than `clamp`: the original tests the ceiling first
+    // Spelled out rather than `clamp`: the reference tests the ceiling first
     // and the floor second, and only the second is a `cmov`.
     #[allow(clippy::manual_clamp)]
     let nsamp = if nsamp > NSAMP_MAX {
@@ -273,7 +281,7 @@ pub(crate) fn enc_frame(
     frame_tail(st, bits, rate, flags, gain, blk0, blk1, tbl)
 }
 
-/// `0x1030db40` — one step of the adaptive noise/level follower, returning the
+/// One step of the adaptive noise/level follower, returning the
 /// suppression gain for the frame.
 ///
 /// `p` is an 11-word tuning block: `p[0]` the tracked level, `p[4]` its floor,
@@ -289,6 +297,8 @@ pub(crate) fn enc_frame(
 /// of the reference.
 ///
 /// Domain: `p[10] != 0` — the knee divide faults on a zero width.
+///
+/// Reference routine: `0x1030db40`.
 fn level_follow_gain(st: &[i16], ctrl: &[i16], p: &mut [i16]) -> i16 {
     let lim = p[9];
     let meas = (st[0x25] as i32) << 16;

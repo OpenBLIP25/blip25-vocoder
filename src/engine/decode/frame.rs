@@ -1,5 +1,6 @@
 //! Frame disposition: decode the payload, or decide what to synthesise
 //! instead when it cannot be used (repeat, fade, mute, signalling tone).
+
 use crate::engine::decode::state::{
     CTRL_WORDS, PREV_FRAME_COUNTER, S_ALLOC, S_CLEARED, S_CTRL, S_CTRL_FLAGS, S_GIVEUP_PARAMS,
     S_HISTORY, S_HOLD_PARAMS, S_PREV_PARAMS, S_SHAPE_EXP, S_SHAPE_MANT, S_TONE_LEVEL, S_TONE_RATE,
@@ -63,13 +64,13 @@ pub(crate) struct FrameTables<'a> {
     pub blob: &'a [i16],
 }
 
-/// `0x1030d5d0` — decode one 20 ms frame's parameters and decide what the
+/// Decode one 20 ms frame's parameters and decide what the
 /// frame *is*.
 ///
 /// This is the decoder's frame sequencer. `dec_synth` calls it once per frame,
 /// on `half = 0`, with `cur` the fresh 68-byte parameter block and `synth` the
 /// block at `state + 1000` that both half-frames are synthesised from
-/// (SPEC §7.1). Everything else it needs — the previous frame, the control
+///. Everything else it needs — the previous frame, the control
 /// block, the allocation vector, the level estimate and the tone tracker —
 /// lives at fixed offsets in `state`, listed above.
 ///
@@ -115,7 +116,7 @@ pub(crate) struct FrameTables<'a> {
 ///
 /// Coverage notes — every line is bit-exact against the reference, but four
 /// details are transcribed rather than *distinguished* by any input, and two
-/// of them are dead code in the original:
+/// of them are dead code in the reference:
 ///
 /// * **`hard_fail` is unreachable.** [`decode_frame`] returns only 0 or 4 on
 ///   every path of both codecs, so bit 3 of its status is never set and the
@@ -142,8 +143,10 @@ pub(crate) struct FrameTables<'a> {
 ///   `0x80..=0xa3`, which the tracker cannot produce.
 ///
 /// `state` must be at least `0x3f4` words (`0x7e8` bytes). `flags` is the
-/// 16-bit value the caller pushes — the original reads the argument slot as a
+/// 16-bit value the caller pushes — the reference reads the argument slot as a
 /// word and reuses the same slot for the return value.
+///
+/// Reference routine: `0x1030d5d0`.
 pub(crate) fn decode_frame_params(
     bits: &mut [i16],
     rate: i16,
@@ -195,7 +198,7 @@ pub(crate) fn decode_frame_params(
         }
     }
 
-    // 3. signalling sequence. The original zero-extends `cur[1]` into a
+    // 3. signalling sequence. The reference zero-extends `cur[1]` into a
     // 32-bit stack slot and passes its address; the tracker writes only the
     // low word back, so the value stays zero-extended.
     let mut sym = cur[1];
@@ -291,7 +294,7 @@ fn bump_frame_counter(state: &mut [i16]) {
     }
 }
 
-/// `0x1030b870` — decode one frame's payload with whichever codec this stream
+/// Decode one frame's payload with whichever codec this stream
 /// is configured for.
 ///
 /// The whole body is one branch on **`alloc[0]`**, word 0 of the 13-word
@@ -299,8 +302,8 @@ fn bump_frame_counter(state: &mut [i16]) {
 ///
 /// | `alloc[0]` | codec | decoder |
 /// |---|---|---|
-/// | 0 | IMBE, 88 payload bits | [`decode_frame_imbe`] (`0x1030bfd0`) |
-/// | non-zero | AMBE half rate, 49 payload bits | [`decode_frame_ambe`] (`0x1030ba70`) |
+/// | 0 | IMBE, 88 payload bits | [`decode_frame_imbe`] |
+/// | non-zero | AMBE half rate, 49 payload bits | [`decode_frame_ambe`] |
 ///
 /// That word is not an incidental flag: [`imbe_bit_alloc`]
 /// writes `0` into it and [`ambe_bit_alloc`] writes `1`, so the
@@ -316,7 +319,7 @@ fn bump_frame_counter(state: &mut [i16]) {
 ///
 /// Two further arguments the caller passes are dead in *both* directions: the
 /// second and fourth are the literal `0x44` byte size of the `cur` and `synth`
-/// blocks (see [`PARAM_BLOCK_BYTES`]), pushed by `0x1030d5d0` and never
+/// blocks (see [`PARAM_BLOCK_BYTES`]), pushed by [`decode_frame_params`] and never
 /// forwarded. They are omitted here rather than modelled as ignored parameters;
 /// the differential test passes garbage in those slots to show the omission is
 /// sound.
@@ -327,9 +330,9 @@ fn bump_frame_counter(state: &mut [i16]) {
 /// derives it as `flags & 0x80`.
 ///
 /// **`allow_high` is dead through this path**, and the port keeps it only
-/// because the original passes it. Its one consumer is the `w0 > 0x6bca` clamp
+/// because the reference passes it. Its one consumer is the `w0 > 0x6bca` clamp
 /// in [`fundamental_from_log2`], and the AMBE lag field is
-/// `b1 = 7` bits in every sub-mode (SPEC §3.1): the largest fundamental 128
+/// `b1 = 7` bits in every sub-mode: the largest fundamental 128
 /// lags can produce is `0x6657`, below the clamp. `selector_allow_high_is_dead`
 /// proves both halves of that — the arithmetic over the whole lag domain, and
 /// bit-exact agreement of real frames decoded under both values of the flag.
@@ -338,6 +341,8 @@ fn bump_frame_counter(state: &mut [i16]) {
 ///
 /// Returns the chosen decoder's status verbatim, zero-extended from 16 bits:
 /// 0 on success, 4 for a rejected frame, or the tone decoder's own status.
+///
+/// Reference routine: `0x1030b870`.
 fn decode_frame(
     cur: &mut [i16],
     synth: &mut [i16],

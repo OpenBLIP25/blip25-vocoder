@@ -1,5 +1,6 @@
 //! Frame-level trackers: background level, noise floor, and the sixteen-band
 //! voicing / noise tracker that drives frame classification.
+
 use crate::engine::bfp::{add_norm, compare_scaled, div32_half, div_norm, norm_sum64, sub_norm};
 use crate::engine::fixed::{
     high16, norm_bsr, norm_bsr_or_zero, norm_scan, norm_scan_or_zero, popcount_bits, read_i32,
@@ -8,7 +9,7 @@ use crate::engine::fixed::{
 use crate::engine::math::{log2_q, pow2_scaled};
 use crate::engine::vector::copy16;
 
-/// `0x1031d810` — advance the encoder's frame-level trackers by one frame.
+/// Advance the encoder's frame-level trackers by one frame.
 ///
 /// This is the hub that owns the encoder's slow state: the background-noise
 /// estimate, the speech level, the voicing history and the frame counter. It
@@ -21,7 +22,7 @@ use crate::engine::vector::copy16;
 ///    frame older, oldest first. The five words ending at `state[0x80]` and the
 ///    three at `state[0x99..=0x9b]` are shifted the same way — a five-frame and
 ///    a three-frame scalar history.
-/// 2. **Frame energy.** [`log_mean_energy`] (`0x1031e8c0`) reduces the sixteen
+/// 2. **Frame energy.** [`log_mean_energy`] reduces the sixteen
 ///    band energies to one log level, stored at `state[0x25]` (byte `0x4a`).
 /// 3. **Gain schedule.** When the long-term level `state[0x24]` is below
 ///    `-0x1400` the tracker is in a quiet passage and the gain handed to the
@@ -33,15 +34,15 @@ use crate::engine::vector::copy16;
 ///    `pow2_scaled` returns Q15 one and `hi16(0x8000 · 0x8b34)` is `0x459a`.
 ///    The schedule is continuous and `0x459a` is not an independent constant —
 ///    it is `0x8b34` (0.5437) evaluated at unity gain.
-/// 4. **Band tracker.** [`band_voicing_tracker`] (`0x1031e1d0`) does the actual
+/// 4. **Band tracker.** [`band_voicing_tracker`] does the actual
 ///    per-band work and returns the frame's level estimate, with a scaled noise
 ///    peak through its out-parameter.
-/// 5. **Level smoothing and classification.** [`smooth_level`] (`0x1031ea20`)
+/// 5. **Level smoothing and classification.** [`smooth_level`]
 ///    updates the attack/release pair from the tracker's level; the larger of
 ///    the level and the noise peak then goes through [`level_penalty`]
-///    (`0x1031e080`), whose return value is this frame's classification bit.
+///    ([`level_penalty`]), whose return value is this frame's classification bit.
 ///    A zero bit — the frame counts as background — also runs
-///    [`update_smoothed_level`] (`0x1031ebf0`).
+///    [`update_smoothed_level`].
 /// 6. **Bookkeeping.** The startup counter at `state[0x9c]` saturates at 8 (the
 ///    band tracker uses `< 8` to mean "still initialising"), and the
 ///    classification bit is shifted into the history word `state[0x22]`.
@@ -50,9 +51,11 @@ use crate::engine::vector::copy16;
 /// is the divisor that turns their sum into a mean and doubles as the band
 /// tracker's fundamental term, so it must be neither `0` nor `-1`.
 ///
-/// The original passes the address of its own `state` argument as the band
+/// The reference passes the address of its own `state` argument as the band
 /// tracker's out-parameter and then reads the low half back as the noise peak;
 /// per SPEC §4.2 that is a reused stack slot, modelled here as a local.
+///
+/// Reference routine: `0x1031d810`.
 pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den: i16) {
     // 1. age the histories
     for k in 0..5usize {
@@ -104,7 +107,7 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
     state[0x22] = state[0x22].wrapping_mul(2) | (pen as i16);
 }
 
-/// `0x1031ea20` — attack/release smoother for the level tracker at state words
+/// Attack/release smoother for the level tracker at state words
 /// `0x24` (smoothed, byte `0x48`) and `0x25` (instantaneous, byte `0x4a`).
 ///
 /// Three coefficient pairs are selected by how loud the frame is and whether
@@ -129,6 +132,8 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
 ///
 /// The two terms are combined by [`add_norm`] and the result is rescaled back
 /// to Q15 by the exponent it reports.
+///
+/// Reference routine: `0x1031ea20`.
 fn smooth_level(state: &mut [i16], level: i16) {
     let cur = state[0x25];
     let prev = state[0x24];
@@ -176,7 +181,7 @@ fn smooth_level(state: &mut [i16], level: i16) {
     state[0x24] = (shift32((r as i32) << 16, e.wrapping_sub(7)) >> 16) as i16;
 }
 
-/// `0x1031ebf0` — one step of the two-pole level smoother held at `state+0x50`.
+/// One step of the two-pole level smoother held at `state+0x50`.
 ///
 /// `new = 0.8 · state[0x4a] · 2^4 + 0.9 · state[0x50] · 2^7`, computed in block
 /// floating point (`0xcccc` and `0xe666` are *unsigned* Q16 0.8 and 0.9) and
@@ -184,6 +189,8 @@ fn smooth_level(state: &mut [i16], level: i16) {
 ///
 /// `st` is the state block viewed as `i16`, so the two words are `st[0x25]` and
 /// `st[0x28]`.
+///
+/// Reference routine: `0x1031ebf0`.
 fn update_smoothed_level(st: &mut [i16]) {
     let a = (st[0x25] as i32).wrapping_mul(0xcccc);
     let na = norm_bsr_or_zero(a) as u16 as u32;
@@ -208,7 +215,7 @@ fn update_smoothed_level(st: &mut [i16]) {
     };
 }
 
-/// `0x1031e080` — apply the frame-classification penalty to a level word.
+/// Apply the frame-classification penalty to a level word.
 ///
 /// Reads the tracker's recent-peak history — `state[0x24]`/`state[0x25]` (a
 /// long- and a short-term level), the flag word `state[0x22]`, the hangover
@@ -218,11 +225,13 @@ fn update_smoothed_level(st: &mut [i16]) {
 /// *difference* `(state[0x25] - state[0x24]) << 16`, breaking at −0x14000000,
 /// −0x1e000000, −0x28000000 and −0x32000000, with slopes `0xccca`, `-0xcccc/2`
 /// and `0x33328`; the deepest segment additionally requires at least two set
-/// bits in the low 18 of the flag word (`popcount_bits`, `0x1031d640`).
+/// bits in the low 18 of the flag word (`popcount_bits`, [`popcount_bits`]).
 ///
 /// Nothing happens at all unless the hangover count (as `state[0x26] << 8`)
 /// exceeds −0x5a00 and is at least `state[0x25]`. Returns 1 if the resulting
 /// level is strictly positive, 0 otherwise.
+///
+/// Reference routine: `0x1031e080`.
 fn level_penalty(state: &[i16], level: &mut i16) -> i32 {
     let s48 = state[0x24] as i32;
     let s4a = state[0x25];
@@ -263,7 +272,7 @@ fn level_penalty(state: &[i16], level: &mut i16) -> i32 {
     }
 }
 
-/// `0x1031e8c0` — log of a 16-block mean energy, as a biased Q0 value.
+/// Log of a 16-block mean energy, as a biased Q0 value.
 ///
 /// The block is summed in 64 bits with `-v[0]/2` pre-loaded (so `v[0]` ends up
 /// weighted 0.5 while the other fifteen count fully), normalised, divided by
@@ -278,6 +287,8 @@ fn level_penalty(state: &[i16], level: &mut i16) -> i32 {
 ///
 /// Domain: `den` must be neither `0` nor `-1` — both normalise to a zero
 /// divisor mantissa and fault.
+///
+/// Reference routine: `0x1031e8c0`.
 fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
     let x0 = v[0];
     let neg = if x0 as u32 == 0x8000_0000 {
@@ -320,7 +331,7 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
     t.wrapping_add(0x4ba_7000) >> 16
 }
 
-/// `0x1031e1d0` — the encoder's sixteen-band voicing / noise tracker.
+/// The encoder's sixteen-band voicing / noise tracker.
 ///
 /// This is the per-frame update that turns the sixteen sub-band energies into
 /// the voicing decision inputs, the background-noise estimate and the frame
@@ -363,6 +374,8 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
 ///
 /// Domain: the divides inside want non-degenerate inputs — a zero `f0` or a
 /// zero smoothing denominator faults in [`div_norm`].
+///
+/// Reference routine: `0x1031e1d0`.
 fn band_voicing_tracker(
     state: &mut [i16],
     new: &[i32],
@@ -625,7 +638,7 @@ fn band_voicing_tracker(
     (r >> 16) as u16
 }
 
-/// `0x1031dbc0` — fold a new observation into a block-floating-point running
+/// Fold a new observation into a block-floating-point running
 /// mean and reset the confidence pair that goes with it.
 ///
 /// `*val`/`*exp` is the accumulator. The new term `(*val · k)` is normalised
@@ -636,6 +649,8 @@ fn band_voicing_tracker(
 ///
 /// The return value is `passthru` in `ax`; the top half of `eax` is a leftover
 /// pointer, so only the low 16 bits are meaningful.
+///
+/// Reference routine: `0x1031dbc0`.
 fn update_pitch_track(
     val: &mut i16,
     exp: &mut u16,
@@ -677,7 +692,7 @@ fn update_pitch_track(
     passthru
 }
 
-/// `0x1031dcb0` — leaky blend of a level towards a new observation.
+/// Leaky blend of a level towards a new observation.
 ///
 /// Normally `new = 0.8·x·2^(x_exp-3) + 0.9·old`, i.e. the observation is
 /// attenuated by a further factor of 8 relative to the retained level. If the
@@ -688,6 +703,8 @@ fn update_pitch_track(
 /// `0x6666`, `0x7333` and `0x4000` are Q15 0.8, 0.9 and 0.5. The two scratch
 /// outputs are unconditionally set to `0x7fff` and `5`. The return value is
 /// argument 7 passed straight through (only `ax` is meaningful).
+///
+/// Reference routine: `0x1031dcb0`.
 fn blend_toward(
     val: &mut i16,
     exp: &mut u16,
@@ -730,7 +747,7 @@ fn blend_toward(
     ret
 }
 
-/// `0x1031d3f0` — `log2` of a scaled product, in block floating point.
+/// `log2` of a scaled product, in block floating point.
 ///
 /// Forms `a·b` (Q15×Q15, doubled), normalises it into `(*mant, *exp)` with
 /// `*exp = a_exp - norm + tail`, adds the term `(0x20 - n)·2^25 @ 2^-30` — a
@@ -740,6 +757,8 @@ fn blend_toward(
 ///
 /// A sum that cancels to zero returns `0xffff8000` (i.e. −1.0 in Q15, sign
 /// extended) with `*exp2 = 15`.
+///
+/// Reference routine: `0x1031d3f0`.
 fn log_scaled_product(
     mant: &mut i16,
     exp: &mut i16,
@@ -778,7 +797,7 @@ fn log_scaled_product(
     high16(((l as u32) << (sl as u32 & 0x1f)) as i32) as u16 as u32
 }
 
-/// `0x1031d4f0` — derive the 16-band spectral gain envelope.
+/// Derive the 16-band spectral gain envelope.
 ///
 /// Two passes over the 16 `(mantissa, exponent)` band energies. The first
 /// accumulates them in 64 bits at a common Q, keeping bits 20.. of the sum as
@@ -790,6 +809,8 @@ fn log_scaled_product(
 /// `neg`, so the shape is `ramp - level`, not `ramp + level`. Finally the
 /// whole envelope is normalised so the 16 values sum to a constant, by scaling
 /// with `0x3ffffff / (sum >> 4) / 2`.
+///
+/// Reference routine: `0x1031d4f0`.
 fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
     let mut acc: i64 = 0;
     for i in 0..16usize {
@@ -825,7 +846,7 @@ fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
     }
 }
 
-/// `0x1031dde0` — update the running / peak level pair of the noise tracker.
+/// Update the running / peak level pair of the noise tracker.
 ///
 /// With `d_m == 0` the call is the frame boundary: the running level in
 /// `(cur_m, cur_e)` is promoted to the peak in `(max_m, max_e)` if it is
@@ -844,6 +865,8 @@ fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
 ///
 /// Domain: the smoothing denominator must be non-zero, i.e.
 /// `add_norm(c_m, c_e, …) != 0`.
+///
+/// Reference routine: `0x1031dde0`.
 fn noise_track_update(
     a_m: &mut i16,
     a_e: &mut i16,
@@ -954,16 +977,18 @@ fn noise_track_update(
     *cur_e = saved_e;
 }
 
-/// `0x1031d970` — accumulate one band's weighted voicing error.
+/// Accumulate one band's weighted voicing error.
 ///
 /// `|a - b|` is formed as a block-floating value by running `sub_norm`
-/// (`0x1030b490`) both ways round and keeping whichever difference came out
+/// ([`sub_norm`]) both ways round and keeping whichever difference came out
 /// non-negative; that difference is reported through `out_m`/`out_e`
 /// (`out_*` always carry the `a - b` direction, not the chosen one). For the
 /// first six bands (`idx < 6`) the magnitude is multiplied by the band weight
 /// `w`, renormalised, and added into the running error accumulator
 /// `(acc_m, acc_e)` while `w` itself is added into `(wsum_m, wsum_e)` — so the
 /// caller ends up with a weighted mean.
+///
+/// Reference routine: `0x1031d970`.
 fn accumulate_weighted_diff(
     acc_m: &mut i16,
     acc_e: &mut i16,
@@ -1000,7 +1025,7 @@ fn accumulate_weighted_diff(
     }
 }
 
-/// `0x1031da80` — attack/decay tracker for a block-floating-point level.
+/// Attack/decay tracker for a block-floating-point level.
 ///
 /// `(*mant, *exp)` is the tracked level and `new@new_exp` the frame's value.
 /// Three regimes:
@@ -1013,6 +1038,8 @@ fn accumulate_weighted_diff(
 ///
 /// `0xe666` and `0xcccc` are *unsigned* Q16 fractions (0.9, 0.8), not negative
 /// Q15 values. Returns `hold - 1`, the caller's hangover counter.
+///
+/// Reference routine: `0x1031da80`.
 fn track_level_ar(
     mant: &mut i16,
     exp: &mut i16,

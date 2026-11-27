@@ -1,14 +1,17 @@
 //! Vector kernels: fill, copy, scale, block-exponent measurement and
 //! alignment, simple statistics, and linear resampling.
+
 use crate::engine::bfp::{div32, div32_half, div_norm, dot_norm64, sqrt_norm};
 use crate::engine::fixed::{
     high16, norm_bsr_or_zero, norm_clz_or_zero, norm_scan, shift32, shl_sat, up16,
 };
 
-/// `0x1030b620` — fill `n` 16-bit words with `val`.
+/// Fill `n` 16-bit words with `val`.
 ///
-/// Returns the number of words written. The original returns a pointer one
+/// Returns the number of words written. The reference returns a pointer one
 /// past the end and treats `n` as signed: a non-positive count writes nothing.
+///
+/// Reference routine: `0x1030b620`.
 #[inline(never)]
 pub(crate) fn fill16(dst: &mut [i16], val: i16, n: i16) -> usize {
     if n <= 0 {
@@ -19,7 +22,7 @@ pub(crate) fn fill16(dst: &mut [i16], val: i16, n: i16) -> usize {
     n
 }
 
-/// `fill16` (`0x1030b620`) as the original uses it here: it returns `dst + n`
+/// `fill16` as the reference uses it here: it returns `dst + n`
 /// **words**, with `n` truncated to `i16` and sign-extended, whether or not it
 /// wrote anything. Callers in this batch walk a cursor with that return value,
 /// so the pointer arithmetic has to be reproduced even for `n <= 0`.
@@ -31,9 +34,11 @@ pub(crate) fn fill_at(buf: &mut [i16], base: isize, val: i16, n: i16) -> isize {
     base + n as isize
 }
 
-/// `0x1030b5e0` — copy `n` words. Returns the number copied (the original
+/// Copy `n` words. Returns the number copied (the reference
 /// returns `dst + n`, used to chain fills). `n` is signed: non-positive copies
 /// nothing.
+///
+/// Reference routine: `0x1030b5e0`.
 pub(crate) fn copy16(dst: &mut [i16], src: &[i16], n: i16) -> usize {
     if n <= 0 {
         return 0;
@@ -43,12 +48,14 @@ pub(crate) fn copy16(dst: &mut [i16], src: &[i16], n: i16) -> usize {
     n
 }
 
-/// `0x10312f30` — copy `n` words between two buffers in either direction.
+/// Copy `n` words between two buffers in either direction.
 ///
 /// `store == false` copies `src` into `dst`; `store == true` copies `dst` back
 /// out into `src`. One routine serves both the load and the save of a state
-/// vector. Returns the number of words moved (the original returns the `dst`
+/// vector. Returns the number of words moved (the reference returns the `dst`
 /// cursor).
+///
+/// Reference routine: `0x10312f30`.
 pub(crate) fn copy16_dir(dst: &mut [i16], src: &mut [i16], n: i16, store: bool) -> i16 {
     if n <= 0 {
         return 0;
@@ -66,7 +73,7 @@ pub(crate) fn copy16_dir(dst: &mut [i16], src: &mut [i16], n: i16, store: bool) 
 /// Snapshot a slice into caller-supplied stack storage and hand back a view of
 /// exactly the copied length.
 ///
-/// The original aliases `dst == src` wherever this appears — a renormalise or
+/// The reference aliases `dst == src` wherever this appears — a renormalise or
 /// a scale done in place — so the source has to be read from a copy. Every
 /// such buffer is bounded by the codec's fixed geometry (129 spectrum bins,
 /// 56 harmonics, a 383-word analysis ring), so the copy is a stack array.
@@ -85,10 +92,12 @@ pub(crate) fn snap32<'a>(buf: &'a mut [i32], src: &[i32]) -> &'a [i32] {
     &buf[..n]
 }
 
-/// `0x10311e00` — in-place saturating vector subtract, `a[i] -= b[i]`.
+/// In-place saturating vector subtract, `a[i] -= b[i]`.
 ///
 /// Difference is clamped to `[-0x7fff, 0x7fff]` (note the asymmetric negative
 /// limit). `n <= 0` is a no-op.
+///
+/// Reference routine: `0x10311e00`.
 pub(crate) fn vsub_sat(a: &mut [i16], b: &[i16], n: u16) {
     if (n as i16) > 0 {
         for i in 0..n as usize {
@@ -103,10 +112,12 @@ pub(crate) fn vsub_sat(a: &mut [i16], b: &[i16], n: u16) {
     }
 }
 
-/// `0x1030ff10` — `dst[i] = src[i] + val`, wrapping at 16 bits.
+/// `dst[i] = src[i] + val`, wrapping at 16 bits.
 ///
-/// A zero `val` is short-circuited to nothing at all — the original does not
+/// A zero `val` is short-circuited to nothing at all — the reference does not
 /// even copy — so `dst` keeps its previous contents in that case.
+///
+/// Reference routine: `0x1030ff10`.
 pub(crate) fn vec_add_scalar(dst: &mut [i16], src: &[i16], val: i16, n: u16) {
     if val != 0 && (n as i16) > 0 {
         for i in 0..n as usize {
@@ -115,13 +126,15 @@ pub(crate) fn vec_add_scalar(dst: &mut [i16], src: &[i16], val: i16, n: u16) {
     }
 }
 
-/// `0x10311e50` — `a[i] = a[i] + b[i] + k`, in Q17 headroom, clamped to the
+/// `a[i] = a[i] + b[i] + k`, in Q17 headroom, clamped to the
 /// log-magnitude range.
 ///
 /// Each term is taken to 32 bits and pre-scaled by 1/4 so the three-way sum
 /// cannot overflow, the sum is shifted back with saturation, and the result is
 /// clamped to `[-0x7800, 0x77ff]` — the same asymmetric envelope the rest of
 /// the log-magnitude path uses.
+///
+/// Reference routine: `0x10311e50`.
 pub(crate) fn vec_add3_clamp(a: &mut [i16], b: &[i16], n: u16, k: i16) {
     if (n as i16) <= 0 {
         return;
@@ -141,14 +154,16 @@ pub(crate) fn vec_add3_clamp(a: &mut [i16], b: &[i16], n: u16, k: i16) {
     }
 }
 
-/// `0x10317280` — `dst[i] = high16(src[i] * coef * 2)`, i.e. a Q15 scale of a
+/// `dst[i] = high16(src[i] * coef * 2)`, i.e. a Q15 scale of a
 /// vector.
 ///
 /// The doubling is the usual fractional-multiply correction (Q15 × Q15 → Q30,
 /// shifted up one to Q31). It wraps rather than saturates, so the single input
-/// pair (−32768, −32768) folds to 0. The original computes `src - dst` once and
+/// pair (−32768, −32768) folds to 0. The reference computes `src - dst` once and
 /// indexes both from the same cursor, so in-place use is supported; being
 /// element-wise, the Rust two-slice form is equivalent.
+///
+/// Reference routine: `0x10317280`.
 pub(crate) fn scale_vec(dst: &mut [i16], src: &[i16], n: i16, coef: i16) {
     if n > 0 {
         for i in 0..n as usize {
@@ -158,13 +173,15 @@ pub(crate) fn scale_vec(dst: &mut [i16], src: &[i16], n: i16, coef: i16) {
     }
 }
 
-/// `0x10317200` — scale a vector by a Q15 coefficient and requantise it to a
+/// Scale a vector by a Q15 coefficient and requantise it to a
 /// new block exponent in one pass.
 ///
 /// `dst[i] = shift(src[i] * coef * 2, exp_in - exp_out) >> 16`. Note the
 /// deep-right-shift case is `>> 31` of the *product* truncated to 16 bits, not
 /// `>> 31` then `>> 16`, so it yields 0 or −1 — the sign of the product rather
 /// than zero. As with [`scale_vec`], in-place use is supported.
+///
+/// Reference routine: `0x10317200`.
 #[inline(never)]
 pub(crate) fn scale_vec_shift(
     dst: &mut [i16],
@@ -187,14 +204,16 @@ pub(crate) fn scale_vec_shift(
     }
 }
 
-/// `0x10312400` — affine rescale of a vector: `v[i] = coef * v[i] + bias`.
+/// Affine rescale of a vector: `v[i] = coef * v[i] + bias`.
 ///
 /// `bias` is `-(2 * coef * (num / (n << 9)))`, i.e. the mean the caller wants
-/// removed, computed once by `div32_half` (`0x1030a600`) with `0x80000000`
+/// removed, computed once by `div32_half` with `0x80000000`
 /// folded to `0x7fffffff`. Each element is then formed in Q31, added to the
-/// bias, and passed through `shl_sat(_, 1)` (`0x103101b0`) so the result
+/// bias, and passed through `shl_sat(_, 1)` so the result
 /// saturates rather than wrapping. Used to mean-remove and gain-scale a
 /// spectral-amplitude vector in place.
+///
+/// Reference routine: `0x10312400`.
 pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
     let den = ((n as i32) << 25) >> 16;
     let q = div32_half(num, den as i16);
@@ -212,7 +231,7 @@ pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
     }
 }
 
-/// `0x103111b0` — average two spectra into the first, clamp, and hold the last
+/// Average two spectra into the first, clamp, and hold the last
 /// value out to 56 entries.
 ///
 /// `a[i] = sat_shl((a[i] + b[i]) / 2 in Q31, 1) >> 16`, then clamped to
@@ -220,7 +239,9 @@ pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
 /// below full scale. Entries `n..0x38` are filled with `a[n-1]`, the usual
 /// "hold the last harmonic" extension.
 ///
-/// `n` must be at least 1; the original reads `a[n-1]` unconditionally.
+/// `n` must be at least 1; the reference reads `a[n-1]` unconditionally.
+///
+/// Reference routine: `0x103111b0`.
 pub(crate) fn avg_and_extend(a: &mut [i16], b: &[i16], n: u16) {
     if (n as i16) > 0 {
         for i in 0..n as usize {
@@ -237,11 +258,13 @@ pub(crate) fn avg_and_extend(a: &mut [i16], b: &[i16], n: u16) {
     }
 }
 
-/// `0x10313c10` — element-wise reciprocal of a vector at a chosen Q point.
+/// Element-wise reciprocal of a vector at a chosen Q point.
 ///
 /// `dst[i] = (0x8000 << shift) / src[i] / 2`, with a zero entry mapped to
 /// `0x7fff` instead of dividing. Returns the exponent of the result block,
 /// `(0x10 - shift) - exp_in`, so the caller can carry the block scaling.
+///
+/// Reference routine: `0x10313c10`.
 pub(crate) fn reciprocal_vec(dst: &mut [i16], src: &[i16], exp_in: i32, shift: i16, n: u16) -> i32 {
     let num = if shift < 0 {
         if shift < -0x1e {
@@ -265,12 +288,14 @@ pub(crate) fn reciprocal_vec(dst: &mut [i16], src: &[i16], exp_in: i32, shift: i
     ((0x10i16.wrapping_sub(shift)) as u16) as i32 - exp_in
 }
 
-/// `0x10317520` — block exponent of a 16-bit vector, from its peak magnitude.
+/// Block exponent of a 16-bit vector, from its peak magnitude.
 ///
 /// Returns the *negated* normalisation shift of `max|v[i]| << 16`, so the
 /// result is 0 for a vector already using the full range and -14 for one whose
 /// peak is 1. `-0x8000` is folded to `0x7fff` before the maximum is taken, so
 /// the peak is never itself an overflowing negation. An all-zero vector gives 0.
+///
+/// Reference routine: `0x10317520`.
 fn norm_exp_absmax(v: &[i16], n: u16) -> i32 {
     let mut m = 0i16;
     if (n as i16) > 0 {
@@ -297,13 +322,15 @@ fn norm_exp_absmax(v: &[i16], n: u16) -> i32 {
     }
 }
 
-/// `0x10319f80` — block exponent of the largest value in `[from, to)` whose
+/// Block exponent of the largest value in `[from, to)` whose
 /// tag matches.
 ///
 /// Walks two parallel arrays; only entries where `tags[i] == tag` are
 /// considered, and because the running maximum starts at zero only positive
 /// values can win. Returns the negated normalisation shift of that maximum in
 /// the high half of a word, or 0 if nothing qualified.
+///
+/// Reference routine: `0x10319f80`.
 pub(crate) fn norm_exp_max_tagged(vals: &[i16], tags: &[i16], from: i16, to: i16, tag: i16) -> i32 {
     let mut best: u32 = 0;
     if from < to {
@@ -322,7 +349,7 @@ pub(crate) fn norm_exp_max_tagged(vals: &[i16], tags: &[i16], from: i16, to: i16
     }
 }
 
-/// `0x10318aa0` — block exponent of the largest unflagged entry of `vals`.
+/// Block exponent of the largest unflagged entry of `vals`.
 ///
 /// Scans `vals[i]` for which `flags[i] == 0`, keeps the largest as a 32-bit
 /// value in the high half, and returns the *negated* normalisation shift of
@@ -330,6 +357,8 @@ pub(crate) fn norm_exp_max_tagged(vals: &[i16], tags: &[i16], from: i16, to: i16
 /// caller then applies to bring the block into range. Because the running
 /// maximum starts at 0, negative peaks never win, so the result is always
 /// `-(30 - msb)` for a positive peak.
+///
+/// Reference routine: `0x10318aa0`.
 pub(crate) fn peak_exp_unflagged(vals: &[i16], flags: &[i16], n: i16) -> i32 {
     let mut best: i32 = 0;
     if n > 0 {
@@ -346,13 +375,15 @@ pub(crate) fn peak_exp_unflagged(vals: &[i16], flags: &[i16], n: i16) -> i32 {
     (norm_scan(best) as u16 as i32).wrapping_neg()
 }
 
-/// `0x1031a520` — block exponent of `n` interleaved complex words, based on
+/// Block exponent of `n` interleaved complex words, based on
 /// the largest squared magnitude.
 ///
 /// The running maximum starts at `0x1000000` rather than 0, which floors the
 /// reported exponent at 5 and keeps very quiet spectra from being scaled up
 /// into noise. The return is `norm(max) - 1`, so the result is one bit shy of
 /// full scale to leave headroom.
+///
+/// Reference routine: `0x1031a520`.
 pub(crate) fn cplx_block_exp(x: &[i16], n: i16) -> i32 {
     let mut max = 0x0100_0000i32;
     if n > 0 {
@@ -369,12 +400,14 @@ pub(crate) fn cplx_block_exp(x: &[i16], n: i16) -> i32 {
     (((norm_clz_or_zero(max) as i16) as u16) as i32) - 1
 }
 
-/// `0x10317650` — block exponent of `n` 32-bit words: the negated
+/// Block exponent of `n` 32-bit words: the negated
 /// normalisation shift of the largest magnitude, or 0 for an all-zero block.
 ///
 /// `abs(0x80000000)` saturates to `0x7fffffff`. The sign is flipped relative
 /// to [`cplx_block_exp`] because callers add this to an exponent rather than
 /// using it as a left shift.
+///
+/// Reference routine: `0x10317650`.
 fn i32_block_exp(x: &[i32], n: i16) -> i32 {
     let mut max = 0i32;
     if n > 0 {
@@ -388,7 +421,7 @@ fn i32_block_exp(x: &[i32], n: i16) -> i32 {
     -(((norm_clz_or_zero(max) as i16) as u16) as i32)
 }
 
-/// `0x103175d0` — renormalise a 16-bit vector into `dst` and credit the shift
+/// Renormalise a 16-bit vector into `dst` and credit the shift
 /// to a running block exponent.
 ///
 /// Takes the vector's block exponent with [`norm_exp_absmax`], copies it out
@@ -396,13 +429,15 @@ fn i32_block_exp(x: &[i32], n: i16) -> i32 {
 /// up filling the word), and adds the exponent to `*exp`. The addition is a
 /// 16-bit `add`, and the shift argument is formed by a full 32-bit `neg` of the
 /// zero-extended return, so only the low half of either is significant.
+///
+/// Reference routine: `0x103175d0`.
 pub(crate) fn normalise_to_exp(dst: &mut [i16], src: &[i16], n: u16, exp: &mut i16) {
     let e = norm_exp_absmax(src, n) as u16;
     shift_copy16(dst, src, n, e.wrapping_neg() as i16);
     *exp = exp.wrapping_add(e as i16);
 }
 
-/// [`normalise_to_exp`] with `dst == src`, which is how the original calls it.
+/// [`normalise_to_exp`] with `dst == src`, which is how the reference calls it.
 ///
 /// `shift_copy16` is an ascending element-wise map, so running it over one
 /// buffer is bit-identical to running it from a copy — and it saves the copy,
@@ -434,7 +469,7 @@ pub(crate) fn normalise_to_exp_inplace(v: &mut [i16], n: u16, exp: &mut i16) {
     *exp = exp.wrapping_add(e as i16);
 }
 
-/// `0x103173a0` — normalise a 32-bit block to Q15 words and fold the shift into
+/// Normalise a 32-bit block to Q15 words and fold the shift into
 /// a running exponent.
 ///
 /// [`i32_block_exp`] gives the block's exponent (already negated, so it is what
@@ -443,21 +478,25 @@ pub(crate) fn normalise_to_exp_inplace(v: &mut [i16], n: u16, exp: &mut i16) {
 /// normalise-and-shift step applied to a whole vector rather than one
 /// accumulator.
 ///
-/// The original passes the block exponent **zero-extended** from 16 bits; the
+/// The reference passes the block exponent **zero-extended** from 16 bits; the
 /// callee truncates the difference back to 16 bits, so the sign is recovered
 /// and only the low half is ever significant.
+///
+/// Reference routine: `0x103173a0`.
 pub(crate) fn block_normalise_to_q15(dst: &mut [i16], src: &[i32], n: i16, exp: &mut i16) {
     let be = i32_block_exp(src, n) as i16;
     round_block_i32(dst, (be as u16) as i32, src, 0, n as u16);
     *exp = exp.wrapping_add(be);
 }
 
-/// `0x10317480` — convert a 32-bit accumulator vector to Q15 words at a
+/// Convert a 32-bit accumulator vector to Q15 words at a
 /// common exponent.
 ///
 /// Each word is shifted by `exp_src - exp_dst` with saturation, rounded with
 /// `+ 0x8000` (also saturating) and truncated to its high half. This is the
 /// standard "collapse a block-floating-point accumulator to Q15" step.
+///
+/// Reference routine: `0x10317480`.
 pub(crate) fn round_block_i32(dst: &mut [i16], exp_dst: i32, src: &[i32], exp_src: i32, n: u16) {
     if (n as i16) <= 0 {
         return;
@@ -475,11 +514,13 @@ pub(crate) fn round_block_i32(dst: &mut [i16], exp_dst: i32, src: &[i32], exp_sr
     }
 }
 
-/// `0x10317310` — rescale a block of words from one block exponent to another.
+/// Rescale a block of words from one block exponent to another.
 ///
 /// `dst[i] = sat_shl(src[i] << 16, e_from - e_to) >> 16`, using the saturating
 /// variable shift [`shl_sat`]. The shift count is formed as a full 32-bit
 /// difference but the callee only reads its low half.
+///
+/// Reference routine: `0x10317310`.
 pub(crate) fn scale_block_exp(dst: &mut [i16], src: &[i16], n: u16, e_from: i32, e_to: i32) {
     if (n as i16) > 0 {
         let s = e_from.wrapping_sub(e_to) as i16;
@@ -489,23 +530,27 @@ pub(crate) fn scale_block_exp(dst: &mut [i16], src: &[i16], n: u16, e_from: i32,
     }
 }
 
-/// `0x103172f0` — copy `n` words while rebasing them from block exponent
+/// Copy `n` words while rebasing them from block exponent
 /// `exp_src` to `exp_dst`.
 ///
-/// A one-line wrapper over `shift_copy16` (`0x103173e0`) that forms the shift
+/// A one-line wrapper over `shift_copy16` that forms the shift
 /// as the difference of the two exponents, so the caller never has to compute
 /// it. Equal exponents degenerate to a plain copy.
+///
+/// Reference routine: `0x103172f0`.
 pub(crate) fn rebase_block_exp(dst: &mut [i16], src: &[i16], n: u16, exp_src: i32, exp_dst: i32) {
     shift_copy16(dst, src, n, exp_src.wrapping_sub(exp_dst) as i16);
 }
 
-/// `0x103173e0` — copy `n` words while rescaling each by `2^sh`.
+/// Copy `n` words while rescaling each by `2^sh`.
 ///
 /// A zero shift degenerates to a plain [`copy16`]. Otherwise each word is
 /// promoted to Q31, shifted (right past −30 becoming a sign fill), and the high
 /// half stored. As everywhere in this library the count is signed, so a
-/// non-positive `n` writes nothing — and in the negative-shift arm the original
+/// non-positive `n` writes nothing — and in the negative-shift arm the reference
 /// falls out without even copying.
+///
+/// Reference routine: `0x103173e0`.
 pub(crate) fn shift_copy16(dst: &mut [i16], src: &[i16], n: u16, sh: i16) {
     // The three arms are one expression: `shift32` already saturates
     // the right-shift count at 31, and a zero shift leaves the high half equal
@@ -518,7 +563,7 @@ pub(crate) fn shift_copy16(dst: &mut [i16], src: &[i16], n: u16, sh: i16) {
     }
 }
 
-/// `0x1031c8f0` — align an array of 32-bit values to a common block exponent.
+/// Align an array of 32-bit values to a common block exponent.
 ///
 /// Finds the largest of `exps` with [`vec_max`], then shifts each value by its
 /// own exponent minus that maximum, in place over `dst` (reading from `src`).
@@ -526,6 +571,8 @@ pub(crate) fn shift_copy16(dst: &mut [i16], src: &[i16], n: u16, sh: i16) {
 /// last shifted value's top word was, which is why the return type is `u32`.
 ///
 /// `n` must be at least 1: `vec_max` reads element 0 unconditionally.
+///
+/// Reference routine: `0x1031c8f0`.
 pub(crate) fn align_to_max_exp(dst: &mut [i32], src: &[i32], exps: &[i16], n: u16) -> u32 {
     let mx = vec_max(exps, n as i16);
     let mut last = 0i32;
@@ -539,13 +586,15 @@ pub(crate) fn align_to_max_exp(dst: &mut [i32], src: &[i32], exps: &[i16], n: u1
     ((last as u32) & 0xffff_0000) | (mx as u16 as u32)
 }
 
-/// `0x10314530` — bring a block-floating vector onto a single shared exponent.
+/// Bring a block-floating vector onto a single shared exponent.
 ///
 /// The largest of the `n` per-element exponents is found with `vec_max`
-/// (`0x103174e0`); every mantissa is then shifted by `exps[i] - max` and
+/// ([`vec_max`]); every mantissa is then shifted by `exps[i] - max` and
 /// written to `dst`, so all `n` values end up expressed at the common exponent
 /// `max`. Returns that exponent. This is the "maximise the per-element
 /// exponents" step the codec's block floating point is built on.
+///
+/// Reference routine: `0x10314530`.
 pub(crate) fn align_block_exp(dst: &mut [i16], src: &[i16], exps: &[i16], n: i16) -> i16 {
     let m = vec_max(exps, n);
     if n > 0 {
@@ -566,11 +615,13 @@ pub(crate) fn align_block_exp(dst: &mut [i16], src: &[i16], exps: &[i16], n: i16
     m
 }
 
-/// `0x1030f820` — block-exponent aligned saturating add of two 32-bit vectors.
+/// Block-exponent aligned saturating add of two 32-bit vectors.
 ///
 /// `dst[i] = sat(a[i] << (exp_a-max) + b[i] << (exp_b-max))`, where `max = max(exp_a,exp_b)`
 /// (so both shifts are ≤ 0), with 32-bit signed-saturating add. Returns `max`,
 /// the common exponent. `n <= 0` returns `max` without touching `dst`.
+///
+/// Reference routine: `0x1030f820`.
 pub(crate) fn block_add_sat(
     dst: &mut [i32],
     a: &[i32],
@@ -598,12 +649,14 @@ pub(crate) fn block_add_sat(
     max_exp
 }
 
-/// `0x1031b110` — accumulate one 32-bit vector into another after aligning
+/// Accumulate one 32-bit vector into another after aligning
 /// their block exponents.
 ///
 /// `acc[i] += src[i] << (e_src - e_acc)`, with a negative difference becoming
 /// an arithmetic right shift and anything past -30 a full sign fill. The add
 /// wraps; there is no saturation here.
+///
+/// Reference routine: `0x1031b110`.
 pub(crate) fn acc_add_shifted(src: &[i32], e_src: i16, acc: &mut [i32], e_acc: i16, n: u16) {
     if (n as i16) > 0 {
         let sh = e_src.wrapping_sub(e_acc);
@@ -613,12 +666,14 @@ pub(crate) fn acc_add_shifted(src: &[i32], e_src: i16, acc: &mut [i32], e_acc: i
     }
 }
 
-/// `0x103171d0` — arithmetic mean of `n` words.
+/// Arithmetic mean of `n` words.
 ///
 /// Sums into a 32-bit accumulator (no saturation) and divides by the count with
 /// [`div32`]. Ghidra types this `void`; the quotient is left in `eax` and the
 /// callers use it. A non-positive `n` sums nothing, and `n == 0` faults in the
 /// divide.
+///
+/// Reference routine: `0x103171d0`.
 pub(crate) fn mean_i16(v: &[i16], n: u16) -> i32 {
     let mut acc = 0i32;
     if (n as i16) > 0 {
@@ -629,9 +684,11 @@ pub(crate) fn mean_i16(v: &[i16], n: u16) -> i32 {
     div32(acc, n as i16)
 }
 
-/// `0x103172c0` — sum of `n` 16-bit words into a 32-bit accumulator.
+/// Sum of `n` 16-bit words into a 32-bit accumulator.
 ///
 /// `n` is signed: a non-positive count yields 0. No saturation.
+///
+/// Reference routine: `0x103172c0`.
 pub(crate) fn sum_i16(x: &[i16], n: i16) -> i32 {
     let mut acc = 0i32;
     if n > 0 {
@@ -642,7 +699,7 @@ pub(crate) fn sum_i16(x: &[i16], n: i16) -> i32 {
     acc
 }
 
-/// `0x10320130` — sum a vector in contiguous bands of width `step`.
+/// Sum a vector in contiguous bands of width `step`.
 ///
 /// `step` arrives as a mantissa/exponent pair and is brought to Q16. The first
 /// band starts at `0.75·step + 1` and each subsequent one begins half a step
@@ -652,6 +709,8 @@ pub(crate) fn sum_i16(x: &[i16], n: i16) -> i32 {
 ///
 /// Domain: `step` must be at least 1 after scaling or the walk never advances;
 /// `count/2` must not exceed the vector length.
+///
+/// Reference routine: `0x10320130`.
 pub(crate) fn sum_bands(v: &[i16], step: i16, step_exp: i16, count: i16) -> i32 {
     let half = count >> 1;
     let s = shift32(up16(step), step_exp.wrapping_sub(0xf));
@@ -673,10 +732,12 @@ pub(crate) fn sum_bands(v: &[i16], step: i16, step_exp: i16, count: i16) -> i32 
     acc
 }
 
-/// `0x103174e0` — maximum of `n` signed 16-bit words.
+/// Maximum of `n` signed 16-bit words.
 ///
 /// The first element is read unconditionally, so `n < 1` still returns `v[0]`
 /// rather than a sentinel.
+///
+/// Reference routine: `0x103174e0`.
 pub(crate) fn vec_max(v: &[i16], n: i16) -> i16 {
     let mut m = v[0];
     if n > 1 {
@@ -689,9 +750,11 @@ pub(crate) fn vec_max(v: &[i16], n: i16) -> i16 {
     m
 }
 
-/// `0x10317590` — index of the maximum element in `a[0..n]`.
+/// Index of the maximum element in `a[0..n]`.
 ///
 /// Returns the position of the first strict maximum. `n <= 1` yields 0.
+///
+/// Reference routine: `0x10317590`.
 pub(crate) fn argmax(a: &[i16], n: i16) -> i16 {
     let mut idx: i16 = 1;
     let mut max = a[0];
@@ -716,11 +779,13 @@ pub(crate) fn argmax(a: &[i16], n: i16) -> i16 {
     best
 }
 
-/// `0x10317360` — index of the largest of `n` 32-bit words.
+/// Index of the largest of `n` 32-bit words.
 ///
 /// Strictly-greater comparison, so ties keep the earliest index. Fewer than
-/// two elements gives 0. The original returns the index in `ax` with leftover
+/// two elements gives 0. The reference returns the index in `ax` with leftover
 /// data in the high half of `eax`; only the low 16 bits are meaningful.
+///
+/// Reference routine: `0x10317360`.
 pub(crate) fn argmax_i32(x: &[i32], n: i16) -> i16 {
     let mut best = 0i16;
     if n > 1 {
@@ -736,14 +801,14 @@ pub(crate) fn argmax_i32(x: &[i32], n: i16) -> i16 {
     best
 }
 
-/// `0x10318720` — RMS amplitude of a `2n`-word vector, in block floating point.
+/// RMS amplitude of a `2n`-word vector, in block floating point.
 ///
 /// Computes `sqrt(sum(x^2) / n)` without ever forming the quotient in fixed Q:
-/// the sum of squares comes back from `dot_norm64` (`0x103170a0`) as a
+/// the sum of squares comes back from `dot_norm64` as a
 /// normalised mantissa plus an exponent, `n` itself is normalised to Q30, one
 /// extra halving guarantees the quotient is a proper fraction, and
 /// `div32_half` then produces it as a 16-bit mantissa whose exponent is
-/// `(15 − norm(n)) [+1] − exp(sum)`. `sqrt_norm` (`0x1030b2d0`) halves that
+/// `(15 − norm(n)) [+1] − exp(sum)`. `sqrt_norm` halves that
 /// exponent and takes the root.
 ///
 /// The vector length passed to the dot product is `2n`, so `n` counts *pairs*
@@ -752,6 +817,8 @@ pub(crate) fn argmax_i32(x: &[i32], n: i16) -> i16 {
 ///
 /// A non-positive or zero-energy sum yields `(0, 0)`. Domain: `n > 0` and
 /// `vec` at least `2n` words.
+///
+/// Reference routine: `0x10318720`.
 pub(crate) fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
     let mut sum_exp: i16 = 0;
     let sum = dot_norm64(&mut sum_exp, vec, vec, n.wrapping_mul(2) as u16);
@@ -779,11 +846,13 @@ pub(crate) fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: 
     *out_exp = e;
 }
 
-/// `0x10317610` — squared magnitude of `n` interleaved complex words,
+/// Squared magnitude of `n` interleaved complex words,
 /// doubled: `dst[i] = 2 * (re^2 + im^2)`.
 ///
 /// The doubling renormalises the Q15xQ15 products to Q31. Wraps rather than
 /// saturates.
+///
+/// Reference routine: `0x10317610`.
 pub(crate) fn cplx_mag_sq_x2(dst: &mut [i32], src: &[i16], n: i16) {
     if n <= 0 {
         return;
@@ -798,7 +867,7 @@ pub(crate) fn cplx_mag_sq_x2(dst: &mut [i32], src: &[i16], n: i16) {
     }
 }
 
-/// `0x10311910` — resample a 56-entry envelope onto `n` output points by
+/// Resample a 56-entry envelope onto `n` output points by
 /// linear interpolation, returning the summed output.
 ///
 /// The phase increment is `(0x40000/n) · ((phase & 0x7f) << 9) / 2^11`, held in
@@ -810,7 +879,9 @@ pub(crate) fn cplx_mag_sq_x2(dst: &mut [i32], src: &[i16], n: i16) {
 /// resampled envelope.
 ///
 /// Domain: the phase must stay non-negative — a negative high word is
-/// zero-extended into the table index by the original and reads out of bounds.
+/// zero-extended into the table index by the reference and reads out of bounds.
+///
+/// Reference routine: `0x10311910`.
 pub(crate) fn resample_lerp(out: &mut [i16], n: u16, table: &[i16], phase: i16) -> i32 {
     let d = div32_half(0x8_0000, n as i16) as i16 as i32;
     let t = ((((phase as i32) << 0x19) >> 0x10) as i16) as i32;
@@ -848,7 +919,7 @@ pub(crate) fn resample_lerp(out: &mut [i16], n: u16, table: &[i16], phase: i16) 
     acc
 }
 
-/// `0x10318960` — resample a `m+1`-point curve onto `n+1` points by linear
+/// Resample a `m+1`-point curve onto `n+1` points by linear
 /// interpolation.
 ///
 /// The step `m/n` is formed once with [`div_norm`] and brought to Q16, then
@@ -859,6 +930,8 @@ pub(crate) fn resample_lerp(out: &mut [i16], n: u16, table: &[i16], phase: i16) 
 ///
 /// Domain: `n >= 1`; `n == 0` or `-1` gives a zero divisor. `src` must hold at
 /// least `m + 2` words — the last interior step can index `src[m+1]`.
+///
+/// Reference routine: `0x10318960`.
 #[inline(never)]
 pub(crate) fn resample_linear(out: &mut [i16], n: i16, src: &[i16], m: i16) {
     let vn = up16(n);
