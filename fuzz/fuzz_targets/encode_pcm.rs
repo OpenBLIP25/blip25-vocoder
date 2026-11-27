@@ -26,8 +26,10 @@ fuzz_target!(|data: &[u8]| {
     // Two bytes per sample, big-endian, so the fuzzer can reach i16::MIN and
     // i16::MAX rails directly.
     let pcm: Vec<i16> = payload
-        .chunks_exact(2)
-        .map(|c| i16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_be_bytes(c))
         .collect();
 
     let mut v = Vocoder::new(rate);

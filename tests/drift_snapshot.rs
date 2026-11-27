@@ -150,8 +150,14 @@ fn status_ramp(sources: &[Source]) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// Soft-decision decode from LLRs whose confidence varies and whose sign is
-/// sometimes wrong.
+/// Soft-decision decode from soft bits whose confidence varies and whose sign
+/// is sometimes flipped.
+///
+/// The base sign here is negative for a 1, which is the opposite of what
+/// `decode_soft` expects, so most frames reach the decoder inverted and this
+/// scenario pins the decoder's response to badly damaged input. It stays as it
+/// is because the hashes are pinned; `golden_corpus` checks soft decode of
+/// clean frames.
 fn soft_decode(sources: &[Source]) -> Vec<(String, u64)> {
     FEC_RATES
         .iter()
