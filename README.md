@@ -226,16 +226,15 @@ so nothing is packed and unpacked on the way through.
 
 ## Cargo features
 
-| feature | default | what it gates |
+| feature | default | what it does |
 |---|---|---|
-| `encode` | on | the encode public API — `Vocoder::encode*`, `LiveEncoder`, the encode streaming iterators |
-| `decode` | on | the decode public API — `Vocoder::decode*`, `Rate`, the shared frame and parameter types, the wire and rate-conversion layers |
 | `serde` | off | `Serialize` / `Deserialize` derives on the diagnostic types (`Rate`, `FrameStats`, `AnalysisStats`, `FrameDisposition`, `DecodeStats`) and on `MbeParams` |
+| `encode`, `decode` | on | nothing — kept so existing `features = [...]` lists still resolve |
 
-`decode` stands alone, so `--no-default-features --features decode` builds a
-receive-only crate. `serde` is the only optional dependency and the only thing
-that pulls anything in; the derives let an RPC layer ship stats and parameters
-without a hand-rolled converter.
+`serde` is the only optional dependency and the only thing that pulls anything
+in; the derives let an RPC layer ship stats and parameters without a
+hand-rolled converter. The whole API is always built: a receive-only consumer
+simply never calls the encoder, and the linker drops it.
 
 ## Architecture
 

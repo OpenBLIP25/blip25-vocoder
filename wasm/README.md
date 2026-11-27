@@ -2,8 +2,8 @@
 
 The P25 MBE decoder, in a browser. Send it AMBE+2 or IMBE frames, get PCM back.
 
-Decode only: `blip25-vocoder` is built with `default-features = false, features =
-["decode"]`, so the encoder and its analysis chain are compiled out entirely.
+Decode only: the shim never calls the encoder, so the linker drops it and its
+analysis chain from the wasm binary.
 
 ```
 104 KB wasm   ·   405x realtime   ·   bit-exact with the reference vocoder

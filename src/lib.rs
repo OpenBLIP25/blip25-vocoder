@@ -85,12 +85,6 @@
 //!
 //! ## Cargo features
 //!
-//! - `encode` (on by default) — the encode public API:
-//!   [`vocoder::Vocoder::encode_pcm`], [`vocoder::LiveEncoder`], and the encode
-//!   streaming iterators.
-//! - `decode` (on by default) — the decode public API, the shared frame and
-//!   parameter types, and the wire and rate-conversion layers. It stands alone,
-//!   so `--no-default-features --features decode` builds a receive-only crate.
 //! - `serde` (off by default) — derive `Serialize` / `Deserialize` on
 //!   the diagnostic types in [`vocoder`] ([`vocoder::Rate`],
 //!   [`vocoder::FrameStats`], [`vocoder::AnalysisStats`],
@@ -100,6 +94,10 @@
 //!
 //! `serde` is the only optional dependency and the only thing that pulls
 //! anything in; with it off, this crate has no runtime dependencies at all.
+//!
+//! `encode` and `decode` are accepted for compatibility and have no effect:
+//! the whole API is always built, and a consumer that only decodes pays
+//! nothing for the encoder it never calls.
 //!
 //! [`DESIGN.md`]: https://github.com/openBLIP25/blip25-vocoder/blob/main/DESIGN.md
 //! [`INTEGRATION.md`]: https://github.com/openBLIP25/blip25-vocoder/blob/main/INTEGRATION.md
@@ -113,11 +111,6 @@
 // those links are intentional and resolve within the source. The valuable
 // `broken_intra_doc_links` lint stays on to catch genuinely dead links.
 #![allow(rustdoc::private_intra_doc_links)]
-// A decode-only build (`--no-default-features --features decode`) gates out the
-// encode public API; the encode-only helpers it leaves behind are then unused.
-// Silence that dead-code noise only in the decode-only configuration.
-#![cfg_attr(not(feature = "encode"), allow(dead_code))]
-
 // The codec core. Private: the supported entry point is [`vocoder::Vocoder`],
 // and the only thing from here that reaches the public API is the re-exported
 // `FrameStatus`. See `src/engine/mod.rs` for why it stays `no_std`-clean.

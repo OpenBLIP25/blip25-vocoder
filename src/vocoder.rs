@@ -732,7 +732,6 @@ pub struct Vocoder {
     prev_disposition: FrameDisposition,
     /// Decoder-side mirror used to recover the parameters an encoded frame
     /// carries, for [`AnalysisStats::params`].
-    #[cfg(feature = "encode")]
     readback: ParamReadback,
 }
 
@@ -749,7 +748,6 @@ impl Vocoder {
             enhancement: EnhancementMode::None,
             enhancement_state: EnhancementState::default(),
             prev_disposition: FrameDisposition::default(),
-            #[cfg(feature = "encode")]
             readback: ParamReadback::new(rate),
         }
     }
@@ -819,7 +817,6 @@ impl Vocoder {
         self.last_stats = FrameStats::default();
         self.enhancement_state = EnhancementState::default();
         self.prev_disposition = FrameDisposition::default();
-        #[cfg(feature = "encode")]
         {
             self.readback = ParamReadback::new(self.rate);
         }
@@ -837,7 +834,6 @@ impl Vocoder {
     /// of audio stays inside the engine until [`Self::flush_encode`] pushes it
     /// out. This is the reference's own contract, not an artifact of this
     /// binding.
-    #[cfg(feature = "encode")]
     pub fn encode_pcm(&mut self, pcm: &[i16]) -> Result<Vec<u8>, VocoderError> {
         if pcm.len() != self.frame_samples() {
             return Err(VocoderError::WrongPcmLength {
@@ -890,7 +886,6 @@ impl Vocoder {
     /// let _code = blip25_vocoder::halfrate::frame::encode_code_vectors(&vectors);
     /// # Ok::<(), blip25_vocoder::vocoder::VocoderError>(())
     /// ```
-    #[cfg(feature = "encode")]
     pub fn encode_info(&mut self, pcm: &[i16]) -> Result<Vec<u16>, VocoderError> {
         if pcm.len() != self.frame_samples() {
             return Err(VocoderError::WrongPcmLength {
@@ -915,7 +910,6 @@ impl Vocoder {
     /// Feeds one frame of silence so the last real frame of audio emerges, and
     /// returns it. Call this once after the final [`Self::encode_pcm`] so the
     /// trailing 20 ms is not lost.
-    #[cfg(feature = "encode")]
     pub fn flush_encode(&mut self) -> Vec<Vec<u8>> {
         let silence = [0i16; FRAME_SAMPLES];
         match self.encode_pcm(&silence) {
@@ -938,7 +932,6 @@ impl Vocoder {
     /// [`Self::flush_encode`] — there is one encode path, and this is a
     /// convenience wrapper on it for callers that already hold the whole buffer.
     /// Real-time callers should use [`LiveEncoder`].
-    #[cfg(feature = "encode")]
     pub fn encode(&self, pcm: &[i16]) -> Vec<Vec<u8>> {
         if pcm.is_empty() {
             return Vec::new();
@@ -1199,7 +1192,6 @@ impl Vocoder {
     /// let bits: Result<Vec<Vec<u8>>, _> = tx.encode_stream(&pcm).collect();
     /// assert_eq!(bits.unwrap().len(), 5);
     /// ```
-    #[cfg(feature = "encode")]
     pub fn encode_stream<'a>(&'a mut self, pcm: &'a [i16]) -> EncodeStream<'a> {
         EncodeStream {
             vocoder: self,
@@ -1267,14 +1259,12 @@ impl core::fmt::Debug for Vocoder {
 /// Streaming-encode iterator returned by [`Vocoder::encode_stream`]. Yields one
 /// `Result<Vec<u8>>` per 160-sample input frame; trailing partial frames are
 /// silently dropped.
-#[cfg(feature = "encode")]
 pub struct EncodeStream<'a> {
     vocoder: &'a mut Vocoder,
     pcm: &'a [i16],
     pos: usize,
 }
 
-#[cfg(feature = "encode")]
 impl Iterator for EncodeStream<'_> {
     type Item = Result<Vec<u8>, VocoderError>;
     fn next(&mut self) -> Option<Self::Item> {
@@ -1294,7 +1284,6 @@ impl Iterator for EncodeStream<'_> {
     }
 }
 
-#[cfg(feature = "encode")]
 impl ExactSizeIterator for EncodeStream<'_> {}
 
 /// Streaming-decode iterator returned by [`Vocoder::decode_stream`]. Yields one
@@ -1552,13 +1541,11 @@ impl Transcoder {
 /// assert_eq!(tail.len(), 2);                // residue frame + the held frame
 /// assert_eq!(enc.pending_samples(), 0);
 /// ```
-#[cfg(feature = "encode")]
 pub struct LiveEncoder {
     vocoder: Vocoder,
     pcm_buf: Vec<i16>,
 }
 
-#[cfg(feature = "encode")]
 impl LiveEncoder {
     /// Open a new live encoder at the given rate, all state cold.
     pub fn new(rate: Rate) -> Self {

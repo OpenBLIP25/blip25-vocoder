@@ -41,12 +41,10 @@ include = [
 
 [features]
 default = ["encode", "decode"]
-## Encode public API (`Vocoder::encode*`, `LiveEncoder`, the encode
-## streaming iterators). Off in a decode-only build; the codec core itself is
-## small enough that this trims API surface rather than code size.
+## `encode` and `decode` no longer gate anything: the whole API is always
+## built. Both names are kept so that an existing
+## `default-features = false, features = ["decode"]` dependency still resolves.
 encode = []
-## Decode public API (`Vocoder::decode*`, `Rate`, the shared frame/param
-## types, the wire + rate-conversion layers). Stands alone without `encode`.
 decode = []
 ## Derive `Serialize` / `Deserialize` on the diagnostic types in
 ## [`vocoder`] (`Rate`, `FrameStats`, `AnalysisStats`,

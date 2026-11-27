@@ -273,9 +273,7 @@ green. Conformance against the reference vectors lives in the `conformance/`
 workspace members, which are never published to crates.io and which skip when
 the corpus is absent.
 
-The `encode` and `decode` features gate the public API surface, not the core:
-a decode-only build drops the encode entry points while the engine itself
-stays whole. With `serde` off the crate has no runtime dependencies at all.
+With `serde` off the crate has no runtime dependencies at all.
 
 ## What this shape buys
 
