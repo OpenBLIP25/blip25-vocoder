@@ -90,3 +90,61 @@ pub fn mul_q15(v: i32, c: i32) -> i32 {
     let high = (high16(v) as i32).wrapping_mul(c).wrapping_mul(2);
     low.wrapping_add(high)
 }
+
+// ---------------------------------------------------------------------------
+// Normalisation shifts
+// ---------------------------------------------------------------------------
+//
+// "How far left must this accumulator move to put its top significant bit at
+// bit 30?" — the count of redundant sign bits. Every non-degenerate input has
+// one answer. The two inputs with no significant bit at all, 0 and −1, do not,
+// and the reference answers them differently depending on which instruction
+// sequence its compiler happened to emit at that site: a `bsr` whose
+// destination was preloaded with zero, or a guarded scan loop that never runs.
+// Some sites also test for zero first. All four combinations occur and callers
+// depend on which one they got, so each has its own function.
+
+/// The magnitude a normalisation scans: `x` itself, or its one's complement
+/// when negative, so that the top set bit is the top significant bit.
+#[inline]
+fn significant_bits(x: i32) -> u32 {
+    (if x < 0 { !x } else { x }) as u32
+}
+
+/// Normalisation shift, `bsr` form: 0 and −1 both give **30**.
+#[inline]
+pub fn norm_bsr(x: i32) -> i32 {
+    match significant_bits(x) {
+        0 => 30,
+        m => m.leading_zeros() as i32 - 1,
+    }
+}
+
+/// Normalisation shift, scan-loop form: 0 and −1 both give **−1**.
+#[inline]
+pub fn norm_scan(x: i32) -> i32 {
+    match significant_bits(x) {
+        0 => -1,
+        m => m.leading_zeros() as i32 - 1,
+    }
+}
+
+/// [`norm_bsr`] behind a zero test: 0 gives 0, −1 gives 30.
+#[inline]
+pub fn norm_bsr_or_zero(x: i32) -> i32 {
+    if x == 0 {
+        0
+    } else {
+        norm_bsr(x)
+    }
+}
+
+/// [`norm_scan`] behind a zero test: 0 gives 0, −1 gives −1.
+#[inline]
+pub fn norm_scan_or_zero(x: i32) -> i32 {
+    if x == 0 {
+        0
+    } else {
+        norm_scan(x)
+    }
+}

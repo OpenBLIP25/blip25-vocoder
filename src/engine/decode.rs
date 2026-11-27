@@ -556,30 +556,6 @@ pub fn shift32_wide(v: i32, s: i32) -> i32 {
     }
 }
 
-/// The inlined hardware bit-scan normalisation (SPEC §4.1). `bsr` leaves its
-/// destination unchanged for a zero source, and the destination holds the
-/// magnitude, so `x == -1` (magnitude `~x == 0`) yields **30**, not 31. A zero
-/// input is short-circuited to 0 by the caller's own test and returns 0.
-///
-/// The result is truncated to 16 bits, exactly as the `movzx ax` does.
-///
-/// The `-1` case is unreachable from the one call site: the value normalised
-/// there is a sum of two `x << 15` terms, hence always a multiple of `2^15`.
-/// The zero short-circuit *is* reachable (both tone legs unvoiced).
-#[inline]
-pub fn norm_bsr(x: i32) -> i32 {
-    if x == 0 {
-        return 0;
-    }
-    let mag = if x < 0 { !(x as u32) } else { x as u32 };
-    let b = if mag == 0 {
-        0
-    } else {
-        31 - mag.leading_zeros() as i32
-    };
-    (0x1e - b) as u16 as i32
-}
-
 /// `0x1030c970` — force a decoded parameter block to a pure signalling tone.
 ///
 /// The block's word 1 carries a *tone code*. [`frame_size_class`]
@@ -840,7 +816,7 @@ pub fn detect_tone_frame(
     };
 
     let energy = e_a.wrapping_add(e_b);
-    let norm = norm_bsr(energy);
+    let norm = norm_bsr_or_zero(energy) as u16 as i32;
     let e_exp = blk.wrapping_sub(norm).wrapping_add(1) as u16 as i32;
     let mant = (((energy as u32) << (norm as u32 & 0x1f)) as i32 >> 16) as i16;
 
@@ -1878,17 +1854,6 @@ pub fn codebook_field(
 
 // ======================= from aL2b5 =======================
 
-/// Block exponent `0x1e - bsr(|x|)` as a 16-bit count, with the call sites'
-/// explicit `x == 0 -> 0` guard folded in.
-#[inline]
-pub fn norm_shift_al2b5(x: i32) -> u16 {
-    if x == 0 {
-        return 0;
-    }
-    let m = if x < 0 { !(x as u32) } else { x as u32 };
-    (0x1e - top_bit_al2b5(m)) as u16
-}
-
 /// `0x10310e60` — turn a log-domain pitch into the fundamental `w0` and the
 /// harmonic count `L`.
 ///
@@ -2062,7 +2027,7 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
     e = e.wrapping_add(8);
 
     let ll = (l as i32) << 16;
-    let sh = norm_shift_al2b5(ll);
+    let sh = norm_scan_or_zero(ll) as u16;
     let den = (((ll as u32) << (sh as u32 & 0x1f)) as i32) >> 16;
     let mean = div_norm(energy, e, den as i16, (0xf - sh as i32) as i16, &mut e);
     let rms = sqrt_to_exp((mean as i32) << 16, e, 4) as u16;
@@ -2091,10 +2056,10 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
 
     // w0_cur / w0_prev in block floating point
     let w1 = (cur[6] as i32) << 16;
-    let n1 = norm_shift_al2b5(w1);
+    let n1 = norm_scan_or_zero(w1) as u16;
     let num = ((w1 as u32) << (n1 as u32 & 0x1f)) as i32;
     let w2 = (prev[6] as i32) << 16;
-    let n2 = norm_shift_al2b5(w2);
+    let n2 = norm_scan_or_zero(w2) as u16;
     let den2 = (((w2 as u32) << (n2 as u32 & 0x1f)) as i32) >> 16;
     let mut ratio_exp: i16 = 0;
     let ratio = div_norm(
@@ -3324,31 +3289,6 @@ pub fn quantise_gain(
 
 // ======================= from aL4b1 =======================
 
-/// The inlined hardware normalisation of SPEC §4.1: `0x1e - bsr(|x|)`, with
-/// `bsr` leaving its destination unchanged for a zero source. The caller
-/// guards `x == 0` separately, so the only surviving quirk is `x == -1`, where
-/// `~x` is zero and the shift comes out **30**, not 31.
-///
-/// That quirk is coded for fidelity but is **unreachable at all three call
-/// sites in this module**: two normalise `n << 16` and the third a sum of two
-/// values that are both multiples of 256, so the argument is never `-1`.
-/// Mutating the 30 to a 31 leaves the tests green, which is the evidence.
-#[inline]
-pub fn norm_shift_al4b1(x: i32) -> u16 {
-    if x == 0 {
-        return 0;
-    }
-    let mag = if x < 0 { !x } else { x } as u32;
-    // `bsr` with a zero source leaves the destination at its previous value,
-    // which at this point is the (zeroed) magnitude itself.
-    let msb = if mag == 0 {
-        0
-    } else {
-        31 - mag.leading_zeros()
-    };
-    (0x1eu32.wrapping_sub(msb)) as u16
-}
-
 /// `0x10314980` — decide which parameters a frame should be synthesised from
 /// when the payload said "repeat".
 ///
@@ -3926,7 +3866,7 @@ pub fn synthesise_voiced_subframe(
 
     let nsig = n as i32;
     let nq = nsig << 16;
-    let sh = norm_shift_al4b1(nq);
+    let sh = norm_bsr_or_zero(nq) as u16;
     let mut fade_exp = (0x0fu16.wrapping_sub(sh)) as i16;
     let fade_step = div_norm(
         0x4000_0000,
@@ -4008,7 +3948,7 @@ pub fn synthesise_voiced_subframe(
 
     if voiced_cnt != 0 {
         let v = (((cur[7] as i32) << 16) >> 8).wrapping_add((nsig - 0x10) << 16);
-        let sh2 = norm_shift_al4b1(v);
+        let sh2 = norm_bsr_or_zero(v) as u16;
         let exp = state[0xe5] as u16 as i32;
         synth_harmonic_span(
             &mut buf,
@@ -4097,7 +4037,7 @@ pub fn synthesise_voiced_subframe(
         write_i32(state, 0xaa, 0);
         return;
     }
-    let sh3 = norm_shift_al4b1(nq);
+    let sh3 = norm_bsr_or_zero(nq) as u16;
     let m = sub_norm(
         high16(nq.wrapping_shl(sh3 as u32)),
         (0x0fu16.wrapping_sub(sh3)) as i16,

@@ -82,14 +82,6 @@ fn bsr_keep(v: u32) -> i32 {
     }
 }
 
-/// Block exponent `0x1e - bsr(|x|)` with the `bsr`-preserves-destination rule.
-/// The caller must have excluded `x == 0` (every site here does, explicitly).
-#[inline]
-fn norm_exp(x: i32) -> i32 {
-    let m = if x < 0 { !(x as u32) } else { x as u32 };
-    0x1e - bsr_keep(m)
-}
-
 // ---------------------------------------------------------------------------
 // 1. atan2 in block floating point
 // ---------------------------------------------------------------------------
@@ -153,13 +145,13 @@ pub fn atan2_bfp(y: i16, y_exp: i16, x: i16, x_exp: i16, out_exp: &mut i16) -> i
 
     // Normalise the denominator; its shift is folded into x_exp.
     let xw = up16(x);
-    let sh_x = (norm_exp(xw) as u16) as u32;
+    let sh_x = (norm_bsr(xw) as u16) as u32;
     let x_exp = (x_exp as i32).wrapping_sub(sh_x as i32);
     let xm = high16(((xw as u32) << (sh_x & 0x1f)) as i32);
 
     // Normalise the numerator; its shift is folded into y_exp.
     let yw = up16(y);
-    let sh_y = (norm_exp(yw) as u16) as u32;
+    let sh_y = (norm_bsr(yw) as u16) as u32;
     let num = ((yw as u32) << (sh_y & 0x1f)) as i32;
 
     let mut e: i16 = 0;
@@ -177,7 +169,7 @@ pub fn atan2_bfp(y: i16, y_exp: i16, x: i16, x_exp: i16, out_exp: &mut i16) -> i
     let cnt = e.wrapping_sub(off_exp as i16).wrapping_sub(1);
     let v = shift32(up16(a), cnt).wrapping_add(up16(off) >> 1);
 
-    let sh = if v == 0 { 0i32 } else { norm_exp(v) } as u16;
+    let sh = if v == 0 { 0i32 } else { norm_bsr(v) } as u16;
     *out_exp = ((off_exp as i16).wrapping_sub(sh as i16)).wrapping_add(1);
     (((v as u32) << (sh as u32 & 0x1f)) as i32 >> 16) as u16 as i32
 }
@@ -519,27 +511,6 @@ pub fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
 // shared arithmetic
 // ---------------------------------------------------------------------------
 
-/// Block-exponent normalisation shift exactly as the original inlines it:
-/// `0x1e - bsr(|x|)`, zero for a zero input.
-///
-/// Every site in this batch preloads `bsr`'s destination with the *complement*
-/// of the value before the scan, so for `x == -1` the magnitude `~x` is zero,
-/// `bsr` leaves the destination unchanged at 0 and the shift comes out **30**,
-/// not 31 (SPEC §4.1). The decompiler renders the scan as a loop seeded with
-/// `0x1f` and therefore reports 31; transcribing that is wrong.
-fn nrm30(x: i32) -> i16 {
-    if x == 0 {
-        return 0;
-    }
-    let m = if x < 0 { !(x as u32) } else { x as u32 };
-    let b = if m == 0 {
-        0
-    } else {
-        31 - m.leading_zeros() as i32
-    };
-    (0x1e - b) as i16
-}
-
 // ---------------------------------------------------------------------------
 // 0x1030f470 — band voicing metric for one frame
 // ---------------------------------------------------------------------------
@@ -759,8 +730,8 @@ pub fn band_spectral_match(
             se = se.wrapping_add(err_aligned[i + 1] as i32);
             sn = sn.wrapping_add(energy_aligned[i + 1] as i32);
         }
-        let ne = nrm30(se) as u16;
-        let nn = nrm30(sn) as u16;
+        let ne = (norm_bsr_or_zero(se) as i16) as u16;
+        let nn = (norm_bsr_or_zero(sn) as i16) as u16;
         let den = sn.wrapping_shl(nn as u32 & 0x1f);
         if den == 0 {
             out[0x0c + i] = 0x4000;
@@ -903,7 +874,7 @@ pub fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
     // `argmax` runs over `corr + 2*lo`, so its index is relative to `lo`.
     let peak = argmax(&corr[lo as usize..], n.wrapping_sub(lo)).wrapping_add(lo);
     let v = parabolic_peak(peak, corr, n);
-    let s = nrm30(v);
+    let s = norm_bsr_or_zero(v) as i16;
 
     // st[0..10]: fundamental mantissa/exponent, per-harmonic confidence pair,
     // per-harmonic position pair, and the two accumulators.
@@ -924,7 +895,7 @@ pub fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
         if k > 1 {
             let p = argmax(&corr[edges[2] as usize..], width1).wrapping_add(edges[2]);
             let v = parabolic_peak(p, corr, n);
-            let s = nrm30(v);
+            let s = norm_bsr_or_zero(v) as i16;
             st[5] = 0xf - s;
             st[4] = high16(v.wrapping_shl(s as u32 & 0x1f));
         }
@@ -1021,7 +992,7 @@ pub fn band_voicing_tracker(
 
     // Harmonic density term: 0x5b95 / f0.
     let fv = up16(f0);
-    let nf = nrm30(fv) as u16;
+    let nf = (norm_bsr_or_zero(fv) as i16) as u16;
     let mut dens_e: i16 = 0;
     let dens = div_norm(
         0x5b95_0000u32 as i32,
@@ -1063,8 +1034,8 @@ pub fn band_voicing_tracker(
 
         let a = new[i];
         let b = read_i32(state, 2 * i);
-        let na = nrm30(a) as u16;
-        let nb = nrm30(b) as u16;
+        let na = (norm_bsr_or_zero(a) as i16) as u16;
+        let nb = (norm_bsr_or_zero(b) as i16) as u16;
         let mut e_sum: i16 = 0;
         let m_sum = add_norm(
             high16(a.wrapping_shl(na as u32 & 0x1f)),
@@ -1261,31 +1232,12 @@ pub fn band_voicing_tracker(
 // shared primitives
 // ---------------------------------------------------------------------------
 
-/// The block-exponent bit-scan as the original *inlines* it (SPEC §4.1).
-///
-/// `bsr` leaves its destination unchanged when the source is zero, and at every
-/// one of the eight sites in this batch the destination already holds that same
-/// zero source — so the scan yields **0**, not 31, and the shift comes out
-/// `0x1e`. The decompiler renders these as a search loop primed with `0x1f`,
-/// which would give `-1`; transcribing that is wrong. The case is reachable:
-/// `x == -1` makes the magnitude `~x == 0`, and three of the sites here scan a
-/// *sum*, which really can be `-1`.
-///
-/// The count is zero-extended to 16 bits by the following `movzx`, which is why
-/// this returns `u16`.
-#[inline]
-fn norm_shift_bL2b3(v: i32) -> u16 {
-    let m = if v < 0 { !(v as u32) } else { v as u32 };
-    let b = if m == 0 { 0 } else { 31 - m.leading_zeros() };
-    0x1eu32.wrapping_sub(b) as u16
-}
-
 /// Normalise a 32-bit accumulator to a Q15 mantissa and the exponent the
 /// original stores alongside it — the *negated* shift, so callers add it.
 /// A zero accumulator normalises to `(0, 0)` rather than being scanned.
 #[inline]
 fn norm_pair(x: i32) -> (i16, i16) {
-    let n = if x == 0 { 0 } else { norm_shift_bL2b3(x) };
+    let n = if x == 0 { 0 } else { norm_bsr(x) as u16 };
     let m = (((x as u32) << (n as u32 & 0x1f)) as i32 >> 16) as i16;
     (m, (n as i16).wrapping_neg())
 }
@@ -1341,7 +1293,7 @@ pub fn boost_gain_if_above_floor(
     }
 
     let p = (h as i32).wrapping_mul(rate as i32).wrapping_mul(2);
-    let sh = if p == 0 { 0 } else { norm_shift_bL2b3(p) };
+    let sh = if p == 0 { 0 } else { norm_bsr(p) as u16 };
     let mant = (((p as u32) << (sh as u32 & 0x1f)) as i32 >> 16) as i16;
     let g = pow2_scaled(mant, 8i16.wrapping_sub(sh as i16), 3) as i16;
 
@@ -1473,7 +1425,7 @@ pub fn log_spectrum_pairs(dst: &mut [i16], src: &[i16], exp: i32, n: u16) -> u32
     if (n as i16) > 0 {
         for i in 0..n as usize {
             let v = read_i32(src, 2 * i);
-            let sh = if v == 0 { 0 } else { norm_shift_bL2b3(v) };
+            let sh = if v == 0 { 0 } else { norm_bsr(v) as u16 };
             let mant = (((v as u32) << (sh as u32 & 0x1f)) as i32 >> 16) as i16;
             let e = exp.wrapping_sub(sh as i32) as i16;
             dst[2 * i] = if mant == 0 || e <= -0x20 {
@@ -1551,8 +1503,8 @@ pub fn pick_pitch_by_band_ratio(
 
         let p2 = (num2 as i32).wrapping_mul(den1 as i32).wrapping_mul(2);
         let p1 = (den2 as i32).wrapping_mul(num1 as i32).wrapping_mul(2);
-        let s2 = if p2 == 0 { 0 } else { norm_shift_bL2b3(p2) } as i16;
-        let s1 = if p1 == 0 { 0 } else { norm_shift_bL2b3(p1) } as i16;
+        let s2 = if p2 == 0 { 0 } else { norm_bsr(p2) as u16 } as i16;
+        let s1 = if p1 == 0 { 0 } else { norm_bsr(p1) as u16 } as i16;
         let m2 = (((p2 as u32) << (s2 as u32 & 0x1f)) as i32 >> 16) as i16;
         let m1 = (((p1 as u32) << (s1 as u32 & 0x1f)) as i32 >> 16) as i16;
         let e2 = num2_e.wrapping_sub(s2).wrapping_add(den1_e);
@@ -3254,17 +3206,6 @@ fn top_bit_bL3b3(v: u32) -> i32 {
     }
 }
 
-/// Block exponent `0x1e - bsr(|x|)`, with the call sites' `x == 0 → 0`
-/// short-circuit folded in (SPEC §4).
-#[inline]
-fn norm_shift_bL3b3(x: i32) -> u16 {
-    if x == 0 {
-        return 0;
-    }
-    let m = if x < 0 { !(x as u32) } else { x as u32 };
-    (0x1e - top_bit_bL3b3(m)) as u16
-}
-
 // ---------------------------------------------------------------------------
 // 0x1030c3f0 — one analysis slot: weights, levels and pitch
 // ---------------------------------------------------------------------------
@@ -3553,7 +3494,11 @@ pub fn tone_detect(
     let sh = (e_band as u16 as i32).wrapping_sub(ref_exp);
     let scaled = shift32((mant as i32) << 16, sh as i16);
     let d = (((ref_level as i32) << 16).wrapping_sub(scaled)).saturating_abs();
-    let n = if d == 0 { 0u16 } else { norm_shift_bL3b3(d) };
+    let n = if d == 0 {
+        0u16
+    } else {
+        norm_scan_or_zero(d) as u16
+    };
     let mut m2 = log_amp_clamped(
         (((d as u32) << (n as u32 & 0x1f)) as i32 >> 16) as i16,
         ref_exp.wrapping_sub(n as i32),
@@ -3603,22 +3548,6 @@ pub fn tone_detect(
 // ---------------------------------------------------------------------------
 // 0x1031b980 — pitch halving decision
 // ---------------------------------------------------------------------------
-
-/// Normalisation shift written the way the compiler emits it here: an
-/// open-coded `bsr` whose destination is left **unchanged** when the source is
-/// zero. The source is `~x` for a negative `x`, so `x == -1` gives `bsr` a zero
-/// operand and the shift comes out **30**, not 31 (SPEC §4.1). Callers
-/// short-circuit `x == 0` before this is reached.
-#[inline]
-fn norm_shift_bsr(x: i32) -> u16 {
-    let m = if x < 0 { !(x as u32) } else { x as u32 };
-    let bsr = if m == 0 {
-        0 // `bsr` left its destination at the zero it was loaded with
-    } else {
-        31 - m.leading_zeros() as i32
-    };
-    (0x1e - bsr) as u16
-}
 
 /// `0x1031b980` — decide whether the pitch estimate is an octave too high, and
 /// halve it if so.
@@ -3687,7 +3616,7 @@ pub fn pitch_halve_decision(
 
     // Energy at the candidate spacing.
     let s1 = sum_bands(tail, sv, 6, 0x40);
-    let sh1 = if s1 == 0 { 0u16 } else { norm_shift_bsr(s1) };
+    let sh1 = if s1 == 0 { 0u16 } else { norm_bsr(s1) as u16 };
     let v1 = ((s1 as u32) << (sh1 as u32 & 0x1f)) as i32;
     let u2 = sh1.wrapping_neg(); // zero-extended -shift
     let m1 = ((v1 >> 16) as u16) as i16;
@@ -3700,7 +3629,7 @@ pub fn pitch_halve_decision(
 
     // Energy at half the candidate spacing.
     let s2 = sum_bands(tail, sv, 5, 0x40);
-    let sh2 = if s2 == 0 { 0u16 } else { norm_shift_bsr(s2) };
+    let sh2 = if s2 == 0 { 0u16 } else { norm_bsr(s2) as u16 };
     let v2 = ((s2 as u32) << (sh2 as u32 & 0x1f)) as i32;
     let u3 = sh2.wrapping_neg();
     let m2 = ((v2 >> 16) as u16) as i16;
@@ -4351,20 +4280,6 @@ fn shift64(v: i64, s: i16) -> i64 {
     } else {
         ((v as u64) << c) as i64
     }
-}
-
-/// The block-exponent bit scan exactly as the compiler emits it at
-/// `0x10315ef0`: a search initialised to 31, so a zero magnitude reports −1.
-/// Both reachable degenerate inputs (`0`, and `−1` which cannot occur because
-/// the operand is always a multiple of `0x8000`) are guarded by the caller.
-#[inline]
-fn norm30(x: i32) -> u16 {
-    if x == 0 {
-        return 0;
-    }
-    let m = if x < 0 { !(x as u32) } else { x as u32 };
-    let i = 31 - (m.leading_zeros() & 31) as i32;
-    (0x1e - i) as u16
 }
 
 // ---------------------------------------------------------------------------
@@ -5091,12 +5006,12 @@ pub fn detect_dual_tone(
         adopt_high = true;
     } else if hi_ok {
         let s2 = (((a2 as i32) << 16) >> 1).wrapping_add(((b2 as i32) << 16) >> 1);
-        let n2 = norm30(s2);
+        let n2 = norm_scan_or_zero(s2) as u16;
         let x2 = shift32(s2, n2 as i16) >> 16;
         let e2m = e2.wrapping_sub(n2);
 
         let s1 = (((a1 as i32) << 16) >> 1).wrapping_add(((b1 as i32) << 16) >> 1);
-        let n1 = norm30(s1);
+        let n1 = norm_scan_or_zero(s1) as u16;
         let x1 = shift32(s1, n1 as i16) >> 16;
 
         if mant_exp_gt(x2 as i16, e2m as i16, x1 as i16, e1.wrapping_sub(n1) as i16) {
@@ -7419,7 +7334,7 @@ pub fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     let sh1: u32 = if s1 == 0 {
         0
     } else {
-        norm_shift_batch1(s1) as u32 & 0xffff
+        norm_scan(s1 as i32) as u32 & 0xffff
     };
     let m1 = ((s1 << (sh1 & 0x1f)) >> 16) as i16 as i32;
     let sq = m1.wrapping_mul(m1).wrapping_mul(2);
@@ -7440,7 +7355,7 @@ pub fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     let sh2: u32 = if s2 == 0 {
         0
     } else {
-        norm_shift_batch1(s2) as u32 & 0xffff
+        norm_scan(s2 as i32) as u32 & 0xffff
     };
     let m2 = ((s2 << (sh2 & 0x1f)) >> 16) as i16 as i32;
 
@@ -7549,7 +7464,7 @@ pub fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c:
         let sh: i16 = if d == 0 {
             0
         } else {
-            norm_shift_batch1(d as u32) as i16
+            norm_scan(d as i32) as i16
         };
         mant = (((d as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
         exp = -sh;
@@ -7564,7 +7479,7 @@ pub fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c:
         let sh: i16 = if u == 0 {
             0
         } else {
-            norm_shift_batch1(u as u32) as i16
+            norm_scan(u as i32) as i16
         };
         exp = st[1].wrapping_sub(sh);
         mant = (((u as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
@@ -8793,11 +8708,7 @@ pub fn update_pitch_track(
     k: i16,
 ) -> i16 {
     let m = (*val as i32).wrapping_mul(k as i32).wrapping_mul(2);
-    let n = if m == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m) as u16
-    };
+    let n = if m == 0 { 0u16 } else { norm_scan(m) as u16 };
     let e = (*exp as i32).wrapping_add(0xfi32.wrapping_sub(n as i32));
 
     let mut oe: i16 = 0;
@@ -8810,11 +8721,7 @@ pub fn update_pitch_track(
     );
 
     let m2 = ((k as i32) + 1) << 16;
-    let n2 = if m2 == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m2) as u16
-    };
+    let n2 = if m2 == 0 { 0u16 } else { norm_scan(m2) as u16 };
     let mut oe2 = oe;
     let q = div_norm(
         (r as i32) << 16,
@@ -8847,20 +8754,12 @@ pub fn update_ratio_accum(x: i16, st: &mut [i16]) {
     let p = x as i32;
 
     let m1 = (st[2] as i32).wrapping_mul(p).wrapping_mul(2);
-    let n1 = if m1 == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m1) as u16
-    };
+    let n1 = if m1 == 0 { 0u16 } else { norm_scan(m1) as u16 };
     let ex = st[3].wrapping_sub(n1 as i16).wrapping_add(0xf);
     let v = (((m1 as u32) << (n1 as u32 & 0x1f)) as i32 >> 16) as i16;
 
     let m2 = (st[4] as i32).wrapping_mul(v as i32).wrapping_mul(2);
-    let n2 = if m2 == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m2) as u16
-    };
+    let n2 = if m2 == 0 { 0u16 } else { norm_scan(m2) as u16 };
     let e2 = st[5].wrapping_sub(n2 as i16).wrapping_add(ex);
     let mant2 = (((m2 as u32) << (n2 as u32 & 0x1f)) as i32 >> 16) as i16;
     let mut e7 = st[7];
@@ -8869,11 +8768,7 @@ pub fn update_ratio_accum(x: i16, st: &mut [i16]) {
     st[6] = r;
 
     let m3 = (v as i32).wrapping_mul(p).wrapping_mul(2);
-    let n3 = if m3 == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m3) as u16
-    };
+    let n3 = if m3 == 0 { 0u16 } else { norm_scan(m3) as u16 };
     let e3 = (ex as u16 as i32).wrapping_sub(n3 as i32).wrapping_add(0xf) as i16;
     let mant3 = (((m3 as u32) << (n3 as u32 & 0x1f)) as i32 >> 16) as i16;
     let mut e9 = st[9];
@@ -9061,19 +8956,11 @@ pub fn smooth_level(state: &mut [i16], level: i16) {
         )
     };
 
-    let n1 = if m1 == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m1) as u16
-    };
+    let n1 = if m1 == 0 { 0u16 } else { norm_scan(m1) as u16 };
     let e1 = ebase.wrapping_sub(n1 as i32) as i16;
     let a = (((m1 as u32) << (n1 as u32 & 0x1f)) as i32 >> 16) as i16;
 
-    let n2 = if m2 == 0 {
-        0u16
-    } else {
-        norm_exp_l1_batch1(m2) as u16
-    };
+    let n2 = if m2 == 0 { 0u16 } else { norm_scan(m2) as u16 };
     let b = (((m2 as u32) << (n2 as u32 & 0x1f)) as i32 >> 16) as i16;
 
     let mut e: i16 = 0;
@@ -9498,9 +9385,9 @@ pub fn blend_toward(
     }
 
     let pa = (ca as i32).wrapping_mul(x as i32).wrapping_mul(2);
-    let na = norm_exp_l1_batch2(pa as u32);
+    let na = norm_bsr_or_zero(pa as i32) as u16 as u32;
     let pb = (v as i32).wrapping_mul(cb as i32).wrapping_mul(2);
-    let nb = norm_exp_l1_batch2(pb as u32);
+    let nb = norm_bsr_or_zero(pb as i32) as u16 as u32;
 
     let mut e: i16 = 0;
     let m = add_norm(
@@ -9541,13 +9428,13 @@ pub fn log_scaled_product(
     let s = if p == 0 {
         0i16
     } else {
-        norm_shift_l1_batch2(p as u32) as i16
+        norm_bsr(p as i32) as i16
     };
     *exp = a_exp.wrapping_sub(s).wrapping_add(tail);
     *mant = high16(((p as u32) << (s as u32 & 0x1f)) as i32);
 
     let q = (0x20i32 - n as i32).wrapping_shl(0x19);
-    let nq = norm_exp_l1_batch2(q as u32);
+    let nq = norm_bsr_or_zero(q as i32) as u16 as u32;
     let m = add_norm(
         *mant,
         *exp,
@@ -9563,7 +9450,7 @@ pub fn log_scaled_product(
     let sl = if l == 0 {
         0i16
     } else {
-        norm_shift_l1_batch2(l as u32) as i16
+        norm_bsr(l as i32) as i16
     };
     *exp2 = 0xfi16.wrapping_sub(sl);
     high16(((l as u32) << (sl as u32 & 0x1f)) as i32) as u16 as u32
@@ -9668,9 +9555,9 @@ pub fn set_agc_defaults(st: &mut [i16], a: i16, b: i16, c: i16) {
 /// `st[0x28]`.
 pub fn update_smoothed_level(st: &mut [i16]) {
     let a = (st[0x25] as i32).wrapping_mul(0xcccc);
-    let na = norm_exp_l1_batch2(a as u32);
+    let na = norm_bsr_or_zero(a as i32) as u16 as u32;
     let b = (st[0x28] as i32).wrapping_mul(0xe666);
-    let nb = norm_exp_l1_batch2(b as u32);
+    let nb = norm_bsr_or_zero(b as i32) as u16 as u32;
 
     let mut e: i16 = 0;
     let m = add_norm(
@@ -9845,7 +9732,7 @@ pub fn subband_energy_update(
 
     for i in 0..8usize {
         let v = groups[8 + i] as u32;
-        let n = norm_exp_l1_batch2(v);
+        let n = norm_bsr_or_zero(v as i32) as u16 as u32;
         let vs = v << (n & 0x1f);
         let a = high16((st_b[MB + i] as i32).wrapping_mul(0xfeb8));
         let b = high16(mul_q15(vs as i32, 0xa3));
@@ -10128,14 +10015,14 @@ pub fn atan_bfp(x: i16, exp: i16, out_exp: &mut i16) -> i16 {
     // z = m^2 in block floating point.
     let xm = m as i32;
     let zw = xm.wrapping_mul(xm).wrapping_mul(2);
-    let n0 = norm_u16(zw);
+    let n0 = norm_scan_or_zero(zw) as u16 as u32;
     let ez = ((e as i32).wrapping_mul(2).wrapping_sub(n0 as i32)) as u32 & 0xffff;
     let z = high16(((zw as u32) << (n0 & 0x1f)) as i32) as i32;
 
     // Horner: (((c0*z + c1)*z + c2)*z + c3)*z*x + x
     let t = shift32(z.wrapping_mul(0xe38e), (ez.wrapping_sub(1) as u16) as i16);
     let a1 = t.wrapping_add(0xb6db_0000u32 as i32);
-    let n1 = norm_u16(a1);
+    let n1 = norm_scan_or_zero(a1) as u16 as u32;
     let s1 = ez
         .wrapping_add(2)
         .wrapping_add(0u32.wrapping_sub(n1).wrapping_sub(2) & 0xffff) as i32;
@@ -10147,7 +10034,7 @@ pub fn atan_bfp(x: i16, exp: i16, out_exp: &mut i16) -> i16 {
     );
 
     let a2 = t.wrapping_add(0x6666_0000);
-    let n2 = norm_u16(a2);
+    let n2 = norm_scan_or_zero(a2) as u16 as u32;
     let s2 = ez
         .wrapping_add(1)
         .wrapping_add(0u32.wrapping_sub(n2).wrapping_sub(2) & 0xffff) as i32;
@@ -10159,11 +10046,11 @@ pub fn atan_bfp(x: i16, exp: i16, out_exp: &mut i16) -> i16 {
     );
 
     let a3 = t.wrapping_add(0xaaab_0000u32 as i32);
-    let n3 = norm_u16(a3);
+    let n3 = norm_scan_or_zero(a3) as u16 as u32;
     let p = (high16(((a3 as u32) << (n3 & 0x1f)) as i32) as i32)
         .wrapping_mul(z)
         .wrapping_mul(2);
-    let n4 = norm_u16(p);
+    let n4 = norm_scan_or_zero(p) as u16 as u32;
     let s3 =
         (0u32.wrapping_sub(n3).wrapping_sub(1) & 0xffff).wrapping_add(ez.wrapping_sub(n4)) as i32;
     let r = shift32(
@@ -10188,7 +10075,11 @@ pub fn atan_bfp(x: i16, exp: i16, out_exp: &mut i16) -> i16 {
     };
 
     let sum = r.wrapping_add(qterm);
-    let sh = if sum == 0 { 0i16 } else { norm_e(sum) as i16 };
+    let sh = if sum == 0 {
+        0i16
+    } else {
+        norm_scan(sum) as i16
+    };
     let mant = high16(((sum as u32) << (sh as u32 & 0x1f)) as i32) as u16;
     if mant == 0 {
         *out_exp = 0;
@@ -10343,7 +10234,7 @@ pub fn noise_track_update(
     let w = (high16(t.wrapping_add(0x10000).wrapping_mul(0x4000)) as i32)
         .wrapping_mul(g1 as i32)
         .wrapping_mul(2);
-    let nw = norm_u16(w);
+    let nw = norm_scan_or_zero(w) as u16 as u32;
     let mut e8 = 0i16;
     let den = add_norm(
         c_m,
@@ -10376,7 +10267,11 @@ pub fn noise_track_update(
     let iv = mag as i32;
 
     let prod = (step as i32).wrapping_mul(iv).wrapping_mul(2);
-    let sh = if prod == 0 { 0i16 } else { norm_e(prod) as i16 };
+    let sh = if prod == 0 {
+        0i16
+    } else {
+        norm_scan(prod) as i16
+    };
     p7 = p7.wrapping_add(lc.wrapping_sub(sh));
     let am = *a_m;
     let ae = *a_e;
@@ -10510,7 +10405,7 @@ pub fn voicing_threshold(
 
     if (use_hist as i16) != 0 && band > 8 {
         let l = log2_q(st[0xa0 + idx], st[0xb0 + idx]);
-        let ln = norm_u16(l);
+        let ln = norm_scan_or_zero(l) as u16 as u32;
         let v = high16(shl_sat(
             ((l as u32) << (ln & 0x1f)) as i32,
             (0x0fu32.wrapping_sub(ln) as i32).wrapping_sub(exp) as i16,
@@ -10528,7 +10423,7 @@ pub fn voicing_threshold(
             >> 9;
         let mut e = 0i16;
         let m = pow2_frac(arg, &mut e);
-        let sh = if m == 0 { 0i16 } else { norm_e(m) as i16 };
+        let sh = if m == 0 { 0i16 } else { norm_scan(m) as i16 };
         *out_mant = high16(((m as u32) << (sh as u32 & 0x1f)) as i32);
         return e.wrapping_sub(sh);
     }
@@ -10701,7 +10596,7 @@ pub fn accumulate_weighted_diff(
         let nrm = if p == 0 {
             0u16
         } else {
-            (norm_shift(p as u32) as u16) & 0xffff
+            (norm_scan(p as i32) as u16) & 0xffff
         };
         let ne = (exp as u16).wrapping_sub(nrm).wrapping_add(w_e as u16) as i16;
         let m = ((p.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
@@ -10784,7 +10679,7 @@ pub fn extract_bit_pattern(word: i16, n: u16, scale: i16) -> u16 {
     let nrm = if v == 0 {
         0u16
     } else {
-        (norm_shift(v as u32) as u16) & 0xffff
+        (norm_scan(v as i32) as u16) & 0xffff
     };
     let mant = ((v.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
     let q = div32_half(0x3b39_c0ec, mant) as u16 as i16 as i32;
@@ -10949,7 +10844,7 @@ pub fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
     let nrm = if m == 0 {
         0u16
     } else {
-        (norm_shift(m as u32) as u16) & 0xffff
+        (norm_scan(m as i32) as u16) & 0xffff
     };
     let e = exp.wrapping_sub(nrm as i16);
     let mant = ((m.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
@@ -11039,16 +10934,6 @@ pub fn speech_activity_gate(state: &[i16], level: &mut i16, exp: &mut i16, flag:
 // module does not depend on another batch's private helpers).
 // ---------------------------------------------------------------------------
 
-/// `0x1e - bsr(|x|)`, the library's block-exponent search, with its two
-/// degenerate inputs intact: `x == 0` and `x == -1` fall through the
-/// `if (mag != 0)` guard with the search variable still at 31 and yield -1.
-/// Call sites that guard `x == 0` themselves are written to match.
-fn norm_shift(x: u32) -> i32 {
-    let mag = if (x as i32) < 0 { !x } else { x };
-    let i = 31 - (mag.leading_zeros() & 31) as i32;
-    0x1e - i
-}
-
 /// The 64-bit accumulate-then-normalise idiom shared by `0x10317140` and
 /// `0x1031c310`: sign-extend and sum `n` 32-bit words into a 64-bit
 /// accumulator, ask `norm64` (`0x10310150`) how far it must move to normalise,
@@ -11132,8 +11017,8 @@ pub fn band_ratio_weights(
 
     // Align two block-floating values to one above the larger exponent and add.
     let combine = |x: i32, ex: i32, y: i32, ey: i32| -> (i32, u32) {
-        let nx = nrm(x as u32);
-        let ny = nrm(y as u32);
+        let nx = norm_bsr_or_zero(x as i32) as u16;
+        let ny = norm_bsr_or_zero(y as i32) as u16;
         let ax = x.wrapping_shl(nx as u32 & 0x1f);
         let ay = y.wrapping_shl(ny as u32 & 0x1f);
         let e1 = ex.wrapping_sub(nx as i32);
@@ -11148,13 +11033,13 @@ pub fn band_ratio_weights(
     for k in 3..8usize {
         let dk = d[k] as i32;
         let (s1, e_s1) = combine(dk.wrapping_shl(16), exp_d, up16(f[k]), exp_f);
-        let n1 = nrm(s1 as u32);
+        let n1 = norm_bsr_or_zero(s1 as i32) as u16;
         let num = s1.wrapping_shl(n1 as u32 & 0x1f);
 
         let p = (a[k] as i32).wrapping_mul(dk).wrapping_mul(2);
         let q = (c[k] as i32).wrapping_mul(f[k] as i32).wrapping_mul(2);
         let (s2, e_s2) = combine(p, exp_d, q, exp_f);
-        let n2 = nrm(s2 as u32);
+        let n2 = norm_bsr_or_zero(s2 as i32) as u16;
 
         out[k] = if high16(num) == 0 {
             0x7fff
@@ -11235,7 +11120,7 @@ pub fn ratio_percent(a: u32, b: i32, exp: &mut i16) -> i16 {
     let d = (b as u32).wrapping_sub(a);
     let mut shifted = a;
     if (d as i32) > 0 {
-        let na = nrm(a);
+        let na = norm_bsr_or_zero(a as i32) as u16;
         // The difference is known positive here, so the original's magnitude
         // fold is skipped and the top-bit search runs on `d` directly.
         let mut i = 31i32;
@@ -11306,12 +11191,12 @@ pub fn track_level_ar(
         let mut r = m;
         if compare_scaled(new, new_exp, hi, e_hi) {
             let a = (m as i32).wrapping_mul(0xe666u32 as i32);
-            let na = nrm(a as u32);
+            let na = norm_bsr_or_zero(a as i32) as u16;
             let ea = e.wrapping_sub(na as i16);
             let ma = high16(a.wrapping_shl(na as u32 & 0x1f));
 
             let b = (new as i32).wrapping_mul(0xccccu32 as i32);
-            let nb = nrm(b as u32);
+            let nb = norm_bsr_or_zero(b as i32) as u16;
             let eb = new_exp.wrapping_sub(nb as i16).wrapping_sub(3);
 
             r = add_norm(ma, ea, high16(b.wrapping_shl(nb as u32 & 0x1f)), eb, &mut e);
@@ -11407,7 +11292,7 @@ pub fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
 
     let mut e = (exp.wrapping_sub(sh as u16 as i32).wrapping_add(1) & 0xffff) as u16 as i16;
     let dv = up16(den);
-    let nd = nrm(dv as u32);
+    let nd = norm_bsr_or_zero(dv as i32) as u16;
     let q = div_norm(
         lo as i32,
         e,
@@ -11420,7 +11305,7 @@ pub fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
     }
 
     let l = log2_q(q, e);
-    let n = nrm(l as u32);
+    let n = norm_bsr_or_zero(l as i32) as u16;
     let m = high16(l.wrapping_shl(n as u32 & 0x1f)) as i32;
     let s = ((0xfu32.wrapping_sub(n as u32) & 0xffff) as i32).wrapping_sub(5);
     let scaled = m.wrapping_mul(0xc0a8u32 as i32);
