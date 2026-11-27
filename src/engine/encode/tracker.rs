@@ -1,5 +1,6 @@
-//! Frame-level trackers: background level, noise floor, and the sixteen-band
-//! voicing / noise tracker that drives frame classification.
+//! Frame-level trackers: the sixteen-band noise-floor tracker, the long-term
+//! and background level smoothers it drives, and the frame classification
+//! built on them.
 
 use crate::engine::bfp::{add_norm, compare_scaled, div32_half, div_norm, norm_sum64, sub_norm};
 use crate::engine::fixed::{
@@ -11,38 +12,38 @@ use crate::engine::vector::copy16;
 
 /// Advance the encoder's frame-level trackers by one frame.
 ///
-/// This is the hub that owns the encoder's slow state: the background-noise
-/// estimate, the speech level, the voicing history and the frame counter. It
-/// is called once per 20 ms frame with the sixteen sub-band energies of that
-/// frame.
+/// This is the hub that owns the encoder's slow state: the per-band noise
+/// floors, the long-term and background levels, the classification history
+/// and the startup counter. It is called once per 20 ms frame with the
+/// sixteen sub-band energies of that frame.
 ///
 /// 1. **Age the history.** Three eight-word blocks at `state[0x81]`,
 ///    `state[0x89]` and `state[0x91]` (bytes `0x102`, `0x112`, `0x122`) are a
-///    three-frame ring of per-band voicing decisions; they are shifted one
-///    frame older, oldest first. The five words ending at `state[0x80]` and the
-///    three at `state[0x99..=0x9b]` are shifted the same way — a five-frame and
-///    a three-frame scalar history.
+///    three-frame history of how far each band pair stands above its noise
+///    floor; they are shifted one frame older, oldest first. The six words
+///    `state[0x7b..=0x80]` (the classified level) and the three at
+///    `state[0x99..=0x9b]` (band 0's own distance) are shifted the same way.
 /// 2. **Frame energy.** [`log_mean_energy`] reduces the sixteen
 ///    band energies to one log level, stored at `state[0x25]` (byte `0x4a`).
 /// 3. **Gain schedule.** When the long-term level `state[0x24]` is below
 ///    `-0x1400` the tracker is in a quiet passage and the gain handed to the
 ///    band tracker is `2^((level + 0x1400)·0.332 / 2^7) · 0.5437`, floored at
-///    an argument of `-0x352`; otherwise it is the fixed `0x459a`. So the
-///    per-band adaptation is slowed down in quiet frames and runs at a constant
-///    rate once the level is up. The two arms **agree exactly at the
-///    threshold**: at `level == -0x1400` the exponent argument is zero, so
-///    `pow2_scaled` returns Q15 one and `hi16(0x8000 · 0x8b34)` is `0x459a`.
-///    The schedule is continuous and `0x459a` is not an independent constant —
-///    it is `0x8b34` (0.5437) evaluated at unity gain.
-/// 4. **Band tracker.** [`band_voicing_tracker`] does the actual
-///    per-band work and returns the frame's level estimate, with a scaled noise
-///    peak through its out-parameter.
-/// 5. **Level smoothing and classification.** [`smooth_level`]
-///    updates the attack/release pair from the tracker's level; the larger of
-///    the level and the noise peak then goes through [`level_penalty`]
-///    ([`level_penalty`]), whose return value is this frame's classification bit.
-///    A zero bit — the frame counts as background — also runs
-///    [`update_smoothed_level`].
+///    an argument of `-0x352`; otherwise it is the fixed `0x459a`. The two
+///    arms **agree exactly at the threshold**: at `level == -0x1400` the
+///    exponent argument is zero, so `pow2_scaled` returns Q15 one and
+///    `hi16(0x8000 · 0x8b34)` is `0x459a`. The schedule is continuous and
+///    `0x459a` is not an independent constant — it is `0x8b34` (0.5437)
+///    evaluated at unity gain.
+/// 4. **Band tracker.** [`band_voicing_tracker`] does the actual per-band
+///    work. It is handed the hold length `state[0x27]` and returns the
+///    frame's mean distance above the noise floor, with a scaled peak
+///    distance through its out-parameter.
+/// 5. **Level smoothing and classification.** [`smooth_level`] updates the
+///    long-term level, choosing its rate from the tracker's return value; the
+///    larger of that value and the peak then goes through [`level_penalty`],
+///    whose result is stored at `state[0x7b]` and whose return value is this
+///    frame's classification bit. A zero bit — the frame counts as background
+///    — also runs [`update_smoothed_level`].
 /// 6. **Bookkeeping.** The startup counter at `state[0x9c]` saturates at 8 (the
 ///    band tracker uses `< 8` to mean "still initialising"), and the
 ///    classification bit is shifted into the history word `state[0x22]`.
@@ -50,10 +51,6 @@ use crate::engine::vector::copy16;
 /// `bands` is the sixteen 32-bit band energies at block exponent `exp`; `den`
 /// is the divisor that turns their sum into a mean and doubles as the band
 /// tracker's fundamental term, so it must be neither `0` nor `-1`.
-///
-/// The reference passes the address of its own `state` argument as the band
-/// tracker's out-parameter and then reads the low half back as the noise peak;
-/// per SPEC §4.2 that is a reused stack slot, modelled here as a local.
 ///
 /// Reference routine: `0x1031d810`.
 pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den: i16) {
@@ -107,8 +104,10 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
     state[0x22] = state[0x22].wrapping_mul(2) | (pen as i16);
 }
 
-/// Attack/release smoother for the level tracker at state words
-/// `0x24` (smoothed, byte `0x48`) and `0x25` (instantaneous, byte `0x4a`).
+/// Attack/release smoother for the long-term level at state word `0x24`
+/// (byte `0x48`), driven by the frame's log energy at word `0x25` (byte
+/// `0x4a`). `level` is the band tracker's frame measure and only selects the
+/// rate; "new" below is word `0x25` and "old" word `0x24`.
 ///
 /// Three coefficient pairs are selected by how loud the frame is and whether
 /// the level is rising:
@@ -119,9 +118,9 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
 /// | rising, or `level > 0x2000` | `0xa3d8` (0.64) | `0xfd70` (0.99) | 1 |
 /// | otherwise | `0x8312` (0.51) | `0xffbe` (~1.0) | −2 |
 ///
-/// The multipliers are **unsigned Q16 fractions**; the immediates are 32-bit
-/// `imul` constants, not sign-extended words. A falling level that is already
-/// below −0x2800 is left exactly where it is (a floor, not a decay).
+/// The multipliers are **unsigned Q16 fractions**, not negative Q15 words.
+/// In the last row, an old value already at or below −0x2800 is left exactly
+/// where it is (a floor, not a decay).
 ///
 /// Each pair is a one-pole smoother `y = α·new + (1−α)·old` in disguise: the
 /// exponent gap between the two terms is 3, 6 and 9 bits, so the new-sample
@@ -181,14 +180,16 @@ fn smooth_level(state: &mut [i16], level: i16) {
     state[0x24] = (shift32((r as i32) << 16, e.wrapping_sub(7)) >> 16) as i16;
 }
 
-/// One step of the two-pole level smoother held at `state+0x50`.
+/// One step of the background-level smoother held at `state+0x50`.
 ///
-/// `new = 0.8 · state[0x4a] · 2^4 + 0.9 · state[0x50] · 2^7`, computed in block
-/// floating point (`0xcccc` and `0xe666` are *unsigned* Q16 0.8 and 0.9) and
-/// written back to `state+0x50` requantised to exponent 7.
+/// `new = 0.8 · st[0x25] · 2^4 + 0.9 · st[0x28] · 2^7` — that is,
+/// `0.1·frame + 0.9·old` — computed in block floating point (`0xcccc` and
+/// `0xe666` are *unsigned* Q16 0.8 and 0.9) and written back to `st[0x28]`
+/// requantised to exponent 7. A requantising right shift of more than 30
+/// leaves only the sign.
 ///
-/// `st` is the state block viewed as `i16`, so the two words are `st[0x25]` and
-/// `st[0x28]`.
+/// `st[0x25]` (byte `0x4a`) is the frame's log energy. The caller runs this
+/// only on frames classed as background.
 ///
 /// Reference routine: `0x1031ebf0`.
 fn update_smoothed_level(st: &mut [i16]) {
@@ -217,19 +218,30 @@ fn update_smoothed_level(st: &mut [i16]) {
 
 /// Apply the frame-classification penalty to a level word.
 ///
-/// Reads the tracker's recent-peak history — `state[0x24]`/`state[0x25]` (a
-/// long- and a short-term level), the flag word `state[0x22]`, the hangover
-/// count `state[0x26]` and the frame counter `state[0x9c]` — and subtracts a
-/// penalty from `*level` in the log domain (Q16 of the level word). The
-/// penalty is a five-segment piecewise-linear function of the level
-/// *difference* `(state[0x25] - state[0x24]) << 16`, breaking at −0x14000000,
-/// −0x1e000000, −0x28000000 and −0x32000000, with slopes `0xccca`, `-0xcccc/2`
-/// and `0x33328`; the deepest segment additionally requires at least two set
-/// bits in the low 18 of the flag word (`popcount_bits`, [`popcount_bits`]).
+/// Reads the long-term level `state[0x24]`, the frame's log energy
+/// `state[0x25]`, the background level `state[0x28]`, the classification
+/// history `state[0x22]`, the gate word `state[0x26]` and the startup counter
+/// `state[0x9c]`, and subtracts a penalty from `*level`, working in Q16.
 ///
-/// Nothing happens at all unless the hangover count (as `state[0x26] << 8`)
-/// exceeds −0x5a00 and is at least `state[0x25]`. Returns 1 if the resulting
-/// level is strictly positive, 0 otherwise.
+/// Nothing is subtracted unless the gate — the low byte of `state[0x26]`,
+/// sign-extended and scaled by 256 — exceeds −0x5a00 and is at least
+/// `state[0x25]`. Then, with `d = state[0x25] - state[0x24]`, the first
+/// matching case applies:
+///
+/// * startup counter below 8: `0x3800`;
+/// * `d` above about −0x1400 (`-0x13fffb00` in Q16) and either the previous
+///   frame classed active (bit 0 of the history) or the long-term level less
+///   than `0x800` above the background level: `0x0999.8`;
+/// * `d` above −0x1400: `0x1000`;
+/// * `d` above −0x1e00, −0x2800 or −0x3200: three linear segments along which
+///   the penalty rises from `0x1000` to `0x1800`, on to `0x1c00`, and on to
+///   `0x3c00` (slope constants `0xccca`, `0xcccc / 2` and `0x33328`). The
+///   last segment also requires at least two set bits in the low 18 of the
+///   history ([`popcount_bits`]);
+/// * otherwise: `0x1c00`.
+///
+/// The penalised level's high word is written back to `*level`. Returns 1 if
+/// it is strictly positive, 0 otherwise.
 ///
 /// Reference routine: `0x1031e080`.
 fn level_penalty(state: &[i16], level: &mut i16) -> i32 {
@@ -281,9 +293,7 @@ fn level_penalty(state: &[i16], level: &mut i16) -> i32 {
 /// normalisation exponent as the shift, and biased by `0x4ba7000`. A zero
 /// quotient or an exponent below -31 returns the floor `-0x59ff`.
 ///
-/// The `iVar8 / 0xaa16 + (iVar8 >> 31)` in the decompilation is the decompiler's
-/// rendering of `(iVar8 * 0xc0a8) >> 31`; that branch is only reached when the
-/// shift count is exactly 31.
+/// A right shift of more than 30 in that scaling is taken as exactly 31.
 ///
 /// Domain: `den` must be neither `0` nor `-1` — both normalise to a zero
 /// divisor mantissa and fault.
@@ -331,46 +341,58 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
     t.wrapping_add(0x4ba_7000) >> 16
 }
 
-/// The encoder's sixteen-band voicing / noise tracker.
+/// The sixteen-band noise-floor tracker.
 ///
 /// This is the per-frame update that turns the sixteen sub-band energies into
-/// the voicing decision inputs, the background-noise estimate and the frame
-/// SNR. It is a large sequencer, so the shape first:
+/// each band's log energy and noise floor, and into the frame measures built
+/// on the distance between the two. It is a large sequencer, so the shape
+/// first:
 ///
 /// **Per-frame set-up.** `0x5b95 / f0` (a [`div_norm`] of the constant
 /// `0x5b950000` by the normalised fundamental) is the frame's harmonic density
 /// term, carried into every band. [`band_gain_envelope`] builds the sixteen
-/// per-band gains from the retained level pair at state `0x52` / `0x72`. A
-/// tracking step `0.2 · (lvl - ref)` is derived from the two level words at
-/// state `0x48` / `0x50` and clamped into `[0x100, 0x200]`; a level below
+/// per-band gains from the retained floors at state `0x52` / `0x72`. A
+/// tracking step `0.2 · (lvl - ref)` is derived from the long-term and
+/// background levels at state `0x48` / `0x50` and clamped into
+/// `[0x100, 0x200]` (1.0 to 2.0 at exponent 7); a long-term level below
 /// `-0x1900` (very quiet) forces the maximum step.
 ///
-/// **Per band `i` of 16.** The new energy `new[i]` and the retained energy
-/// `state[i]` are normalised and summed ([`add_norm`]), and
-/// [`log_scaled_product`] takes the base-2 logarithm of that sum scaled by the
-/// density term — this is the band's log energy, the quantity everything
-/// downstream works in. Which tracker updates the band then depends on the
-/// hangover counter at state `0x138`:
+/// **Per band `i` of 16.** The new energy `new[i]` and the previous frame's
+/// energy `state[i]` (exponent at state `0xf2`) are normalised and summed
+/// ([`add_norm`]), and [`log_scaled_product`] takes the base-2 logarithm of
+/// that sum scaled by the density term — this is the band's log energy, the
+/// quantity everything downstream works in. The band's floor (state `0x52` /
+/// `0x72`) and running minimum (state `0x92` / `0xb2`) then update by one of
+/// three paths:
 ///
-/// * counter below 8 — still in a transient — [`update_pitch_track`] folds the
-///   observation into the running mean;
-/// * otherwise, if the log energy exceeds the retained level plus the tracking
-///   step ([`compare_scaled`]), [`blend_toward`] snaps the level upward;
-/// * otherwise the band's own hangover word at state `0xd2` selects between
-///   [`track_level_ar`] (attack/decay) and a hard reset to `0x7fff @ 2^5`.
+/// * startup counter at state `0x138` below 8: [`update_pitch_track`] makes
+///   the floor the running mean of the log energies seen so far;
+/// * otherwise, if the log energy is below the floor plus the tracking step
+///   ([`compare_scaled`]): [`blend_toward`] moves the floor towards it;
+/// * otherwise the band stands above its floor, and the floor is held while
+///   the band's countdown at state `0xd2` runs. [`track_level_ar`] follows
+///   the minimum of the log energy meanwhile; when the countdown reaches
+///   zero that minimum is promoted to the floor and the search restarts from
+///   the maximum, `0x7fff @ 2^5`.
 ///
-/// [`accumulate_weighted_diff`] then accumulates `|retained - observed|`
-/// weighted by the band energy over the low six bands — the weighted spectral
-/// distortion — and [`noise_track_update`] folds the band into the
-/// background-noise running/peak pair, gated by the band gain envelope.
+/// The first two paths also restart the minimum, and every path but the
+/// counting-down one reloads the countdown from `passthru`.
 ///
-/// **Outputs.** Band pairs are combined ([`add_norm`]) and written as eight
-/// words from state `0x102`; band 0's raw level goes to state `0x132`; the
-/// 64-bit sum of all sixteen log energies drives the long-term level at state
-/// `0x13a` through a `0.602 / 0.8` one-pole (whose weights do not sum to one —
-/// the tracker has a net gain of ≈1.4); state `0xf4` receives the weighted
-/// distortion, `*peak` the scaled noise peak, `0xf2` the input exponent, and
-/// the return value is the noise floor estimate.
+/// [`accumulate_weighted_diff`] then forms the band's distance (log energy
+/// less floor) and accumulates its magnitude, weighted by the band energy,
+/// over the low six bands, and [`noise_track_update`] folds the same
+/// magnitude into a sum weighted by `gain` and the band gain envelope, and
+/// into the peak over adjacent band pairs.
+///
+/// **Outputs.** The signed distances of each band pair are summed
+/// ([`add_norm`]) and written as eight words from state `0x102`; band 0's own
+/// distance goes to state `0x132`; the mean of the sixteen log energies
+/// drives the mean-level word at state `0x13a` through a `0.602 / 0.8`
+/// one-pole (whose weights do not sum to one — it settles at about three
+/// times its input); state `0xf4` receives the energy-weighted mean
+/// distance, `*peak` 0.2 of the pair peak, and `0xf2` the input exponent for
+/// the next frame's retained energies. The return value is the gain-weighted
+/// mean distance, in Q15 at exponent 3, rounded with saturation.
 ///
 /// Domain: the divides inside want non-degenerate inputs — a zero `f0` or a
 /// zero smoothing denominator faults in [`div_norm`].
@@ -458,10 +480,10 @@ fn band_voicing_tracker(
         ) as u16;
         e_sum = e_sum.wrapping_sub(1);
 
-        let mut floor_m = state[0x29 + i] as u16; // retained level mantissa
-        let mut floor_e = state[0x39 + i] as u16; // retained level exponent
-        let mut min_m = state[0x49 + i] as u16;
-        let mut min_e = state[0x59 + i] as u16;
+        let mut floor_m = state[0x29 + i] as u16; // retained floor mantissa
+        let mut floor_e = state[0x39 + i] as u16; // retained floor exponent
+        let mut min_m = state[0x49 + i] as u16; // running minimum mantissa
+        let mut min_e = state[0x59 + i] as u16; // running minimum exponent
 
         let mut d_mant: i16 = 0;
         let mut d_exp: i16 = 0;
@@ -480,7 +502,7 @@ fn band_voicing_tracker(
         let mut thr_e: i16 = 0;
         let thr = add_norm(floor_m as i16, floor_e as i16, step as i16, 7, &mut thr_e) as u16;
 
-        let hang = state[0x9c]; // state + 0x138
+        let hang = state[0x9c]; // startup counter, state + 0x138
         let ret: u16;
         if hang < 8 {
             let mut c = min_m as i16;
@@ -513,7 +535,7 @@ fn band_voicing_tracker(
             min_m = oa as u16;
             min_e = ob as u16;
         } else {
-            let age = state[0x69 + i]; // state + 0xd2
+            let age = state[0x69 + i]; // hold countdown, state + 0xd2
             if age > 0 {
                 let mut m = min_m as i16;
                 let mut e = min_e as i16;
@@ -521,6 +543,8 @@ fn band_voicing_tracker(
                 min_m = m as u16;
                 min_e = e as u16;
             } else {
+                // The hold has run out: promote the minimum to the floor and
+                // restart the minimum search from the maximum.
                 floor_m = min_m;
                 floor_e = min_e;
                 ret = passthru as u16;
@@ -597,9 +621,9 @@ fn band_voicing_tracker(
         sum = sum.wrapping_add(shift32(up16(log_m), log_e.wrapping_sub(7)) as i64);
     }
 
-    // Long-term level, a one-pole whose weights deliberately do not sum to 1:
+    // Mean-level word, a one-pole whose weights deliberately do not sum to 1:
     // 0x9a1c/2^16 = 0.602 on the frame mean, 0xcccc/2^16 = 0.8 on the retained
-    // value, so the tracker has a net gain of about 1.4.
+    // value, so it settles at about three times the mean.
     let mean = (((sum >> 4) as i32).wrapping_add(0x0700_0000) >> 16) as i16;
     state[0x9d] = high16(
         (mean as i32)
@@ -638,17 +662,16 @@ fn band_voicing_tracker(
     (r >> 16) as u16
 }
 
-/// Fold a new observation into a block-floating-point running
-/// mean and reset the confidence pair that goes with it.
+/// Fold a new observation into a block-floating-point running mean and
+/// restart the running minimum that goes with it.
 ///
-/// `*val`/`*exp` is the accumulator. The new term `(*val · k)` is normalised
-/// and [`add_norm`]-ed with the caller-supplied `(add, add_exp)`; the sum is
-/// then divided by `k + 1` so the accumulator holds a mean over `k+1` terms.
-/// `*conf` is slammed to `0x7fff` and `*age` to 5 — the "fully confident, five
-/// frames to live" reset that accompanies a new estimate.
+/// `*val`/`*exp` is the mean of `k` terms. `(*val · k)` is normalised and
+/// [`add_norm`]-ed with the new term `(add, add_exp)`; the sum is then
+/// divided by `k + 1`, so the accumulator holds the mean over `k + 1` terms.
+/// `*conf` and `*age` are the mantissa and exponent of the caller's running
+/// minimum, reset to the maximum `0x7fff @ 2^5`.
 ///
-/// The return value is `passthru` in `ax`; the top half of `eax` is a leftover
-/// pointer, so only the low 16 bits are meaningful.
+/// Returns `passthru` unchanged.
 ///
 /// Reference routine: `0x1031dbc0`.
 fn update_pitch_track(
@@ -694,15 +717,14 @@ fn update_pitch_track(
 
 /// Leaky blend of a level towards a new observation.
 ///
-/// Normally `new = 0.8·x·2^(x_exp-3) + 0.9·old`, i.e. the observation is
-/// attenuated by a further factor of 8 relative to the retained level. If the
-/// observation both exceeds the retained level *and* exceeds `-0x7000 @ 2^5`,
-/// the weights switch to 0.5/0.5 at the observation's own exponent, so the
-/// tracker snaps upwards quickly and decays slowly.
+/// Normally `new = 0.8·x·2^(x_exp-3) + 0.9·old`, i.e. `0.1·x + 0.9·old`. If
+/// the observation is both below the retained level *and* below
+/// `-0x7000 @ 2^5` (−28), the weights switch to 0.5/0.5 at the observation's
+/// own exponent, so the level drops quickly onto a very quiet input.
 ///
-/// `0x6666`, `0x7333` and `0x4000` are Q15 0.8, 0.9 and 0.5. The two scratch
-/// outputs are unconditionally set to `0x7fff` and `5`. The return value is
-/// argument 7 passed straight through (only `ax` is meaningful).
+/// `0x6666`, `0x7333` and `0x4000` are Q15 0.8, 0.9 and 0.5. `*out_a` and
+/// `*out_b` — the mantissa and exponent of the caller's running minimum — are
+/// unconditionally reset to `0x7fff` and `5`. Returns `ret` unchanged.
 ///
 /// Reference routine: `0x1031dcb0`.
 fn blend_toward(
@@ -805,10 +827,9 @@ fn log_scaled_product(
 /// starting at `mean + 0x2800` and falling by `0x266.6` per band, minus the
 /// band's own level, clamped into `[0x400, 0x2800]`.
 ///
-/// The band term is *negated* before shifting — the decompiler drops the
-/// `neg`, so the shape is `ramp - level`, not `ramp + level`. Finally the
-/// whole envelope is normalised so the 16 values sum to a constant, by scaling
-/// with `0x3ffffff / (sum >> 4) / 2`.
+/// The band level enters *negated*, so the shape is `ramp - level`, not
+/// `ramp + level`. Finally the whole envelope is normalised so the 16 values
+/// sum to a constant, by scaling with `0x3ffffff / (sum >> 4) / 2`.
 ///
 /// Reference routine: `0x1031d4f0`.
 fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
@@ -846,22 +867,26 @@ fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
     }
 }
 
-/// Update the running / peak level pair of the noise tracker.
+/// Fold one band into the tracker's weighted distance sums and its peak.
 ///
-/// With `d_m == 0` the call is the frame boundary: the running level in
-/// `(cur_m, cur_e)` is promoted to the peak in `(max_m, max_e)` if it is
-/// larger, and the running level is reset. Otherwise one measurement is
-/// folded in:
+/// `(c_m, c_e)` is the band energy, `(d_m, d_e)` its log energy and
+/// `(e_m, e_e)` its floor; `sel` is the band index, `g1` the frame gain and
+/// `g2` the band's envelope gain.
 ///
-/// * a smoothing weight is built from `sel` (`1 - sel/16` in Q30, times `g1`)
-///   and `(c_m, c_e) / (that + (c_m, c_e))` gives a normalised step, scaled by
+/// With `d_m == 0` nothing is measured: the pending level in `(cur_m, cur_e)`
+/// is promoted to the peak in `(max_m, max_e)` if it is larger, and cleared.
+/// Otherwise:
+///
+/// * a weight is built from `sel` (`1 - sel/32`, times `g1`), and
+///   `(c_m, c_e) / (that + (c_m, c_e))` gives a normalised step, scaled by
 ///   `g2`;
-/// * that step accumulates into `(b_m, b_e)`, and the step times the magnitude
-///   of `(d) - (e)` accumulates into `(a_m, a_e)`;
-/// * the running level becomes that magnitude, optionally halved (`sel == 0`)
-///   or scaled by 0.75 (`sel == 1`) when the frame is quiet or far below the
-///   reference (`lvl - ref_lvl > 0x800`, or `lvl < -0x1900`);
-/// * the peak is raised to the new running level if it exceeds it.
+/// * that step accumulates into `(b_m, b_e)`, and the step times the
+///   magnitude of `(e) - (d)` accumulates into `(a_m, a_e)`;
+/// * the band's level is that magnitude, halved for `sel == 0` or scaled by
+///   0.75 for `sel == 1` when `lvl - ref_lvl > 0x800` or `lvl < -0x1900`;
+/// * the peak is raised to the sum of this band's level and the previous
+///   band's (the pending level) if that is larger, and this band's level
+///   becomes the pending one.
 ///
 /// Domain: the smoothing denominator must be non-zero, i.e.
 /// `add_norm(c_m, c_e, …) != 0`.
@@ -977,16 +1002,15 @@ fn noise_track_update(
     *cur_e = saved_e;
 }
 
-/// Accumulate one band's weighted voicing error.
+/// Form one band's difference `b - a` and accumulate its weighted magnitude.
 ///
-/// `|a - b|` is formed as a block-floating value by running `sub_norm`
-/// ([`sub_norm`]) both ways round and keeping whichever difference came out
-/// non-negative; that difference is reported through `out_m`/`out_e`
-/// (`out_*` always carry the `a - b` direction, not the chosen one). For the
-/// first six bands (`idx < 6`) the magnitude is multiplied by the band weight
-/// `w`, renormalised, and added into the running error accumulator
-/// `(acc_m, acc_e)` while `w` itself is added into `(wsum_m, wsum_e)` — so the
-/// caller ends up with a weighted mean.
+/// The signed difference `(b) - (a)` is reported through `out_m`/`out_e`. Its
+/// magnitude is found by running [`sub_norm`] both ways round and keeping
+/// whichever result is non-negative. For the first six bands (`idx < 6`) the
+/// magnitude is multiplied by the band weight `(w_m, w_e)`, renormalised, and
+/// added into the running accumulator `(acc_m, acc_e)`, while the weight
+/// itself is added into `(wsum_m, wsum_e)` — so the caller ends up with a
+/// weighted mean.
 ///
 /// Reference routine: `0x1031d970`.
 fn accumulate_weighted_diff(
@@ -1025,19 +1049,20 @@ fn accumulate_weighted_diff(
     }
 }
 
-/// Attack/decay tracker for a block-floating-point level.
+/// Follow the minimum of a block-floating-point level.
 ///
-/// `(*mant, *exp)` is the tracked level and `new@new_exp` the frame's value.
-/// Three regimes:
+/// `(*mant, *exp)` is the tracked minimum, `new@new_exp` the frame's value
+/// and `thr@7` the tracking step. Three regimes:
 ///
-/// - `new` above `level - 1.0` (the [`sub_norm`] of `0x4000@2`): the tracker
-///   jumps straight to `new` — instant attack.
-/// - `new` above `level + thr@7`: the level moves to `0.9·level + 0.1·new`
-///   (`0xcccc` is 0.8 and the extra `-3` on its exponent makes it 0.1).
-/// - otherwise: the level is left alone.
+/// - `new` more than 2.0 below the minimum (below the [`sub_norm`] of
+///   `0x4000@2` from it): the minimum jumps straight to `new`.
+/// - otherwise, `new` below `minimum + thr@7`: the minimum moves to
+///   `0.9·minimum + 0.1·new` (`0xcccc` is 0.8 and the extra `-3` on its
+///   exponent makes it 0.1).
+/// - otherwise: the minimum is left alone.
 ///
 /// `0xe666` and `0xcccc` are *unsigned* Q16 fractions (0.9, 0.8), not negative
-/// Q15 values. Returns `hold - 1`, the caller's hangover counter.
+/// Q15 values. Returns `hold - 1`, the caller's countdown.
 ///
 /// Reference routine: `0x1031da80`.
 fn track_level_ar(

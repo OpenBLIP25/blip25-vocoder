@@ -8,8 +8,8 @@ use crate::engine::fixed::{
 };
 use crate::engine::params::{copy_params_spectrum, harmonic_count};
 
-/// Decide which parameters a frame should be synthesised from
-/// when the payload said "repeat".
+/// Decide which parameters a half-frame should be synthesised from, filling
+/// in for a frame that carried no new spectrum.
 ///
 /// `cur` and `prev` are two decoded parameter blocks (words: `[0]` frame
 /// class, `[1]` a repeat tag, `[2]` `L`, `[4..6]` the packed voicing dibits,
@@ -17,8 +17,8 @@ use crate::engine::params::{copy_params_spectrum, harmonic_count};
 /// `[0x43]` a hangover counter). `dst` receives the block synthesis will use.
 ///
 /// A repeat tag of `0xff` on **both** blocks means the frame carried no new
-/// spectrum, and the four cases below decide what to play instead. Any other
-/// tag is an ordinary frame: `dst` is just [`copy_params_spectrum`] of `cur`.
+/// spectrum, and the cases below decide what to play instead. Any other tag
+/// is an ordinary frame: `dst` is just [`copy_params_spectrum`] of `cur`.
 ///
 /// * `prev` is a silence frame (class 2): copy `cur` but keep `dst`'s own
 ///   voicing word and level, and — unless `cur` is silence too — halve the
@@ -29,12 +29,9 @@ use crate::engine::params::{copy_params_spectrum, harmonic_count};
 ///   neighbours resampled onto the new grid
 ///   ([`average_neighbour_envelopes`]).
 /// * `cur` is silence: play `prev` instead unless `prev` has been repeating
-///   for two frames or is itself a class-3 (tone) frame. Then either decay the
-///   level by `0x5000` per frame, or — once it has run out — force every band
-///   unvoiced (`mask &= 0x55555555`) and mute.
-///
-/// The fourth argument the reference passes to `average_neighbour_envelopes` is
-/// not read by it; the prototype simply has one parameter more than the body.
+///   for two frames or is itself a class-3 (tone) frame. Then, while word 7
+///   is positive, lower it by `0x5000`; once it is not, clear the high bit of
+///   every voicing dibit (`mask &= 0x55555555`) and zero word 7.
 ///
 /// Reference routine: `0x10314980`.
 pub(crate) fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
@@ -74,8 +71,8 @@ pub(crate) fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
     };
     copy_params_spectrum(dst, src);
     if dst[7] > 0 {
-        // `((x << 16) - 0x4fff0001) >> 16` is `x - 0x5000`: the constant is
-        // `0x5000 << 16` less `0xffff`, so the low half never borrows.
+        // The reference forms this as `((x << 16) - 0x4fff0001) >> 16`, which
+        // is `x - 0x5000` with 16-bit wraparound.
         dst[7] = dst[7].wrapping_sub(0x5000);
     } else {
         write_i32(dst, 4, ((read_i32(dst, 4) as u32) & 0x5555_5555) as i32);
@@ -83,22 +80,22 @@ pub(crate) fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
     }
 }
 
-/// Combine two harmonic records' amplitudes according to their
-/// voicing masks.
+/// Choose the fundamental for a frame interpolated between two parameter
+/// blocks, according to their voicing patterns.
 ///
-/// A record is `i16` words with a 32-bit voicing mask at byte `+8` (words 4–5)
-/// and a Q15 amplitude at byte `+0xc` (word 6). The masks are packed dibits: an
-/// odd bit set (`& 0x55555555`) means "voiced somewhere", an even bit set
-/// (`& 0xaaaaaaaa`) means "unvoiced somewhere".
+/// `a` and `b` are parameter blocks: a 32-bit voicing pattern in words 4–5
+/// and the Q15 fundamental `w0` in word 6. The patterns are packed dibits;
+/// the low bit of a dibit (`& 0x55555555`) marks a voiced band and the high
+/// bit (`& 0xaaaaaaaa`) a band in the third voicing state.
 ///
-/// If `b` has voiced content and the free-standing mask `flags` has no unvoiced
-/// content, the result is `sqrt(a.amp · b.amp)` — the geometric mean, evaluated
-/// by [`sqrt_to_exp`] ([`sqrt_to_exp`]) on the doubled product at input exponent
-/// −8 and output exponent −4 — provided `a` also has voiced content; if `a` is
-/// wholly unvoiced the result is `b`'s amplitude unchanged. In every other case
-/// `a`'s amplitude passes through.
+/// If `b` has a voiced band and the free-standing pattern `flags` has no
+/// high dibit bit set, the result is `sqrt(a.w0 · b.w0)` — the geometric
+/// mean, evaluated by [`sqrt_to_exp`] on the doubled product at input
+/// exponent −8 and output exponent −4 — provided `a` also has a voiced band;
+/// if `a` has none the result is `b`'s `w0` unchanged. In every other case
+/// `a`'s `w0` passes through.
 ///
-/// The reference returns `movzx eax,ax`, so only the low 16 bits are meaningful.
+/// The result is zero-extended from 16 bits.
 ///
 /// Reference routine: `0x10314a90`.
 fn merge_voiced_amplitude(flags: u32, a: &[i16], b: &[i16]) -> u16 {
@@ -112,22 +109,22 @@ fn merge_voiced_amplitude(flags: u32, a: &[i16], b: &[i16]) -> u16 {
     a[6] as u16
 }
 
-/// Average the two neighbouring frames' spectral envelopes onto
-/// the current frame's harmonic grid.
+/// Average the two neighbouring frames' spectral envelopes onto the current
+/// frame's harmonic grid.
 ///
-/// Both neighbours are resampled by [`interp_envelope`] from
-/// their own fundamental onto this frame's, then averaged elementwise with a
-/// floor-halving 48-bit add (`shrd`/`sar`, i.e. `(a + b) >> 1`) and clamped to
-/// the codec's symmetric log-magnitude range `±0x77ff`. The result is written
-/// into the current frame's own envelope slot, and the tail out to harmonic 55
-/// is filled by repeating the last live harmonic so downstream code can index
-/// the full 56 words unconditionally.
+/// Both neighbours are resampled by [`interp_envelope`] from their own
+/// fundamental onto this frame's, then averaged elementwise as
+/// `(a + b) >> 1` (rounding towards −∞) and clamped to the codec's symmetric
+/// log-magnitude range `±0x77ff`. The result is written into the current
+/// frame's own envelope slot, and the tail out to harmonic 55 is filled by
+/// repeating the last live harmonic so downstream code can index the full 56
+/// words unconditionally.
 ///
 /// Each parameter block is addressed in words: `[2]` is `L`, `[6]` is the
 /// fundamental `w0`, and `[8 ..= 0x3f]` the 56-point envelope.
 ///
 /// Domain: `1 <= cur[2] <= 0x38`, and both neighbours' `w0` non-zero (a zero
-/// divisor faults inside `ratio_q16`).
+/// divisor faults inside [`ratio_q16`]).
 ///
 /// Reference routine: `0x10314ae0`.
 fn average_neighbour_envelopes(cur: &mut [i16], prev: &[i16], next: &[i16]) {
@@ -159,22 +156,24 @@ fn average_neighbour_envelopes(cur: &mut [i16], prev: &[i16], next: &[i16]) {
     }
 }
 
-/// Resample a 56-point spectral envelope onto `n` points at the
-/// rate `num/den`, with linear interpolation between neighbours.
+/// Resample a 56-point spectral envelope onto `n` points at the rate
+/// `num/den`, with linear interpolation between neighbours.
 ///
-/// The envelope is first edge-extended to 60 points by [`spread_hold`]
-/// ([`spread_hold`]), which delays it one place and repeats the first and last
-/// values. The step is the Q16 ratio `num/den` from [`ratio_q16`]
-/// ([`ratio_q16`]); the accumulator starts at one whole step (so output 0 is
-/// already one step in, not the envelope's own first point) and advances by it
-/// each output sample. Its integer part indexes the table — clamped to 59 at
-/// both taps, so the tail saturates rather than running off — and its
-/// fractional part, **halved to a Q15 weight**, mixes the two taps:
-/// `out[k] = tmp[i]·(0x7fff − w) + tmp[i+1]·w` on a saturating Q31 accumulator.
+/// The envelope is first edge-extended to 60 points by [`spread_hold`], which
+/// delays it one place and repeats the first and last values. The step is the
+/// Q16 ratio `num/den` from [`ratio_q16`]; the accumulator starts at one
+/// whole step (which, with the one-place delay, lands output 0 on harmonic
+/// 1's own position scaled by the ratio) and advances by it each output
+/// sample. Its integer part indexes the table — clamped to 59 at both taps,
+/// so the tail saturates rather than running off — and its fractional part,
+/// **halved to a Q15 weight**, mixes the two taps:
+/// `out[k] = tmp[i]·(0x7fff − w) + tmp[i+1]·w` on a saturating Q31
+/// accumulator.
 ///
-/// Domain: `den != 0` (a zero divisor faults inside `ratio_q16`) and the step
-/// must be non-negative with `n · step` not wrapping into the sign bit — the
-/// index is used signed and unguarded below zero. `src` must hold 56 words.
+/// Domain: `den != 0` (a zero divisor faults inside [`ratio_q16`]) and the
+/// step must be non-negative with `n · step` not wrapping into the sign bit —
+/// the index is used signed and unguarded below zero. `src` must hold 56
+/// words.
 ///
 /// Reference routine: `0x10314be0`.
 fn interp_envelope(out: &mut [i16], num: i16, den: i16, src: &[i16], n: u16) {
@@ -204,9 +203,9 @@ fn interp_envelope(out: &mut [i16], num: i16, den: i16, src: &[i16], n: u16) {
         let lo = (tmp[i0 as usize] as i32)
             .wrapping_mul(0x7fffi16.wrapping_sub(w) as i32)
             .wrapping_mul(2);
-        // The (-32768, -32768) guard of §4.1. Unreachable here: `w` is a
-        // halved 16-bit fraction and so never leaves [0, 0x7fff], so the
-        // second operand of the multiply is never -0x8000.
+        // The saturating fractional multiply's (-32768, -32768) guard.
+        // Unreachable here: `w` is a halved 16-bit fraction and so never
+        // leaves [0, 0x7fff], so the second operand is never -0x8000.
         let hi = if w == i16::MIN && tmp[i1 as usize] == i16::MIN {
             i32::MAX
         } else {
@@ -215,21 +214,20 @@ fn interp_envelope(out: &mut [i16], num: i16, den: i16, src: &[i16], n: u16) {
                 .wrapping_mul(2)
         };
 
-        // The two weights sum to exactly 0x7fff, which bounds
-        // |lo + hi| by 2 * 0x8000 * 0x7fff = 0x7fff0000: this saturation is
-        // also unreachable, and is kept only for fidelity.
+        // The two weights sum to exactly 0x7fff, which bounds |lo + hi| by
+        // 2 * 0x8000 * 0x7fff = 0x7fff0000: this saturation is also
+        // unreachable, and is kept only because the reference has it.
         *slot = high16(hi.saturating_add(lo));
         acc = acc.wrapping_add(step);
     }
 }
 
-/// Copy 57 words with the first sample duplicated, then hold
-/// the last value out to `n`.
+/// Edge-extend a 56-point envelope to `n` points: delay it one place with
+/// the first value duplicated, then hold the last value out to `n`.
 ///
-/// `dst[0] = src[0]` and `dst[i] = src[i-1]` for `i` in 1..=56, so the source's
-/// 56 values become a 57-point sequence delayed by one with its left edge
-/// extended; anything past index 56 repeats `src[55]`. This is the standard
-/// edge extension applied to a spectral envelope before interpolation.
+/// `dst[0] = src[0]` and `dst[i] = src[i-1]` for `i` in 1..=56; anything from
+/// index 57 up to `n` repeats `src[55]`. Applied to a spectral envelope
+/// before interpolation so both taps always exist.
 ///
 /// Reference routine: `0x10314870`.
 fn spread_hold(dst: &mut [i16], src: &[i16], n: i16) {
@@ -240,39 +238,39 @@ fn spread_hold(dst: &mut [i16], src: &[i16], n: i16) {
     }
 }
 
-/// Identical to [`spread_hold`] but with the arguments in
-/// (dst, n, src) order and the hold value read back from `dst[56]`.
+/// [`spread_hold`] with the arguments in (dst, n, src) order.
 ///
-/// Since `dst[56]` was just written from `src[55]`, the two produce the same
-/// bytes; the reference contains both because the call sites differ.
+/// The reference has this as a separate routine that reads the hold value
+/// back from `dst[56]` instead of `src[55]`; `dst[56]` has just been written
+/// from `src[55]`, so the output is identical.
 ///
 /// Reference routine: `0x10314d10`.
 fn spread_hold_alt(dst: &mut [i16], n: i16, src: &[i16]) {
-    // `dst[0x38]` was just written from `src[0x37]`, so reading the pad from
-    // either buffer gives the same word; one body serves both entry points.
     spread_hold(dst, src, n);
 }
 
-/// Adaptive suppression of spectral peaks that appear suddenly
-/// against the previous frame.
+/// Adaptive suppression of spectral peaks that appear suddenly against the
+/// previous frame.
 ///
 /// `cur` and `prev` are two parameter blocks, word-indexed here: `[2]` is the
-/// harmonic count `L`, `[6]` the fundamental `w0`, `[8..]` the Q15 log
-/// magnitudes, and `prev[0x41]` a slow level tracker.
+/// harmonic count `L`, `[6]` the fundamental `w0`, `[8..]` the log
+/// magnitudes, and `prev[0x41]` a slow level tracker. `frame_kind` is the
+/// control block's talkspurt frame count and `sub_mode` its error rate.
 ///
 /// Three stages:
 ///
 /// 1. **Level tracking.** The RMS of `cur`'s magnitudes is formed as
 ///    `sqrt(dot(m,m) / L)` in block floating point ([`dot_norm64`],
 ///    [`div_norm`], [`sqrt_to_exp`] at exponent 4). If that RMS is above
-///    `tracker - 0x800` the tracker moves toward it as `0.98·tracker +
-///    0.02·rms` — the unsigned Q16 constants `0xfae0` and `0xa3d6 >> 5` of SPEC
-///    §4.1 — otherwise it decays by 20 per frame.
+///    `tracker - 0x800` the tracker moves toward it as
+///    `0.98·tracker + 0.02·rms` — the unsigned Q16 constants `0xfae0` and
+///    `0xa3d6 >> 5` — otherwise it decays by 20 per frame.
 ///
-/// 2. **Threshold.** Gated on `frame_kind >= 4 || sub_mode >= 2`. The previous
-///    frame's magnitudes are spread one place right into a 60-tap curve
-///    ([`spread_hold_alt`]), and a floor `tracker + 0x2c00 - 0x400·sub_mode` is
-///    computed with saturation.
+/// 2. **Threshold.** Gated on `frame_kind >= 4 || sub_mode >= 2`; otherwise
+///    the routine stops after stage 1. The previous frame's magnitudes are
+///    spread one place right into a 60-point curve ([`spread_hold_alt`]), and
+///    a floor `tracker + 0x2c00 - 0x400·sub_mode` is computed with
+///    saturation.
 ///
 /// 3. **Per-harmonic clamp.** For harmonic `k = i+1` the floor is tilted down
 ///    by `min(6·k·w0 / 256, 0x1000)` — a fixed spectral tilt. The previous
@@ -281,14 +279,11 @@ fn spread_hold_alt(dst: &mut [i16], n: i16, src: &[i16]) {
 ///    change. Where the current magnitude exceeds *both* that resampled value
 ///    by more than `0x1000` *and* the tilted floor, it is pulled back toward
 ///    the previous frame by `(interp - cur) · min(cur - floor, 0x400)` scaled
-///    up 4 bits, and re-clamped to the log-magnitude envelope `±0x77ff`.
-///
-/// Note the saturating add at the update takes its clamp sign from the
-/// **addend**, not the accumulator.
+///    up 4 bits, and re-clamped to the log-magnitude range `±0x77ff`.
 ///
 /// Domain: `cur[2] = L` in `1..=56`; `cur[6]` and `prev[6]` non-zero (both
-/// divides fault otherwise) and their ratio at most 1 so the warped index stays
-/// inside the 60-word curve.
+/// divides fault otherwise) and their ratio small enough that the warped
+/// index stays inside the 60-word curve.
 ///
 /// Reference routine: `0x10314f30`.
 pub(crate) fn suppress_spectral_peaks(

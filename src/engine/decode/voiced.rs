@@ -1,6 +1,7 @@
-//! Voiced synthesis: a bank of harmonic oscillators with interpolated phase
-//! and amplitude for the low harmonics, an inverse FFT for the rest, and the
-//! cross-fade between consecutive half-frames.
+//! Voiced synthesis. The voiced harmonics are inverse-transformed into one
+//! pitch cycle, and that cycle is laid down once per pitch period along a
+//! pitch track interpolated across the half-frame; consecutive half-frames
+//! are cross-faded.
 
 use crate::engine::bfp::{
     add_norm, add_recip_split, ceil_and_residual, div_norm, frac_at_exp, ratio_q15, sqrt_norm,
@@ -14,50 +15,60 @@ use crate::engine::fixed::{
 use crate::engine::math::cos_lookup;
 use crate::engine::vector::{fill16, norm_exp_max_tagged};
 
-/// Synthesise one voiced half-frame and cross-fade it into the
-/// output accumulator.
+/// Synthesise one voiced half-frame and cross-fade it into the output
+/// accumulator.
 ///
-/// This is the voiced counterpart of [`synthesise_noise_subframe`] and the
-/// busiest function in the batch. Two harmonic banks are laid down — one
-/// continuing the *previous* frame's parameters, one starting the *current*
-/// frame's — into a 168-slot Q31 scratch buffer that is twice as long as a
-/// half-frame, so a harmonic may run past the frame boundary and be picked up
-/// by the next call.
+/// This is the voiced counterpart of the noise synthesiser. The voiced
+/// harmonics are turned into one pitch cycle by an inverse FFT
+/// ([`build_voiced_spectrum`]), and that cycle is laid down once per pitch
+/// period ([`synth_harmonic_span`]) at onsets placed along a pitch track that
+/// runs linearly from the previous fundamental to the current one. Two such
+/// passes are made — one from the *previous* call's cycle, faded out, and one
+/// from the *current* frame's, faded in — in a 168-slot Q31 scratch that is
+/// twice as long as a half-frame, so a cycle may run past the frame boundary
+/// and be picked up by the next call.
 ///
 /// In order:
 ///
 /// 1. `1/n` is formed once in block floating point ([`div_norm`]) and becomes
 ///    the cross-fade slope for both [`ramp_mix`] and [`mac_ramp`].
-/// 2. [`refine_pitch`] chooses between the two frames'
-///    fundamentals — possibly halving or doubling one of them, which it reports
-///    through the two flag words — and returns the running phase accumulator
-///    advanced by this half-frame. Its high half is the number of harmonic
-///    onsets that fall inside the frame.
-/// 3. If the previous frame was voiced, that many harmonics are laid down with
-///    [`synth_harmonic_bank`] from the *previous* state, and the
-///    result is faded **out** into `acc` by [`ramp_mix`].
-/// 4. The scratch is cleared and the current frame's spectrum built:
-///    [`build_voiced_spectrum`] with tag 2 (and a starting
-///    harmonic taken from the Q15 ratio `kmin_freq / w0`) for the leading partial
-///    harmonic, then, if the current frame is voiced, again with tags `0..1`
-///    for the full bank. The phase state is advanced either by halving it —
-///    when `refine_pitch` reported the "pitch halved" flag — or by
-///    [`pitch_advance`].
-/// 5. [`mac_ramp`] fades that **in** to `acc`, the scratch's second half
-///    becomes the new overlap state, and the leftover fractional harmonic
-///    position is recomputed by [`sub_norm`] — or zeroed when neither frame was
-///    voiced.
+/// 2. [`refine_pitch`] sets up the pitch track between the two frames'
+///    fundamentals — moving one of them an octave when they are about an
+///    octave apart, which it reports through two flags — and returns the phase
+///    accumulator advanced over this half-frame. Its high half is the number
+///    of pitch-cycle onsets that fall inside the half-frame.
+/// 3. The scratch's first half is loaded with the saved overlap. If the
+///    previous frame was voiced and there is at least one onset,
+///    [`synth_harmonic_bank`] lays that many cycles of the *previous* call's
+///    wavetable. [`ramp_mix`] fades the result **out** into `acc`.
+/// 4. The scratch is cleared. [`build_voiced_spectrum`] first collects the
+///    harmonics tagged 2, from the harmonic at frequency `kmin_freq` upwards;
+///    if there are any, a single cycle of them is laid at the position given
+///    by the block's offset word (`cur[7] / 256 + n - 16`).
+/// 5. If the current frame is voiced, the track is first brought into the
+///    current frame's octave: when `refine_pitch` halved its target, phase,
+///    start and slope are doubled by [`pitch_advance`]; when it doubled its
+///    target, they are halved. The wavetable is rebuilt from the harmonics
+///    tagged 1, one cycle is laid at the onset carried over from the last
+///    call, and [`synth_harmonic_bank`] lays the onsets inside this
+///    half-frame.
+/// 6. The whole onsets are subtracted from the phase accumulator, [`mac_ramp`]
+///    fades the scratch **in** to `acc`, the scratch from sample `n` on
+///    becomes the new overlap, and the last onset's position is re-expressed
+///    against `n` by [`sub_norm`] for the next call — or zeroed when neither
+///    frame was voiced.
 ///
-/// `state` in words: `[0..0xa8]` the 84-sample Q31 overlap buffer, `[0xa8]` the
-/// 32-bit phase accumulator, `[0xaa]`/`[0xab]` the cached fractional harmonic
-/// position and its exponent, `[0xad..0xe5]` the per-harmonic phase residual,
-/// `[0xe5]` the spectrum's block exponent and `[0xe6..]` the 0x101-word
-/// spectrum itself. `cur_tags` is the voicing tag vector `cur`'s word `0x40`
-/// points at.
+/// `state` in words: `[0..0xa8]` the 84-sample Q31 overlap buffer, `[0xa8]`
+/// the 32-bit phase accumulator (Q16 pitch cycles), `[0xaa]`/`[0xab]` the
+/// carried-over onset position and its exponent, `[0xad..0xe5]` the
+/// per-harmonic phase residual, `[0xe5]` the wavetable's block exponent and
+/// `[0xe6..]` the 0x101-word wavetable itself. `cur` and `prev` are the
+/// current and previous parameter blocks, `cur_tags` is `cur`'s per-harmonic
+/// voicing tag vector, and `kmin_freq` is the decoder's tracked fundamental.
 ///
-/// The word pair at `[0xaa]` is *copied into locals* before the first bank and
-/// only written back at the very end, so the second `synth_harmonic_span` still
-/// sees the value the frame started with — reproducing that is load-bearing.
+/// The onset pair at `[0xaa]` is copied into locals on entry. If no bank is
+/// laid those locals are what step 6 uses, even when [`pitch_advance`] has
+/// rewritten the pair in the state meanwhile.
 ///
 /// Domain: `n` in `1..=84`; `cur[6]` and `prev[6]` non-zero (both
 /// [`ratio_q15`] and [`pitch_advance`] divide by them unguarded).
@@ -110,9 +121,8 @@ pub(crate) fn synthesise_voiced_subframe(
     let mut acc_b = refined;
     let (mut ca, mut cb) = (ra, rb);
 
-    // The scratch is one 168-slot Q31 buffer; the decompilation splits it in
-    // two only because the first half is initialised by a copy and the second
-    // by a fill.
+    // One 168-slot Q31 scratch: the first half starts as the saved overlap,
+    // the second half as zero.
     let mut buf = [0i32; 168];
     for (i, slot) in buf.iter_mut().take(84).enumerate() {
         *slot = read_i32(state, 2 * i);
@@ -138,8 +148,8 @@ pub(crate) fn synthesise_voiced_subframe(
     ramp_mix(acc, &buf, fade_step, fade_exp, n);
     buf = [0i32; 168];
 
-    // `-(w0 << 5)`: the decompiler's `& 0x7ffffff == 0x4000000` test is a
-    // saturation guard for a `neg` that an `i16` operand can never trigger.
+    // `-(w0 << 5)`. The reference guards this negate against saturation,
+    // which an `i16` operand can never trigger.
     let w_prev = ((cur[6] as i32) << 5).wrapping_neg();
     let kmin = ratio_q15(kmin_freq, cur[6]) as u16 as i16;
     let voiced_cnt = {
@@ -262,12 +272,38 @@ pub(crate) fn synthesise_voiced_subframe(
     state[0xaa] = m;
 }
 
-/// Pitch/energy candidate refinement.
+/// Set up the pitch track for one half-frame and advance the phase
+/// accumulator along it.
 ///
-/// Depending on the voicing flags `prev_voiced`/`cur_voiced`, picks between two pitch estimates
-/// `w0_prev`/`w0_cur` (or a doubled/halved variant, flagging the choice in the three
-/// output words), forms an energy term, adds the bias `phase`, and returns it
-/// block-normalised. `out_w0` receives the chosen pitch; `out_delta/4/5` the flags.
+/// `w0_prev` and `w0_cur` are the previous and current fundamentals,
+/// `prev_voiced` / `cur_voiced` say whether each frame has any voiced band,
+/// `n` is the half-frame length and `phase` the accumulator on entry, in Q16
+/// pitch cycles. The track is a straight line in frequency: it starts at
+/// `*out_w0` and changes by `*out_delta` over the `n` samples.
+///
+/// * Neither frame voiced: nothing to track. `*out_w0 = w0_prev`,
+///   `*out_delta = 0`, and the return is 0 — the incoming phase is dropped.
+/// * Only one frame voiced: a constant track at that frame's fundamental
+///   (`*out_w0` is `w0_cur` if only the current frame is voiced, else
+///   `w0_prev`), `*out_delta = 0`.
+/// * Both voiced: the track runs from `w0_prev` to a target that is normally
+///   `w0_cur`. If the previous fundamental is about half the current one
+///   (`0.4·w0_cur < w0_prev < 0.6·w0_cur`, and `w0_prev < 0x4000`) the target
+///   is `w0_cur >> 1` and `*out_halved` is set. Otherwise, if the current one
+///   is about half the previous (`0.4167·w0_prev < w0_cur < 0.625·w0_prev`,
+///   and `w0_cur < 0x4000`), the target is `w0_cur << 1` truncated to 16 bits
+///   and `*out_doubled` is set. Either way the track stays in the previous
+///   frame's octave. `*out_delta = target - w0_prev` in 16 bits.
+///
+/// Both flags are cleared in every other case. The comparison factors are
+/// the unsigned Q16 constants `0x6666`, `0x9998`, `0x6aaa` and `0xa000`, each
+/// product truncated to a signed 16-bit word.
+///
+/// The return value is `phase + (mean · n) / 8`, where `mean` is the track's
+/// average fundamental, `(w0_prev + target) >> 1` when both frames are voiced.
+/// Its high half counts the pitch-cycle onsets up to the end of the
+/// half-frame; the low half is the fraction of a cycle left over. The sum is
+/// normalised and denormalised again on the way out, which changes nothing.
 ///
 /// Reference routine: `0x103193d0`.
 #[inline(never)]
@@ -345,21 +381,24 @@ fn refine_pitch(
 
     let diff = acc.wrapping_sub(0xf);
     let s4 = diff as i16;
-    // The reference masks the count out of `diff`'s low byte; that agrees with
-    // `s4` modulo 32, so this is just the library's signed shift.
+    // Undo the normalisation: `acc` now holds its exponent, and the shift
+    // by `exponent - 15` restores the unnormalised sum.
     shift32(adv, s4)
 }
 
-/// Advance the interpolated pitch state by one half-frame.
+/// Move the pitch track up one octave: double the phase accumulator, the
+/// track's start and its slope.
 ///
-/// The state holds a 32-bit phase/period accumulator at word 0xa8. It is
-/// doubled; while its high half is still positive one unit (`0x10000`) is
-/// consumed and the remainder divided by `w` to give the fractional position,
-/// cached as mantissa/exponent at words 0xaa/0xab. `io` carries the companion
-/// accumulator and is advanced by twice the change in the primary one.
+/// The state's 32-bit phase accumulator at word 0xa8 is doubled. If its high
+/// half is then positive, one whole cycle (`0x10000`) is taken off, and the
+/// carried-over onset position is recomputed as `-(v / 2) / w` — the negated
+/// remainder over the fundamental `w`, in block floating point — and cached
+/// as mantissa/exponent at words 0xaa/0xab. `*out` receives the new
+/// accumulator. `*io`, the accumulator as advanced over the half-frame,
+/// becomes the new value plus twice the advance.
 ///
-/// `dbl_sat` is doubled with saturation, `dbl_wrap` doubled with wraparound —
-/// the pair is a magnitude and a phase, which is why only one of them clamps.
+/// `*dbl_sat`, the track's start, is doubled with saturation; `*dbl_wrap`,
+/// its slope, is doubled with wraparound.
 ///
 /// Domain: `w != 0` whenever the divide is reached.
 ///
@@ -400,14 +439,14 @@ fn pitch_advance(
     *io = read_i32(st, 0xa8).wrapping_add((io0.wrapping_sub(prev)).wrapping_mul(2));
 }
 
-/// Accumulate a linearly-faded copy of `src` into `dst`.
+/// Accumulate a linearly faded-out copy of `src` into `dst`.
 ///
-/// Each sample is `src[i] * (1 - g)` where `g` is the Q15 high half of a phase
-/// accumulator that advances by `step * 2^step_exp` every sample; the product
-/// is formed as `x - x*g` with the 32×16 fractional multiply, then added into
-/// `dst[i]` with 32-bit saturation. The accumulator itself saturates too, so
-/// once the ramp reaches full scale it stays there. This is the overlap-add
-/// cross-fade between the previous and current synthesis frame.
+/// Each sample is `src[i] * (1 - g)` where `g` is the Q15 high half of an
+/// accumulator that starts at zero and advances by `step * 2^step_exp` every
+/// sample; the product is formed as `x - x*g` with the split 32×16 fractional
+/// multiply, then added into `dst[i]` with 32-bit saturation. The accumulator
+/// itself saturates too, so once the ramp reaches full scale it stays there.
+/// This is the outgoing side of the cross-fade between half-frames.
 ///
 /// Reference routine: `0x10319a80`.
 fn ramp_mix(dst: &mut [i32], src: &[i32], step: i16, step_exp: i16, n: i16) {
@@ -429,13 +468,13 @@ fn ramp_mix(dst: &mut [i32], src: &[i32], step: i16, step_exp: i16, n: i16) {
     }
 }
 
-/// Accumulate a Q31 sequence scaled by a linearly ramping gain.
+/// Accumulate a linearly faded-in copy of `src` into `dst`.
 ///
-/// `dst[i] += src[i] * gain`, saturating, where `gain` is the high half of a
-/// phase accumulator that starts at zero and advances by `step << 16` shifted
-/// by `shift` (also saturating). The multiply is the usual 32x16 split:
-/// `(lo * g) >> 15` plus `hi * g * 2`. This is how one sinusoid is added into
-/// the synthesis buffer with an amplitude that tracks across the frame.
+/// `dst[i] += src[i] * g`, saturating, where `g` is the high half of an
+/// accumulator that starts at zero and advances by `step << 16` shifted by
+/// `shift` (also saturating). The multiply is the split 32×16 one:
+/// `(lo * g) >> 15` plus `hi * g * 2`. This is the incoming side of the
+/// cross-fade between half-frames.
 ///
 /// Reference routine: `0x10319b80`.
 fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
@@ -454,23 +493,23 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
     }
 }
 
-/// Build the voiced half of the synthesis spectrum and inverse
-/// transform it.
+/// Build a sparse spectrum from the harmonics carrying one voicing tag and
+/// inverse-transform it into one pitch cycle.
 ///
-/// This is the sparse-spectrum construction of SPEC §7.1. Harmonics `k` in
-/// `[kmin, kmax)` whose voicing tag equals `tag` are written into `spec` as
-/// interleaved `(real, imaginary)` pairs at complex index `k + 1`; everything
-/// else stays zero, so the buffer is genuinely sparse and one 256-point inverse
-/// real FFT produces the whole voiced contribution.
+/// Harmonics `k` in `[kmin, kmax)` whose entry in `tags` equals `tag` are
+/// written into `spec` as interleaved `(real, imaginary)` pairs at complex
+/// index `k + 1`; everything else stays zero, and one 256-point inverse real
+/// FFT turns the lot into a 256-sample wavetable holding exactly one pitch
+/// cycle.
 ///
 /// Per harmonic:
 ///
-/// * the phase is `((w0·(k+1) + 0x20) + phase_resid[k]) << 10` — the
-///   fundamental times the harmonic number plus the cached per-lag residual,
-///   both left-shifted by 10 as SPEC §7.1 describes;
-/// * that goes through [`frac_at_exp`] (exponent 6) to keep only
-///   the fractional turn, then `<< 10` and [`shift_trunc_mag16`] ([`shift_trunc_mag16`],
-///   exponent 15), and the top nine bits index the 512-entry cosine table;
+/// * the phase is `(w0·(k+1) + 0x20) << 10` plus `phase_resid[k] << 10` — the
+///   fundamental term times the harmonic number plus the per-harmonic
+///   residual;
+/// * that goes through [`frac_at_exp`] (exponent 6) to keep only the
+///   fractional turn, then `<< 10` and [`shift_trunc_mag16`] (exponent 15),
+///   and the top nine bits index the 512-entry cosine table;
 /// * the imaginary index is the same one **minus 0x80**, formed as
 ///   `high16((i << 16) − 0x7f0001)`, i.e. a quarter period — sine and cosine
 ///   share one table;
@@ -479,19 +518,18 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
 ///   ([`norm_exp_max_tagged`]).
 ///
 /// The spectrum exponent handed to [`inverse_real_fft`] is
-/// `exp_in + 0x17 + e` with `e` **zero-extended** from 16 bits (`movzx eax,ax`
-/// — `e` is negative when anything matched, so this is a 65536 offset, not a
-/// no-op). It is not observable: `*exp_out` keeps only the low half and
-/// `fft_merge_stage` truncates its exponent to 16 bits too. Reproduced anyway,
-/// since the same idiom is load-bearing elsewhere. If no harmonic
-/// matched, the transform is skipped entirely and the exponent is set to the
-/// −32 "silence" sentinel. Finally `spec[0x100]` is set to `spec[0]` — the
-/// wrap-around sample the overlap-add stage reads.
+/// `exp_in + 0x17 + e` with `e` **zero-extended** from 16 bits (`e` is
+/// negative when anything matched, so this adds 65536). That is not
+/// observable, because `*exp_out` keeps only the low half of the transform's
+/// returned exponent, but it is what the reference does. If no harmonic
+/// matched, the transform is skipped and the exponent is set to −32, standing
+/// for silence. Finally `spec[0x100]` is set to `spec[0]`, the wrap-around
+/// sample the wavetable interpolation reads.
 ///
 /// Returns the number of harmonics written.
 ///
 /// Domain: `spec` is 0x101 words; `0 <= kmin`, `kmax <= 127` so the last pair
-/// fits, and `freq`/`tags`/`mags` are at least `kmax` long.
+/// fits, and `phase_resid`/`tags`/`mags` are at least `kmax` long.
 ///
 /// Reference routine: `0x10319140`.
 fn build_voiced_spectrum(
@@ -558,22 +596,22 @@ fn build_voiced_spectrum(
     cnt
 }
 
-/// Lay a whole bank of voiced harmonics into the synthesis
-/// buffer.
+/// Lay one pitch cycle of the wavetable at each of `count` onsets along the
+/// pitch track.
 ///
-/// [`solve_quad_ramp`] first solves the harmonic-position
-/// quadratic for all `count` harmonics, producing a block-floating
-/// (mantissa, exponent) pair per harmonic; each pair is then handed to
-/// [`synth_harmonic_span`], which writes that harmonic's
-/// raised-cosine span into `dst` at the shared phase increment `step`, window
-/// `table` and block exponent `exp`. The last harmonic's position is returned
-/// through `last_pos` / `last_exp` so the caller can continue the ramp into the
-/// next subframe.
+/// [`solve_quad_ramp`] first solves for the sample position of every onset,
+/// producing a block-floating (mantissa, exponent) pair each; each pair is
+/// then handed to [`synth_harmonic_span`], which writes one tapered cycle of
+/// `table` into `dst` at phase increment `step` and block exponent `exp`.
+/// `x0`, `a`, `k` and `c` are the phase accumulator, the track's start, its
+/// slope and the half-frame length, as [`solve_quad_ramp`] takes them. The
+/// last onset's position is returned through `last_pos` / `last_exp` so the
+/// caller can carry it into the next half-frame.
 ///
-/// Domain: `1 <= count <= 20` — the two stack arrays hold twenty words each,
-/// and the trailing read of element `count - 1` happens unconditionally, so a
-/// non-positive `count` reads off the front of the frame. `a` and `c` must be
-/// non-zero and `step` non-zero (both callees divide unguarded).
+/// Domain: `1 <= count <= 20` — the two position arrays hold twenty words
+/// each, and the trailing read of element `count - 1` happens
+/// unconditionally. `a` and `c` must be non-zero and `step` non-zero (both
+/// callees divide unguarded).
 ///
 /// Reference routine: `0x10319330`.
 fn synth_harmonic_bank(
@@ -605,20 +643,25 @@ fn synth_harmonic_bank(
     *last_exp = pexp[last];
 }
 
-/// Solve `y·(2·ac + k·y) = m` for each of `count` harmonics.
+/// Find where the phase of a linearly gliding pitch crosses each whole cycle:
+/// solve `y·(2·ac + k·y) = m` for each of `count` onsets.
 ///
-/// For harmonic `i` the driving term is `m = (i·2^16 - x0)·c`, and the answer is
-/// written in block-floating form as
+/// `a` is the track's starting fundamental, `k` its change over the
+/// half-frame, `c` the half-frame length and `x0` the phase accumulator in Q16
+/// cycles. For onset `i` (counting from 1) the driving term is
+/// `m = (i·2^16 - x0)·c`, and the answer is written in block-floating form as
 /// `y = m / (ac + sqrt((ac)^2 + k·m))` — the numerically stable root of the
-/// quadratic, formed with [`add_norm`], [`sqrt_norm`] and [`div_norm`] so every
-/// intermediate keeps its own exponent. Results at or above `c` are replaced by
-/// `c` itself, normalised, which is the saturation of the ramp.
+/// quadratic, formed with [`add_norm`], [`sqrt_norm`] and [`div_norm`] so
+/// every intermediate keeps its own exponent. Results at or above `c` are
+/// replaced by `c` itself, normalised: an onset is never placed past the end
+/// of the half-frame.
 ///
-/// `out[i]` receives the mantissa and `exps[i]` the exponent, both for harmonic
-/// `i + 1`; a non-positive `count` writes nothing.
+/// `out[i - 1]` receives the mantissa and `exps[i - 1]` the exponent; a
+/// non-positive `count` writes nothing.
 ///
-/// Domain: the denominator `ac + sqrt(...)` must be non-zero, which in practice
-/// means `a` and `c` non-zero; a zero denominator faults in the divide.
+/// Domain: the denominator `ac + sqrt(...)` must be non-zero, which in
+/// practice means `a` and `c` non-zero; a zero denominator faults in the
+/// divide.
 ///
 /// Reference routine: `0x10319760`.
 fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c: i16, count: u16) {
@@ -693,30 +736,30 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
     }
 }
 
-/// Lay one harmonic down across the synthesis buffer with a
+/// Lay one pitch cycle of the wavetable into the synthesis buffer with a
 /// raised-cosine rise, a flat body and a matching fall.
 ///
-/// `(pos, pos_exp)` is the harmonic's block-floating start position and `step`
-/// its per-sample phase increment. [`ceil_and_residual`] splits the start into
-/// an integer sample index and the sub-sample residual that seeds the
-/// oscillator's phase; [`add_recip_split`] adds `1/step` — one period — to get
-/// the end index. The end is clamped to sample `0xa6` (166) and the whole span
-/// is abandoned if it would end before sample 0.
+/// `(pos, pos_exp)` is the cycle's block-floating start position in samples
+/// and `step` the fundamental, which sets the wavetable's per-sample phase
+/// increment. [`ceil_and_residual`] splits the start into an integer sample
+/// index and the sub-sample residual that seeds the wavetable phase;
+/// [`add_recip_split`] adds `1/step` — one period — to get the end index. The
+/// end is clamped to sample `0xa6` (166) and the whole span is abandoned if
+/// its fall would end at or before sample 0.
 ///
-/// The span is then written in three [`synth_harmonic`] calls sharing one phase
-/// accumulator and one cursor: a 16-sample rise with taper step `+1`, the body
-/// with taper step `0`, and the fall to `end + 16` with taper step `-1`. The
-/// taper phases are the two residuals scaled to Q16 (`+0xf0000` on the falling
-/// side, so the two windows meet), and every sample is placed at block exponent
-/// `exp - 0x10`.
+/// The span is then written in three [`synth_harmonic`] calls sharing one
+/// phase accumulator and one cursor: a 16-sample rise with taper step `+1`,
+/// the body with taper step `0`, and the fall to `end + 16` with taper step
+/// `-1`. The taper phases are the two residuals scaled to Q16 (`+0xf0000` on
+/// the falling side, so the fall of one cycle complements the rise of the
+/// next), and every sample is placed at block exponent `exp - 0x10`.
 ///
 /// A negative start index folds into the phase instead of the cursor: the
-/// oscillator is advanced by `-start · step · 32` and both taper phases are
-/// corrected, so the harmonic is written from sample 0 with the phase it would
-/// have had.
+/// wavetable phase is advanced by `-start · step · 32` and both taper phases
+/// are corrected, so the cycle is written from sample 0 with the phase it
+/// would have had.
 ///
-/// Domain: `step` non-zero (the reciprocal divide faults); the integer start
-/// must land inside `dst`.
+/// Domain: `step` non-zero (the reciprocal divide faults).
 ///
 /// Reference routine: `0x10319c80`.
 fn synth_harmonic_span(
@@ -823,23 +866,21 @@ fn synth_harmonic_span(
     );
 }
 
-/// Accumulate one harmonic's contribution into the synthesis
-/// buffer.
+/// Accumulate a run of wavetable samples into the synthesis buffer, with an
+/// optional raised-cosine taper.
 ///
-/// A 32-bit phase accumulator advances by `step << 5` (the decompilation's
-/// `(step << 16) >> 11`) per sample. Its top byte indexes a 257-entry waveform
-/// table and the next 15 bits linearly interpolate to the following entry —
-/// exactly the "phase masked to 9 bits, cosine table" scheme of SPEC §7.1, one
-/// octave finer.
+/// A 32-bit phase accumulator advances by `step << 5` per sample. Bits 16–23
+/// index the 257-entry wavetable `table` and the 15 bits below the index
+/// linearly interpolate to the following entry.
 ///
 /// When `taper_step != 0` the sample is additionally scaled by
 /// `(0x8000 − cos(taper_phase)) / 2`, a raised-cosine fade whose own phase
-/// advances by `taper_step` per sample — this is the overlap-add ramp.
+/// advances by `taper_step` per sample: `+1` rises, `-1` falls.
 ///
-/// The result is shifted by the block exponent `shift` and **saturating**-added
-/// into `dst` from index `*cursor`, which is advanced by `n`. Note the
-/// saturation limit takes its sign from the *addend*, not from the running
-/// sum: `0x7fffffff + (v < 0)`.
+/// The result is shifted by the block exponent `shift` and
+/// **saturating**-added into `dst` from index `*cursor`, which is advanced by
+/// `n`. Note the saturation limit takes its sign from the *addend*, not from
+/// the running sum: `0x7fffffff + (v < 0)`.
 ///
 /// Reference routine: `0x10319e30`.
 fn synth_harmonic(

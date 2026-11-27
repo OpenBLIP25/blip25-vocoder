@@ -19,17 +19,16 @@ use crate::engine::params::{
 };
 use crate::engine::vector::fill16;
 
-/// The analysis context [`pack_frame`] is handed (`0x1030fe40`'s output), split
-/// into the views its callees want.
+/// The analysis context [`pack_frame`] is handed: views into the encoder
+/// state, plus the frame's log-magnitude bias.
 ///
-/// The reference is one 0x4c-byte pointer block; the two halves overlap in the
-/// word at `+0x30`, which [`slot_analysis`] reads as a slot-activity mask and
-/// [`slot_amplitudes`] forwards to the sink as its first argument. They are the same
-/// word and must be set consistently.
+/// The reference passes one 0x4c-byte block of pointers; where a field
+/// corresponds to one of them, its byte offset in that block is given.
 pub(crate) struct FrameCtx<'a> {
     /// `+0x00 … +0x30` — what the per-slot analysis reads.
     pub slot: SlotCtx<'a>,
-    /// `+0x14 … +0x48` — what the amplitude stage and the sink read.
+    /// The log-magnitude bias added to every harmonic level of a speech
+    /// frame: the AGC gain, or zero.
     pub level_bias: i16,
     /// `+0x24` — the spectral-envelope tracker at `S+0x6f8`, read as
     /// consecutive `i16`: entry `cfg[1]` goes to half-frame 0's word 7 and
@@ -37,15 +36,13 @@ pub(crate) struct FrameCtx<'a> {
     pub env: &'a [i16],
     /// `+0x14` — the per-slot magnitude-squared spectrum matrix, 129 `i32` per
     /// slot, borrowed as the raw state words it is stored in.
-    /// (`amp.spec_off` is the same pointer as the reference sees it.)
     pub spec: &'a [i16],
     /// `+0x18` — the matching per-slot block exponents.
     pub exps: &'a [i16],
 }
 
-/// The constant tables [`pack_frame`]'s closure reaches as globals. They are
-/// arguments so that a differential test can prove the port and the reference share
-/// them rather than assuming it.
+/// The constant tables [`pack_frame`] and its callees use. They are global
+/// data in the reference; each field must be the table at the address given.
 pub(crate) struct PackTables<'a> {
     /// `0x1037f978` — the 512-entry cosine table and the blob around it, which
     /// several callees index far past 512 words.
@@ -75,94 +72,75 @@ pub(crate) struct PackTables<'a> {
 
 /// Turn one analysed 20 ms frame into a channel frame.
 ///
-/// This is the encoder's packing hub, and the whole encode-side parameter path
-/// is visible in it. It runs once per 20 ms frame, from [`frame_tail`], on the
-/// **second** half-frame call only, after the front end has already filled the
-/// state block for both halves.
+/// This is the encoder's packing hub, and the whole encode-side parameter
+/// path is visible in it. It runs once per 20 ms frame, from `frame_tail`,
+/// after the front end has filled the state block for both half-frames.
 ///
-/// It owns two parameter blocks, one per 10 ms half-frame: `blk0` is the block
-/// that will be transmitted and `blk1` the second half's. Both are 0x44 words.
+/// It works on two parameter blocks, one per 10 ms half-frame: `blk0` is the
+/// block that will be transmitted and `blk1` the second half's. Both are
+/// 0x44 words. `pblk` is the previous frame's retained block and `cfg` the
+/// bit-allocation vector, whose word 0 is the mode (0 for IMBE) and word 1
+/// the slot base.
 ///
 /// 1. **Envelope hand-off.** `blk1[7]` and `blk0[7]` are loaded from the
 ///    spectral-envelope tracker (`ctx.env`) at entries `cfg[1] + 1` and
 ///    `cfg[1]` — two *consecutive* words, one per half-frame. Word 7 is the
 ///    harmonic frequency, and it is the input to the joint pitch/voicing code
-///    ([`split_voiced_freq_code`]), so this is where the envelope tracker reaches the pitch
-///    field.
+///    ([`split_voiced_freq_code`]), so this is where the envelope tracker
+///    reaches the pitch field.
 ///
-/// 2. **Slot analysis — only for `class == 1`.** [`slot_analysis`]
-///    ([`slot_analysis`]) runs twice, half 1 into `blk1` and then half 0 into
-///    `blk0`, over slot base `cfg[1]`. Each call produces three eight-word
-///    vectors — spectral weights, band levels and floored magnitudes — and
-///    writes the chosen pitch into word 6 of its block. The reference stacks
-///    them so that **the second call's** three vectors land at byte offsets 0,
-///    0x20 and 0x40 of one 96-byte area, which is exactly the layout the
-///    voicing quantiser wants; the first call's land in the gaps and are
-///    dead. So the transmitted voicing decision is made from half-frame 0's
-///    weights, levels and magnitudes, and half-frame 1's slot analysis exists
-///    only to set `blk1[6]`.
+/// 2. **Slot analysis — only for `class == 1`.** [`slot_analysis`] runs
+///    twice, half 1 into `blk1` and then half 0 into `blk0`, over slot base
+///    `cfg[1]`. Each call produces three eight-word vectors — spectral
+///    weights, band levels and floored magnitudes — and writes the chosen
+///    pitch into word 6 of its block. The two halves' vectors are stored
+///    side by side, half 0 first, so that the voicing quantiser sees three
+///    16-word band-measure vectors.
 ///
-///    For any other class the 96-byte area is **never written**: the quantiser
-///    below is handed uninitialised stack. On the AMBE side that is harmless —
-///    [`pack_pitch_and_voicing`] only searches the voicing codebook when the class is 1. On
-///    the IMBE side it is not: [`encode_frame_params`]'s codebook path *does* read the
-///    three vectors, and it is taken by every class but 1 except a class-3
-///    frame whose pitch configuration was accepted. Those combinations read
-///    stack residue and are not reproducible by any implementation; this port
-///    passes a zeroed area, and the differential tests exclude them rather than
-///    pretend to match.
+///    For any other class those vectors are **never written** in the
+///    reference: the quantiser is handed uninitialised stack. On the AMBE
+///    side that is harmless — [`pack_pitch_and_voicing`] only searches the
+///    voicing codebook when the class is 1. On the IMBE side
+///    [`encode_frame_params`] searches it for every frame except a class-3
+///    one whose pitch configuration was accepted, so a non-speech frame that
+///    reaches the search reads stack residue there and cannot be reproduced;
+///    this implementation passes zeros.
 ///
 /// 3. **Parameter quantisation**, selected by the allocation vector's mode
 ///    word:
-///    * `cfg[0] == 0` (IMBE) → [`encode_frame_params`], which
-///      returns the voicing field and leaves the cursor past it;
-///    * otherwise (AMBE) → [`pack_pitch_and_voicing`], which
-///      emits both fields itself and yields no code.
+///    * `cfg[0] == 0` (IMBE) → [`encode_frame_params`], which returns the
+///      voicing field and leaves the cursor past it;
+///    * otherwise (AMBE) → [`pack_pitch_and_voicing`], which emits both
+///      fields itself and yields no code.
 ///
 ///    Both rebuild `cfg` in place, clear the payload and reset the cursor, so
 ///    the frame layout is established here and nowhere earlier.
 ///
 /// 4. **Amplitudes**, skipped entirely for `class == 3` (the signalling-tone
-///    frame, whose payload is already complete). First the *second* half-frame
-///    is dispatched to the registered sink — slot 1, absolute slot
-///    `cfg[1] + 1`, gated on `blk1[0] != 3` — and then
-///    [`slot_amplitudes_and_dispatch`] computes half-frame 0's
-///    harmonic amplitude vector and dispatches that as slot 0. So the sink sees
-///    the two half-frames in the order 1, 0, and only half-frame 0's
-///    amplitudes are actually derived from the spectrum: `blk1` is dispatched
-///    as analysed, never amplitude-coded.
+///    frame, whose payload is already complete). [`slot_amplitudes`] fills
+///    half-frame 0's harmonic amplitude vector in `blk0`: from the spectrum
+///    for a speech frame, from `template` for a background-level one. `blk1`
+///    is never amplitude-coded. The reference can also hand each half-frame's
+///    block to an optional callback at this point; nothing enables it, so
+///    this implementation omits it.
 ///
 /// 5. **Spectral envelope and packing**, again by mode:
-///    * IMBE → [`encode_frame_imbe_spectrum`] codes the log
-///      magnitudes, interleaves the 88-bit frame and promotes `blk0` into
-///      `pblk`. It returns immediately afterwards — the IMBE frame is done.
-///    * AMBE → for any class but 3, [`code_gain_and_amplitudes`]
-///      ([`code_gain_and_amplitudes`]) writes the gain and harmonic fields and
-///      [`frame_bit_permute`] applies the two-pass AMBE bit
-///      permutation of SPEC §3.1. Then, for **every** class,
+///    * IMBE → [`encode_frame_imbe_spectrum`] codes the log magnitudes,
+///      interleaves the 88-bit frame and promotes `blk0` into `pblk`. The
+///      IMBE frame is then done.
+///    * AMBE → for any class but 3, [`code_gain_and_amplitudes`] writes the
+///      gain and harmonic fields and [`frame_bit_permute`] applies the
+///      two-pass AMBE bit permutation. Then, for **every** class,
 ///      [`copy_params_padded`] promotes `blk0` into `pblk` for the next
 ///      frame's prediction.
 ///
-/// The inline dispatch's `blk1[0] != 3` guard is **dead**: it sits inside the
-/// `class != 3` arm and the quantiser has already written `class` into
-/// `blk1[0]`, so the two tests are the same one. It is reproduced because it is
-/// there, and a mutation to `blk0[0]` is (correctly) undetectable.
-///
-/// Returns the two sink dispatches in the order the reference makes them —
-/// half-frame 1 first, then half-frame 0 — as [`SinkCall`] argument vectors
-/// rather than performing the indirect call. Argument 2 of each is the address
-/// of the parameter block, which the port cannot express, and is left zero.
-///
-/// The reference's fourth and sixth arguments (both `0x44`, the parameter-block
-/// size) are pushed and never read; they are not modelled. Its cursor lives in
-/// its own argument slot for `cfg`, which the caller cannot observe (SPEC
-/// §4.2), so it is internal here.
-///
 /// `unit` is the channel-unit descriptor the caller took from the signalling
-/// tracker: the IMBE hub treats it as a unit *length* (`== 0x20` is the
-/// signalling-tone length, `> 0x7a` disables the all-ones voicing mask) and the
-/// AMBE hub as the *tone index* written into `blk0[1]`. It is one value with
-/// two readings, not two arguments.
+/// tracker: the IMBE path treats it as a unit *length* (`== 0x20` is the
+/// signalling-tone length, `> 0x7a` disables the all-ones voicing mask) and
+/// the AMBE path as the *tone index* written into `blk0[1]`. It is one value
+/// with two readings. `peaks` is the tone's amplitude pair, `tone_flag` and
+/// `allow_high` are the caller's tone and high-pitch flags, and `rate` is the
+/// AMBE rate index.
 ///
 /// Reference routine: `0x1030b660`.
 pub(crate) fn pack_frame(
@@ -186,8 +164,9 @@ pub(crate) fn pack_frame(
     blk1[7] = ctx.env[(bi + 1) as usize];
     blk0[7] = ctx.env[bi as usize];
 
-    // Six eight-word vectors, contiguous because the packer below indexes
-    // across them: weights, levels and clamped magnitudes for each half.
+    // Six eight-word vectors, contiguous because the voicing quantisers read
+    // each pair as one 16-word vector: weights, levels and clamped magnitudes
+    // for each half.
     let mut locals = [0i16; 48];
     if class == 1 {
         let (weights0, rest) = locals.split_at_mut(8);
@@ -308,67 +287,67 @@ pub(crate) fn pack_frame(
     copy_params_padded(pblk, blk0, 0);
 }
 
-/// Turn one analysed frame into payload fields: pick the bit
-/// allocation, derive the pitch parameters, quantise the band voicing, and emit
-/// the first two fields of the channel stream.
+/// The IMBE front half of the packer: pick the bit allocation, derive the
+/// pitch parameters, quantise the band voicing, and emit the first two fields
+/// of the channel stream.
 ///
-/// This is the encoder's counterpart to the decoder's parameter decode, and it
-/// makes the shape of the payload explicit:
+/// `cur` and `prev` are the two half-frame parameter blocks (`blk0` and
+/// `blk1` of [`pack_frame`]), `pblk` the previous frame's retained block and
+/// `rate` the channel-unit descriptor.
 ///
 /// 1. **Bit allocation.** `cfg[0]` is the mode word: 0 selects
-///    [`imbe_bit_alloc`], anything else [`ambe_bit_alloc`]
-///    ([`ambe_bit_alloc`]) at sub-mode 0. The *previous* total `cfg[2]` — read before
-///    the allocation is rebuilt — is the number of payload words zeroed in
-///    `bits`, so a mode change clears exactly the old frame's footprint. The
-///    write cursor is then reset to the start of `bits`.
+///    [`imbe_bit_alloc`], anything else [`ambe_bit_alloc`] at sub-mode 0. The
+///    *previous* total `cfg[2]` — read before the allocation is rebuilt — is
+///    the number of payload words zeroed in `bits`, so a mode change clears
+///    exactly the old frame's footprint. The write cursor is then reset to
+///    the start of `bits`.
 ///
 /// 2. **Frame class.** `frame_class` is stored in both parameter blocks and
-///    `cur[1]` is invalidated to `0xff`. Only class 3 (speech) runs
-///    [`pitch_config_init`] over the two pitch peaks; if the
-///    tone flag is set and the channel unit length is exactly `0x20`, the pitch
-///    lag `cur[6]` is forced to `0x563b` — the signalling-tone lag.
+///    `cur[1]` is invalidated to `0xff`. Only class 3 (signalling tone) runs
+///    [`pitch_config_init`] over the two tone amplitudes in `peaks`, which
+///    sets `cur[1]` again if it accepts the unit; if the tone flag is set and
+///    the channel unit length is exactly `0x20`, the pitch lag `cur[6]` is
+///    then forced to `0x563b` — the signalling-tone lag.
 ///
-/// 3. **Pitch.** [`lag_to_pitch_index`] maps the lag to the
-///    8-bit pitch index that goes on the wire, and [`set_pitch_params`]
-///    ([`set_pitch_params`]) expands it back into the fundamental `cur[6]` and the
-///    harmonic count `cur[2]`. `nbits = min(triads_capped(L), 8)` — the number
-///    of voicing bands, `ceil(L/3)` capped at 8 — sizes everything downstream.
+/// 3. **Pitch.** [`lag_to_pitch_index`] maps the lag to the 8-bit pitch index
+///    that goes on the wire, and [`set_pitch_params`] expands it back into
+///    the fundamental `cur[6]` and the harmonic count `cur[2]`.
+///    `nbits = min(triads_capped(L), 8)` — the number of voicing bands,
+///    `ceil(L/3)` capped at 8 — sizes everything downstream.
 ///
 /// 4. **Voicing.** Two paths.
 ///    * *All-voiced / two-group*: reached only for a class-3 frame whose
-///      `cur[1]` survived `pitch_config_init`. With no tone flag, or a channel
-///      unit longer than `0x7a`, the mask is the union of two
-///      [`two_group_mask`] searches ([`two_group_mask`]) with table bases 0 and 1;
-///      otherwise it is the all-ones mask `(1 << nbits) - 1`. The code is
-///      `mask + 0x38`, i.e. it sits *above* the 56-entry voicing codebook, and
-///      the pattern is expanded straight through [`voicing_pattern`]
-///      ([`voicing_pattern`]) seeded by the previous frame's dibits
-///      ([`gather_dibits`]).
-///    * *Quantised*: otherwise [`quantise_voicing`] searches the
-///      codebook against the three 16-word band-measure vectors and returns the
-///      index.
+///      `cur[1]` was set by `pitch_config_init`. With no tone flag, or a
+///      channel unit longer than `0x7a`, the mask is the union of two
+///      [`two_group_mask`] searches with table bases 0 and 1; otherwise it is
+///      the all-ones mask `(1 << nbits) - 1`. The code is `mask + 0x38`, i.e.
+///      it sits *above* the 56-entry voicing codebook, and the pattern is
+///      expanded straight through [`voicing_pattern`], seeded by the previous
+///      frame's dibits ([`gather_dibits`]).
+///    * *Quantised*: otherwise [`quantise_voicing_predictive`] searches the
+///      codebook against the three 16-word band-measure vectors and returns
+///      the index.
 ///
 ///    Either way [`expand_dibits`] leaves the chosen dibit pattern as two
 ///    dwords at word 4 of both parameter blocks.
 ///
 /// 5. **Split.** A code of `0x38` or below is a *codebook* index: the pitch
-///    field becomes `0x19` for exactly `0x38` and `code + 0x80` otherwise, the
-///    pitch parameters are recomputed from it, and the voicing field emitted is
-///    zero. A code above `0x38` is a *raw* mask: `0x38` is subtracted and, when
-///    the band count exceeds 8, [`extract_bit_pattern`]
+///    field becomes `0x19` for exactly `0x38` and `code + 0x80` otherwise,
+///    the pitch parameters are recomputed from it, and the voicing field
+///    emitted is zero. A code above `0x38` is a *raw* mask: `0x38` is
+///    subtracted and, when the band count exceeds 8, [`extract_bit_pattern`]
 ///    re-encodes it against `L`.
 ///
-/// 6. **Emit.** `cfg[5]` bits of the pitch field, then `triads_capped(L)` bits
-///    of the voicing field, MSB first ([`emit_bits`]). `cfg[5]`
-///    is the second allocation entry — 7 for AMBE, 8 for IMBE — which is why
-///    the pitch field leads the AMBE frame image.
+/// 6. **Emit.** `cfg[5]` bits of the pitch field, then `triads_capped(L)`
+///    bits of the voicing field, MSB first ([`emit_bits`]). `cfg[5]` is the
+///    second allocation entry, 8 for IMBE.
 ///
 /// Returns the voicing field.
 ///
-/// `cursor` is the reference's `i16**` write pointer, expressed as a word index
-/// into `bits`. `pblk[4..6]` is the previous frame's packed voicing dword and
-/// `weights` the three 16-word band-measure vectors at byte offsets 0, 0x20 and
-/// 0x40.
+/// `cursor` is the write position, a word index into `bits`. `pblk[4..6]` is
+/// the previous frame's packed voicing dword, and `weights` holds the three
+/// 16-word band-measure vectors at words 0, 0x10 and 0x20. `tbl` is the
+/// cosine-table blob and `parts` the two-group partition table.
 ///
 /// Reference routine: `0x1030bda0`.
 fn encode_frame_params(
@@ -396,7 +375,7 @@ fn encode_frame_params(
         }
     }
     fill16(bits, 0, prev_total);
-    *cursor = 0; // store32: the cursor is seeded with `bits` itself
+    *cursor = 0; // back to the start of `bits`
 
     prev[0] = frame_class;
     cur[0] = frame_class;
@@ -408,7 +387,6 @@ fn encode_frame_params(
         }
     }
 
-    // `val` and `code` live in the argument slots the reference reuses.
     let mut val = lag_to_pitch_index(cur[6]) as u16 as u32;
     set_pitch_params(cur, val as u16 as i16);
     let t = triads_capped(cur[2]);
@@ -472,17 +450,18 @@ fn encode_frame_params(
     code as u16
 }
 
-/// Pick two of `groups` harmonic groups and return them as a
-/// bit mask.
+/// Pick two of `groups` harmonic groups and return them as a bit mask.
 ///
-/// The harmonic count `L` comes from [`frame_size_class`] feeding
-/// [`band_count_for_mode`] (plus one). The first selection walks the partition
-/// table at `0x10381920` — six rows of eight nibble-sized group widths, one row
-/// per `groups` value in `3..=8`, each row summing to exactly 8 — starting from
-/// the offset `round(L · 16 · cfg[6] / 8)` and stopping at the group where the
-/// running total reaches 8. That is: the eight harmonic bands are distributed
-/// over `groups` slots, and the walk finds which slot a given fractional
-/// position falls in.
+/// `cfg` is the tone frame's parameter block: `cfg[1]` the channel-unit
+/// length, `cfg[6]` the frequency step. The harmonic count `L` comes from
+/// [`frame_size_class`] feeding [`band_count_for_mode`] (plus one). The first
+/// selection walks the partition table `parts` (`0x10381920`) — six rows of
+/// eight group widths, one row per `groups` value in `3..=8`, each row
+/// summing to exactly 8 — starting from the offset
+/// `(2·L·cfg[6] + 0x4000) >> 16` and stopping at the group where the running
+/// total reaches 8. That is: the eight harmonic bands are distributed over
+/// `groups` slots, and the walk finds which slot a given fractional position
+/// falls in. If the total never reaches 8 the last group is taken.
 ///
 /// The second selection is arithmetic: `groups - (L + 2) / 3`, clamped at zero.
 ///
@@ -542,15 +521,16 @@ fn two_group_mask(cfg: &[i16], groups: i16, tbl_base: i16, cos_tbl: &[i16], part
     shl16(1, c as u32) | shl16(1, (pick as u16) as u32)
 }
 
-/// Read a bit field out of `word` on a logarithmically spaced
-/// index schedule.
+/// Resample the bits of `word` onto `n` output bits on a schedule set by
+/// `scale`.
 ///
 /// `scale` is normalised and inverted (`0x3b39c0ec / scale`, halved); for each
 /// of the `n` output bits the index is `7 - round(k · quotient)` with
 /// `k = 0x20, 0x50, 0x80, …` (step 0x30), floored at 0 and capped at the number
 /// of bits still to go. The selected bit of `word` is shifted into the result
-/// MSB first. This is how the per-harmonic quantiser allocation is turned into
-/// a bit-plane selection.
+/// MSB first; a bit index of 16 or more selects the sign bit. The packer uses
+/// this to spread an eight-band raw voicing mask over the `n > 8` bands of a
+/// frame with `scale` harmonics.
 ///
 /// Reference routine: `0x10312b90`.
 fn extract_bit_pattern(word: i16, n: u16, scale: i16) -> u16 {
@@ -612,60 +592,54 @@ fn lag_to_pitch_index(lag: i16) -> i16 {
     v
 }
 
-/// The AMBE rate table at `0x1037fd78`, which Ghidra renders as the wide string
-/// `L"10/.---"` because its entries fall in the printable ASCII range. In
-/// decimal it reads **49, 48, 47, 46, 45, 45, 45** — the payload size in bits
-/// of each of the five sub-modes of SPEC §3.1, with the top three rate indices
+/// The AMBE rate table (`0x1037fd78`): the payload size in bits for each rate
+/// index — **49, 48, 47, 46, 45, 45, 45** — with the top three indices
 /// saturating at the smallest. The caller's rate index selects a sub-mode as
 /// `49 - table[rate]`, i.e. the sub-mode number *is* the count of bits shed
 /// from the 49-bit frame.
 const AMBE_RATE_TABLE: [u16; 7] = [49, 48, 47, 46, 45, 45, 45];
 
-/// Open a channel frame: rebuild the bit allocation, clear the
+/// The AMBE front half of the packer: rebuild the bit allocation, clear the
 /// payload, and emit the fundamental and voicing fields.
 ///
-/// This is the first thing the encoder does with a finished parameter block,
-/// and it establishes the frame layout for everything that follows.
+/// `cur` and `prev` are the two half-frame parameter blocks (`blk0` and
+/// `blk1` of [`pack_frame`]). `tone` is the tone index and `tone_amp` its
+/// amplitude pair, both used only for class 3.
 ///
 /// 1. The allocation vector `cfg` is rebuilt in place. `cfg[0] == 0` selects
-///    [`imbe_bit_alloc`]; anything else selects
-///    [`ambe_bit_alloc`] at the sub-mode `0x31 - `
-///    [`AMBE_RATE_TABLE`]`[rate]`. So the rate index is a *per-frame* input,
-///    not a session constant.
+///    [`imbe_bit_alloc`]; anything else selects [`ambe_bit_alloc`] at the
+///    sub-mode `0x31 - `[`AMBE_RATE_TABLE`]`[rate]`. So the rate index is a
+///    *per-frame* input, not a session constant.
 /// 2. `payload` is cleared to `0x31 = 49` words — one word per bit — and the
 ///    write cursor reset to its start.
-/// 3. Both the current (`cur`) and previous (`prev`) parameter blocks record
-///    the frame class in word 0. **Class 3 is the signalling-tone frame**: word
-///    1 takes the tone index and [`pack_tone_frame`] writes the
-///    whole payload, and nothing else happens.
+/// 3. Both parameter blocks record the frame class in word 0. **Class 3 is
+///    the signalling-tone frame**: word 1 of `cur` takes the tone index,
+///    [`pack_tone_frame`] writes the whole payload, and nothing else happens.
 /// 4. Otherwise word 1 is set to `0xff` (no tone) and the two fields are
 ///    packed:
-///    * [`quantise_voicing_from_book`] searches the voicing codebook over
-///      the three 16-word weight blocks of `weights` and writes the expanded
-///      dibit map into word 4 of *both* parameter blocks;
-///    * [`split_voiced_freq_code`] tries to carry a joint
-///      frequency refinement in the pitch field. If it declines, the pitch
-///      field is [`quantise_pitch`] of the fundamental in word
-///      6 with the harmonic count in word 2. If it succeeds it has already
-///      written the field, and both blocks are forced to the fixed
-///      `w0 = 0x1079`, `L = 0x38` that the joint code implies — i.e. the
-///      maximum harmonic count of SPEC §5.
-/// 5. The two fields are emitted **`b1` first, then `b0`** (`cfg[5]` bits then
-///    `cfg[4]` bits), which is where SPEC §3.1's "`b1` leads, not `b0`" comes
-///    from. `b1` is therefore the fundamental/pitch field (7 bits AMBE, 8 bits
-///    IMBE) and `b0` the voicing field (5 bits AMBE, 12 bits IMBE).
+///    * [`quantise_voicing_from_book`] searches the voicing codebook over the
+///      three 16-word blocks of `weights` (speech frames only; any other
+///      class is declared unvoiced) and writes the expanded dibit map into
+///      word 4 of *both* parameter blocks;
+///    * [`split_voiced_freq_code`] tries to carry a joint frequency
+///      refinement in the pitch field. If it declines, the pitch field is
+///      [`quantise_pitch`] of the fundamental in word 6, which also rewrites
+///      word 6 and the harmonic count in word 2 with the dequantised values.
+///      If it succeeds it has already written the field, and both blocks are
+///      forced to the fixed `w0 = 0x1079`, `L = 0x38` that the joint code
+///      implies — the maximum harmonic count.
+/// 5. The two fields are emitted **`b1` first, then `b0`** (`cfg[5]` bits
+///    then `cfg[4]` bits). `b1` is therefore the fundamental/pitch field (7
+///    bits for AMBE) and `b0` the voicing field (5 bits for AMBE).
 ///
-/// `weights` is three consecutive 16-word blocks (the voicing codebook search
-/// reads `w`, `w + 0x20` and `w + 0x40` bytes).
-///
-/// Note that `b0` is 12 bits wide for IMBE, so an IMBE frame of class 1 asks
-/// [`quantise_voicing_from_book`] for a 12-bit index. The reference copes: the codebook
-/// stride `1 << (7 - 12)` is a 16-bit `shl` by 27 and comes out **zero**, so
-/// all 4096 candidates score book entry 0 and the search returns the first.
-/// That combination cannot currently be exercised through the port because
-/// `l1_batch2::voicing_codebook_search` forms the same stride with a Rust
-/// shift, which overflows for counts above 15 — a defect in that batch, not
-/// here.
+/// [`pack_frame`] calls this for AMBE only, so the IMBE arm of step 1 is not
+/// exercised. If it were, `b0` would be 12 bits wide and a class-1 frame
+/// would ask [`quantise_voicing_from_book`] for a 12-bit index. The reference
+/// copes: its codebook stride `1 << (7 - 12)` is a 16-bit `shl` by 27 and
+/// comes out **zero**, so all 4096 candidates score book entry 0 and the
+/// search returns the first. [`voicing_codebook_search`] forms that stride
+/// with a Rust shift, which overflows for counts above 15, so that
+/// combination is not reproduced.
 ///
 /// Reference routine: `0x1030b920`.
 fn pack_pitch_and_voicing(
@@ -750,16 +724,17 @@ fn pack_pitch_and_voicing(
 /// The quantiser is uniform in `log2(w0)`:
 ///
 /// ```text
-/// x   = -log2(w0 · 2^4)              (0x1030b100, then negated)
+/// x   = -log2(w0 · 2^4)              (log2_q, then negated)
 /// x   = hi16(x << 12) - 0x44fd       (to Q12, biased by the low pitch limit)
 /// idx = x · 2N / 0x54a4              clamped to [0, N-1]
-/// w0' = 0x1030e60( -0x44fd - (2·idx + 1)·0x2a52 / 2N )
+/// w0' = fundamental_from_log2( -0x44fd - (2·idx + 1)·0x2a52 / 2N )
 /// ```
 ///
 /// `0x2a52` is exactly half of `0x54a4`, so the reconstruction lands on the
-/// **centre** of cell `idx` while the forward map floors — SPEC §4's
-/// quantise-floors / reconstruct-to-centre rule, here in its clearest form.
-/// `0x44fd` is the log-domain offset of the lowest representable pitch.
+/// **centre** of cell `idx` while the forward map floors: quantise by
+/// flooring, reconstruct to the cell centre. `0x44fd` is the log-domain
+/// offset of the lowest representable pitch. The negation saturates, so a
+/// logarithm of `i32::MIN` becomes `i32::MAX`.
 ///
 /// `levels_shift` sets the codebook size: `N = 0x3c << (levels_shift - 6)`, so
 /// `levels_shift = 6` gives the 60-level codebook that fits a 6-bit field and
@@ -771,8 +746,8 @@ fn pack_pitch_and_voicing(
 /// - `1` — quantise as above and return the index.
 /// - `2` — the fixed default: `w0 = 0x4027`, `L = 15`, return
 ///   `0x3e << (levels_shift - 6)`, i.e. an out-of-range index two levels above
-///   the codebook. This is the escape the frame classifier uses for a frame
-///   that carries no pitch.
+///   the codebook. This is the escape for a background-level frame (class
+///   2), which carries no pitch.
 /// - anything else — no effect, return 0.
 ///
 /// `allow_high` is passed through to [`fundamental_from_log2`]: zero clamps the
@@ -825,9 +800,9 @@ fn quantise_pitch(w0: &mut i16, l: &mut i16, mode: i16, levels_shift: i32, allow
 /// | tone id | 8 × *n* | the tone identifier, repeated |
 /// | amplitude, low | 1 | bit 0 of the level index |
 ///
-/// `n = (total_bits - 13) >> 3` is taken from word 2 of the bit-allocation
-/// config block that `init` builds at `state+0x7a0`: 4 repeats
-/// for AMBE's 49 bits, 9 for IMBE's 88. The repeat count is what makes one
+/// `n = (total_bits - 13) >> 3`, with the total taken from word 2 of the
+/// bit-allocation vector `cfg`: 4 repeats for AMBE's 49 bits, 9 for IMBE's
+/// 88. The repeat count is what makes one
 /// routine serve both codecs — the amplitude and marker fields cost a fixed 13
 /// bits and the tone id fills whatever is left, in whole bytes.
 ///
@@ -857,8 +832,7 @@ fn pack_tone_frame(tone: i16, amp: &[i16], cfg: &[i16], cursor: &mut usize, dst:
         // This clamp is invisible downstream: the quantiser below already maps
         // everything from about -0x800 down to index 0 and everything from
         // 0x6fdf up to index 0x7f, so both limits sit inside a saturated
-        // region. Transcribed because it is what the reference does, not
-        // because a differential test can see it.
+        // region. Kept because it is what the reference does.
         m.clamp(-0x5000, 0x6fff)
     };
 
@@ -877,10 +851,11 @@ fn pack_tone_frame(tone: i16, amp: &[i16], cfg: &[i16], cursor: &mut usize, dst:
 
 /// Quantise the band voicing decisions, or force all-unvoiced.
 ///
-/// `enable == 1` runs the voicing codebook search ([`voicing_codebook_search`]) over the
-/// weight vectors `w_a`, `w_b`, `w_c` against the packed-dibit book at
-/// `0x10381720`, then expands the winning codeword into the two 32-bit
-/// nibble-per-band masks the rest of the encoder uses. The returned index is
+/// `enable` is the frame class. `enable == 1` (speech) runs
+/// [`voicing_codebook_search`] over the band-measure vectors `w_a`, `w_b`,
+/// `w_c` against the packed-dibit book at `0x10381720`, then expands the
+/// winning codeword with [`expand_dibits`] into the two 32-bit voicing maps
+/// `mask0` and `mask1`, one per half-frame block. The returned index is
 /// the *sub-sampled* one: the book is 128 entries and an `nbits`-bit field
 /// selects one of `2^nbits` of them at stride `2^(7-nbits)`, so the table is
 /// indexed by `idx << (7 - nbits)` while the transmitted field is `idx`.
@@ -888,8 +863,8 @@ fn pack_tone_frame(tone: i16, amp: &[i16], cfg: &[i16], cursor: &mut usize, dst:
 /// Any other `enable` short-circuits: both masks are cleared and the index of
 /// book entry 64 in the same sub-sampled space, `0x40 >> (7 - nbits)`, is
 /// returned. Entry 64 is the all-unvoiced pattern (`0x55555555`), so this is
-/// the "declare the frame unvoiced without searching" path — used for tone,
-/// silence and repeat frames.
+/// the "declare the frame unvoiced without searching" path, taken by every
+/// class but speech.
 ///
 /// The 16-bit `idx << (7 - nbits)` is a hardware shift: a count of 16 or more
 /// clears the word, and the product is sign-extended before indexing.
@@ -1101,36 +1076,33 @@ fn voicing_codebook_search(
     best_idx
 }
 
-/// Quantise one IMBE frame's spectral envelope into the channel
-/// bit stream, interleave the frame, and promote the current parameter block.
+/// Quantise one IMBE frame's spectral envelope into the channel bit stream,
+/// interleave the frame, and promote the current parameter block.
 ///
-/// This is the encode-side mirror of the decoder's [`decode_frame_imbe`] tail, and it
-/// runs the same three routines in the opposite direction:
+/// This is the encode-side mirror of the tail of the decoder's
+/// `decode_frame_imbe`, and it runs the same three routines in the opposite
+/// direction:
 ///
-/// 1. [`unpack_nibbles`] reads the **per-harmonic bit
-///    allocation** for `cur[2]` harmonics out of the packed nibble table at
-///    `0x10381428` into a 56-word scratch. The allocation is a function of the
-///    harmonic count alone, so the encoder and the decoder derive it
-///    independently and never transmit it.
+/// 1. [`unpack_nibbles`] reads the **per-harmonic bit allocation** for
+///    `cur[2]` harmonics out of the packed nibble table at `0x10381428` into
+///    a 56-word scratch. The allocation is a function of the harmonic count
+///    alone, so the encoder and the decoder derive it independently and never
+///    transmit it.
 /// 2. [`code_log_mags_with_voicing`] with `encode = 1` codes the
 ///    log-magnitude residual into the payload, bracketed by the unvoiced-band
 ///    attenuation, and emits the alternating framing bit from `prev[0x44]`.
-/// 3. [`imbe_frame_deinterleave`] permutes the finished
-///    payload from parameter order into channel order. The
-///    direction flag is the opposite of the one the decoder uses, so a single
-///    routine serves both sides.
+/// 3. [`imbe_frame_deinterleave`] permutes the finished payload from
+///    parameter order into channel order. The direction flag is the opposite
+///    of the one the decoder uses, so a single routine serves both sides.
 ///
-/// Then `cur[0] = 1` — the frame is unconditionally marked *speech*, because
-/// only the speech path reaches this function — and [`copy_params_padded`]
-/// ([`copy_params_padded`]) promotes `cur` into `prev` with `mask` landing in
-/// `prev[0x45]`, which is what makes the next frame's prediction work.
+/// Then `cur[0] = 1` — the block is unconditionally marked as speech,
+/// whatever class it was packed as — and [`copy_params_padded`] promotes
+/// `cur` into `prev` with `mask` landing in `prev[0x45]`, which is what makes
+/// the next frame's prediction work.
 ///
-/// `pos` is the channel bit cursor. In the reference it is a `short **` cell
-/// that the quantisation hub [`encode_frame_params`] left pointing into `chan`; here it is
-/// an index into `chan`, which is the same thing for every reachable call.
-///
-/// The reference also passes `alloc` to `copy_params_padded` as a fourth argument that
-/// the callee never reads; it is not modelled.
+/// `pos` is the channel bit cursor, an index into `chan`, as
+/// [`encode_frame_params`] left it. `mask` is the voicing field that routine
+/// returned.
 ///
 /// Domain: `alloc[0] == 0` (an IMBE allocation vector) — the interleave is
 /// IMBE-only. `cur[2]` is the harmonic count *L*, 9…56.
@@ -1150,7 +1122,7 @@ fn encode_frame_imbe_spectrum(
     band_tbl: &[i16],
     cos_tbl: &[i16],
 ) {
-    // The reference's 112-byte stack local.
+    // Per-harmonic bit counts, for up to 56 harmonics.
     let mut hbits = [0u16; 56];
     unpack_nibbles(&mut hbits, cur[2], nib_tbl);
 

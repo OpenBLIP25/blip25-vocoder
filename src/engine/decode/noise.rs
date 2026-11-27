@@ -8,37 +8,33 @@ use crate::engine::vector::{
     copy16, fill16, fill_at, peak_exp_unflagged, resample_linear, scale_vec_shift, vector_rms,
 };
 
-/// The unvoiced half of one synthesis subframe.
+/// The unvoiced half of one synthesis half-frame.
 ///
-/// White noise is windowed out of the analysis ring, transformed, shaped so
+/// White noise is windowed out of the excitation ring, transformed, shaped so
 /// that each unvoiced harmonic band carries the amplitude the parameters ask
 /// for, transformed back, and overlap-added into the caller's accumulator:
 ///
 /// 1. The transform length is the smallest power of two at least `n`, floored
-///    at 256; `log2n` is 8 for every reachable `n` (SPEC §6 caps a half-frame
-///    at 84 samples). The `0x50`-point `sqrt(i/80)` table at `0x10381c30` is
-///    resampled onto `n + 1` points ([`resample_linear`]) to give the
-///    synthesis window.
+///    at 256; it is 256 for every `n` the decoder uses (a half-frame is at
+///    most 84 samples). The `0x50`-point `sqrt(i/80)` table `sqrt_tbl` (at
+///    `0x10381c30`) is resampled onto `n + 1` points ([`resample_linear`]) to
+///    give the synthesis window.
 /// 2. A class-3 (tone) frame has no noise component at all: the ring and the
 ///    spectrum are simply zeroed and the exponent is 0.
-/// 3. Otherwise [`window_overlap`] draws `2n` windowed noise
-///    samples from the ring — refilling it from the LCG at `st[0]` — the
-///    forward real FFT runs, [`shape_noise_bands`] imposes the
-///    band amplitudes, and the inverse real FFT returns to the time domain.
-/// 4. [`correlate_and_shift`] overlap-adds the result into
-///    `acc` and rolls the `0x54`-word history at `st[0x55]`.
+/// 3. Otherwise [`window_overlap`] draws `2n` windowed noise samples from the
+///    ring — refilling it from the generator seeded at `st[0]` — the forward
+///    real FFT runs, [`shape_noise_bands`] imposes the band amplitudes, and
+///    the inverse real FFT returns to the time domain.
+/// 4. [`correlate_and_shift`] overlap-adds the result into `acc` and reloads
+///    the `0x54`-word history at `st[0x55]`.
 ///
-/// `st` is the noise state in words: `[0]` the LCG seed, `[1..0x55]` the
+/// `st` is the noise state in words: `[0]` the generator seed, `[1..0x55]` the
 /// excitation ring, `[0x55..0xa9]` the overlap history, `[0xa9]` its block
-/// exponent. `params` is the frame parameter block and `flags` the voicing tag
-/// vector its word `0x40` points at.
+/// exponent. `params` is the frame parameter block and `flags` its
+/// per-harmonic voicing tag vector. `zero_head` is the frequency below which
+/// the noise spectrum is cleared (the decoder passes its tracked fundamental).
 ///
-/// The spectrum exponent lives in a 32-bit stack slot that only ever receives
-/// a zero-extended 16-bit write, so it is carried as `u16` between the two
-/// transforms.
-///
-/// Domain: `1 <= n <= 0x80` — a larger `n` selects a 512-point transform that
-/// does not fit the reference's 256-word stack buffer.
+/// Domain: `1 <= n <= 0x54`, the length of the ring and of the history.
 ///
 /// Reference routine: `0x103181f0`.
 pub(crate) fn synthesise_noise_subframe(
@@ -82,10 +78,10 @@ pub(crate) fn synthesise_noise_subframe(
         window_overlap(&mut spec, &mut seed[0], ring, &win, n as u16, fftlen);
         let mut e = rfft_forward(&mut spec, 0, log2n as i16, 0) as u16 as i16;
         shape_noise_bands(&mut spec, &mut e, fftlen, params, flags, zero_head, n);
-        // The reference's exponent slot is a 32-bit stack cell that only ever
-        // receives a zero-extended 16-bit write, hence the `as u16`. It makes
-        // no observable difference — the transform adds one to the value and
-        // truncates it to 16 bits immediately — but it is what the code does.
+        // The reference passes the exponent zero-extended from 16 bits,
+        // hence the `as u16`. It makes no observable difference — the
+        // transform adds one to the value and truncates it to 16 bits
+        // immediately.
         inverse_real_fft(&mut spec, e as u16 as i32, log2n, 0) as u16 as i16
     };
 
@@ -101,15 +97,16 @@ pub(crate) fn synthesise_noise_subframe(
     );
 }
 
-/// Window one half-frame out of the analysis ring and refill it
-/// with noise.
+/// Window `2n` samples out of the excitation ring, advancing it by `n` and
+/// refilling it with noise.
 ///
 /// Writes `2*n` windowed samples: the first `n` are `ring[i] * win[i]` (rising
 /// edge), the second `n` are `ring[i] * win[n-i]` (falling edge, the window
-/// read backwards), and the rest of `out` up to `total` words is zeroed. In
-/// between, the 0x54-word ring is shifted down by `n` and the vacated tail is
-/// refilled from the LCG at `seed` — this is the unvoiced excitation, which is
-/// why the noise is reproducible.
+/// read backwards) taken *after* the ring has moved, and the rest of `out` up
+/// to `total` words is zeroed. In between, the 0x54-word ring is shifted down
+/// by `n` and the vacated tail is refilled from the generator at `seed`
+/// ([`rand_step`]), so consecutive half-frames window overlapping stretches of
+/// one reproducible noise sequence.
 ///
 /// `win` must hold `n+1` words. Domain: `1 <= n <= 0x54`, `total >= 2*n`.
 ///
@@ -171,38 +168,42 @@ fn window_overlap(
     fill16(&mut out[2 * n as usize..], 0, tail);
 }
 
-/// Shape the pre-filled noise spectrum band by band, so each
-/// unvoiced harmonic band carries the amplitude the parameters ask for.
+/// Shape the noise spectrum band by band, so each unvoiced harmonic band
+/// carries the amplitude the parameters ask for.
 ///
-/// `spec` arrives holding `n` words of raw (real, imaginary) noise. The band
-/// edges are walked with a Q16 accumulator stepping by
-/// `(w0 · n · 2) >> 4` — one step per harmonic, half-open, clamped to `n/2` —
-/// and for each harmonic `i`:
+/// `spec` arrives holding `n` words of (real, imaginary) noise spectrum; `n`
+/// is the transform length. The band edges are walked with a Q16 accumulator
+/// stepping by `(w0 · n · 2) >> 4` — one step per harmonic, half-open, clamped
+/// to `n/2` — and for each harmonic `i`:
 ///
-/// * `flags[i] != 0` (a **voiced** band, synthesised elsewhere) zeroes the
+/// * `flags[i] != 0` (a band the voiced synthesiser renders) zeroes the
 ///   band's `2·count` words;
-/// * otherwise the band is rescaled to `amps[i]` by
-///   [`scale_vec_shift`] and the returned count is incremented.
+/// * otherwise the band is rescaled to `amps[i]` by [`scale_vec_shift`] and
+///   the returned count is incremented.
 ///
 /// The per-band coefficient is the harmonic amplitude times a normalisation
-/// factor. In mode 2 that factor is a constant for the whole frame — the
-/// square root of `L` (`sqrt_norm` of `L · 0x86b6`) further scaled by
-/// `0xaff4/2^16` — while in every other mode the band's own measured RMS
-/// ([`vector_rms`]) is divided out first, so each band is
-/// normalised individually. `scale`, applied to `L` before the root, is the
-/// caller's overall noise gain.
+/// factor. In mode 2 that factor is a constant for the whole frame —
+/// `sqrt(L · 0x86b6)` ([`sqrt_norm`]) further scaled by `0xaff4/2^16`, with
+/// the incoming `*exp_out + 1` added to its exponent. In every other mode it
+/// is `sqrt(L · scale · 0x86b6)` (`scale` is the half-frame length; the
+/// product `L · scale` is formed in 16 bits) and the band's own measured RMS
+/// ([`vector_rms`]) is multiplied in as well, so each band is normalised
+/// individually.
 ///
 /// Afterwards the spectrum's top is cleared: everything from the last band
-/// edge up, but never fewer than `n/2 − limit` words where `limit` is `0xf2`
-/// for a 512-point transform and `0x79` otherwise; and the first
-/// `((zero_head · n · 2) >> 20) · 2` words (the DC region) are cleared too.
+/// edge up, and at least everything above bin `limit`, where `limit` is `0xf2`
+/// for a 512-point transform and `0x79` otherwise. The first
+/// `((zero_head · n · 2) >> 20) · 2` words (the bins below the frequency
+/// `zero_head`) are cleared too.
 ///
 /// `*exp_out` is read on entry only in mode 2, and always written on exit with
 /// the block exponent the spectrum now carries: `st[0x42] + total`.
 ///
 /// `st` is the parameter block in words — `[0]` mode, `[2]` `L`, `[6]` `w0`,
-/// `[8..]` amplitudes, `[0x40..0x41]` the pointer to `flags` (passed here
-/// separately, since Rust cannot model it), `[0x42]` the exponent base.
+/// `[8..]` amplitudes, `[0x42]` their block exponent — and `flags` its
+/// per-harmonic voicing tags.
+///
+/// Returns the number of bands rescaled, i.e. the unvoiced ones.
 ///
 /// Domain: `w0 > 0` and `L` small enough that `L` band edges fit inside `n/2`
 /// — a clamped edge yields a zero-length band, which faults inside the RMS.
@@ -229,7 +230,7 @@ fn shape_noise_bands(
     if mode2 {
         let mut e = exp as i16;
         let r = sqrt_norm((st[2] as i32).wrapping_mul(0x86b6), &mut e);
-        // SPEC §4.2: `extraout_var` is high16(eax) of the call, not edx.
+        // The mantissa is the high half of the root.
         let c = ((r >> 16) as i16 as i32).wrapping_mul(0xaff4);
         exp = (e as u16).wrapping_add((*exp_out as u16).wrapping_add(1));
         mant = high16(c);
@@ -251,15 +252,13 @@ fn shape_noise_bands(
 
     let mut voiced_bands: i16 = 0;
     if 0 < st[2] {
-        // The shift is `-(peak)` formed in 16 bits, then sign-extended.
-        // `peak_exp_unflagged` only ever returns `-(30 - msb)`, i.e. `-30..=0`,
-        // so `sh` is non-negative and the right-shift arms of `shift32` here
-        // are unreachable; they are kept because the reference codes them.
+        // The shift is `-(peak)` formed in 16 bits. `peak_exp_unflagged`
+        // only ever returns `-(30 - msb)`, i.e. `-30..=0`, so `sh` is
+        // non-negative and `shift32` never shifts right here.
         let sh = (peak as i16).wrapping_neg();
-        // Hoisted out of the loop: `scale_vec_shift` reads only `src[..2*cnt]`,
-        // and those words are re-copied on every iteration that uses them, so
-        // the tail is never read. Declaring it inside the loop costs a
-        // 224-byte zero-fill per band for nothing.
+        // One scratch for all bands: `scale_vec_shift` reads only
+        // `src[..2*cnt]`, and those words are re-copied for every band that
+        // uses them, so stale contents are never read.
         let mut src = [0i16; 112];
         let mut i: i16 = 0;
         loop {
@@ -339,18 +338,19 @@ fn shape_noise_bands(
     voiced_bands
 }
 
-/// Accumulate one lag's cross-correlation and roll the history
-/// buffer.
+/// Overlap-add the new noise block against the saved tail of the last one,
+/// and save the new tail.
 ///
-/// For each of `n` lags the accumulator gets
-/// `hist[i]·win[n-i]` at exponent `*hist_exp - 2` plus `win[i]·src[i]` at
-/// exponent `exp_new - 2`, both through `shl_sat` and summed
-/// with the ETSI saturating add. The history is then reloaded from the second
-/// half of `src` (`hist[0..n] = src[n..2n]`), the remainder of its 0x54-word
-/// span is cleared, and `*hist_exp` is updated to `exp_new`.
+/// For each of the `n` output samples the accumulator gets
+/// `hist[i]·win[n-i]` (the previous block fading out) at exponent
+/// `*hist_exp - 2` plus `win[i]·src[i]` (the new block fading in) at exponent
+/// `exp_new - 2`. Each product is a saturating fractional multiply taken
+/// through [`shl_sat`], and the sums saturate. The history is then reloaded
+/// from the second half of `src` (`hist[0..n] = src[n..2n]`), the remainder of
+/// its 0x54-word span is cleared, and `*hist_exp` is updated to `exp_new`.
 ///
-/// `win` is indexed at `n` down to 1 for the history term and 0 up to `n-1` for
-/// the current term, so it must hold `n + 1` words.
+/// `win` is indexed at `n` down to 1 for the history term and 0 up to `n-1`
+/// for the current term, so it must hold `n + 1` words.
 ///
 /// Reference routine: `0x103187f0`.
 fn correlate_and_shift(

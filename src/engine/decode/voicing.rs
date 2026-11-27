@@ -9,42 +9,45 @@ use crate::engine::params::{
 };
 use crate::engine::vector::fill16;
 
-/// The band voicing decision: decide which three-harmonic bands
-/// are voiced, subtract the voicing threshold out of the ones that are, and
-/// publish the decision as a dibit pattern into both parameter blocks.
+/// Re-derive the band voicing decision from the decoded magnitudes: decide
+/// which three-harmonic bands are voiced, subtract the voicing floor out of
+/// the ones that are, and publish the decision as a dibit pattern into both
+/// parameter blocks.
 ///
-/// `cur` and `prev` are 68-byte parameter blocks viewed as `i16`: word 2 is the
+/// `cur` and `prev` are parameter blocks viewed as `i16`: word 2 is the
 /// harmonic count *L*, words 4/5 a 32-bit voicing dibit pattern, word 6 the
-/// fundamental `w0`, and words `8..` the per-harmonic magnitudes. `st` is the
-/// encoder state (only `+0x08`, a dibit history word, and `+0x88`, a frame
-/// counter, are read). `mask` is the running band mask, read and written.
+/// fundamental `w0`, and words `8..` the per-harmonic log magnitudes. `st` is
+/// the decoder's previous-frame block; only its voicing pattern (`+0x08`) and
+/// its frame tracker (`+0x88`) are read. `mask_io` is the running band mask,
+/// read and written. `thresh`, `frames` and `cfg` come from the control block
+/// (energy threshold, talkspurt frame count, config vector); `mant`/`exp` are
+/// the running level estimate passed on to [`voicing_level`].
 ///
 /// **Guard.** Nothing happens unless the frame is loud enough
 /// (`thresh > 0x28f`) or the talkspurt is at least four frames old
-/// (`frames >= 4`); *and* neither parameter block already carries a voiced band
-/// (`pattern & 0xaaaaaaaa`, the odd bit of every dibit); *and* one of: the state
-/// counter is positive, `cur`'s pattern is non-zero, or `w0` falls outside the
-/// narrow band `[0x3d63, 0x40b5]`.
+/// (`frames >= 4`); *and* neither parameter block's pattern has the high bit
+/// of any dibit set (`pattern & 0xaaaaaaaa`); *and* one of: the frame tracker
+/// is positive, `cur`'s pattern is non-zero, or `w0` falls outside the narrow
+/// band `[0x3d63, 0x40b5]`.
 ///
 /// **Per-band test.** Bands run from the top down: band `triads-1` covers
 /// harmonics `3*(triads-1) ..= 55`, and band `k` covers `3k ..= 3k+2`, where
-/// `triads = triads_capped(L)` ([`triads_capped`]). For each band the peak magnitude
-/// is taken (initialised to `-0x5000`, ties keeping the *first*, i.e. highest,
-/// index) and the frequency-dependent floor `log2_q11(w0) / 4` ([`log2_q11`])
-/// is subtracted. In the top half of the spectrum (`2*hi > L`) a negative
-/// spectral tilt from [`weighted_slope`] adds a further
-/// `slope / 4`. If what remains exceeds the level from [`voicing_level`]
-/// ([`voicing_level`]) and the band is not already flagged, the band is marked
+/// `triads` is [`triads_capped`] of *L*. For each band the peak magnitude is
+/// taken (floored at `-0x5000`) and the frequency-dependent floor
+/// `log2_q11(w0) / 4` ([`log2_q11`]) is subtracted. In the top half of the
+/// spectrum (`2*hi > L`) a negative spectral tilt from [`weighted_slope`]
+/// adds a further `slope / 4`. If what remains exceeds the level from
+/// [`voicing_level`] and the band is not already flagged, the band is marked
 /// voiced and the floor is **saturatingly subtracted out of every harmonic in
 /// it**, each result clamped to the symmetric `±0x77ff`.
 ///
-/// **Publication.** The 16-bit mask goes back to `*mask`. With more than eight
-/// bands it is folded onto the eight fixed frequency bands by
-/// [`map_voicing_bits`]; the previous frame's dibits are
-/// gathered by [`gather_dibits`], the pair is run through the
-/// voicing codebook [`voicing_pattern`] with the mask offset by
-/// `0x38`, and [`expand_dibits`] writes the *combined* half into
-/// `prev`'s pattern word and the *fresh* half into `cur`'s.
+/// **Publication.** The 16-bit mask goes back to `*mask_io`. With more than
+/// eight bands it is folded onto the eight fixed frequency bands by
+/// [`map_voicing_bits`]; the previous frame's dibits are gathered from `st`
+/// by [`gather_dibits`], the pair is run through the voicing codebook
+/// [`voicing_pattern`] with the mask offset by `0x38`, and [`expand_dibits`]
+/// writes the *combined* half into `prev`'s pattern word and the *fresh* half
+/// into `cur`'s.
 ///
 /// Note the `& 0xffff` on the already-flagged test: the band bit is shifted
 /// left in a 32-bit register but tested 16-bit, so a seventeenth band could
@@ -165,8 +168,8 @@ pub(crate) fn voicing_decision(
     write_i32(cur, 4, o1 as i32);
 }
 
-/// Normalised first moment of a vector: `sum(w[i]*v[i]) / n^2`
-/// with the antisymmetric ramp `w[i] = n + 1 - 2*(i+1)`.
+/// Normalised first moment of `v[..n]`: `sum(w[i]*v[i]) / n^2` with the
+/// antisymmetric ramp `w[i] = n + 1 - 2*(i+1)`.
 ///
 /// The weights run from `n-1` down to `-(n-1)` in steps of two, so a flat
 /// vector gives zero and the result measures the vector's tilt. Both the
@@ -214,8 +217,8 @@ fn weighted_slope(v: &[i16], n: i16) -> i32 {
     }
 }
 
-/// Blend a log-domain energy with a fixed floor to get a
-/// voicing/gain decision level.
+/// The level a band's peak must exceed to be declared voiced: a floor plus
+/// 0.75 of the log-domain running level `mant · 2^exp`.
 ///
 /// The floor is `0x400` unless `cfg[4]` is clear and `thresh <= 0x666`, in
 /// which case it ramps as `(0x2c000000 - thresh * 0x64000) >> 16`. The energy
@@ -239,8 +242,7 @@ fn voicing_level(mant: i16, exp: i16, thresh: i16, cfg: &[i16]) -> i32 {
     h.wrapping_mul(0xc000).wrapping_add((floor as i32) << 16) >> 16
 }
 
-/// Remap a packed voicing field onto eight fixed frequency
-/// bands.
+/// Remap a packed voicing field onto eight fixed frequency bands.
 ///
 /// For each of eight band centres (0x0c00, 0x1c00 … 0x7c00 in Q15 of half the
 /// sample rate) it works out which coded band that centre falls in — the
@@ -249,10 +251,10 @@ fn voicing_level(mant: i16, exp: i16, thresh: i16, cfg: &[i16]) -> i32 {
 /// available range, and shifts the selected bit of `bits` into the result, MSB
 /// first.
 ///
-/// The return is `undefined4` in Ghidra and really is 32 bits wide: the low 16
-/// are the eight collected bits, and bit 16 carries the doubled accumulator's
-/// overflow, so callers that only want the bits must mask. `nbands` is the
-/// number of coded bands.
+/// The return value is 32 bits wide: the low 16 are the eight collected bits,
+/// and the high half carries what the doubled accumulator shifted out, so
+/// callers that only want the bits must mask. `bits` holds one bit per coded
+/// band and `nbands` is the number of coded bands.
 ///
 /// Reference routine: `0x10312620`.
 pub(crate) fn map_voicing_bits(bits: i16, nbands: i32, w0: i16) -> u32 {
@@ -297,13 +299,15 @@ pub(crate) fn map_voicing_bits(bits: i16, nbands: i32, w0: i16) -> u32 {
     ((high16(doubled) as u16 as u32) << 16) | last as u32
 }
 
-/// Pick a pitch-refinement offset from a pair of voicing masks.
+/// Derive a parameter block's offset word (word 7) from a pair of voicing
+/// patterns.
 ///
-/// `0xaaaaaaaa` selects the odd bit of every dibit, i.e. the "voiced" flag of
-/// each band. With no voiced band in `mask_a` the result is zero; if `a` is
-/// positive and `mask_b` also has a voiced band the result is `a - 256*b`;
-/// otherwise it is the low byte of `b` scaled by 128. All three results are
-/// truncated to 16 bits.
+/// `0xaaaaaaaa` selects the high bit of every dibit: the bands in the third
+/// voicing state, which the voiced synthesiser renders as a single pulse per
+/// half-frame placed by this offset. With no such band in `mask_a` the result
+/// is zero; if `a` is positive and `mask_b` also has such a band the result
+/// is `a - 256*b`; otherwise it is the low byte of `b` scaled by 128. All
+/// three results are truncated to 16 bits.
 ///
 /// Reference routine: `0x10313e60`.
 #[inline(never)]
@@ -319,16 +323,15 @@ pub(crate) fn voiced_offset(out: &mut i16, mask_a: u32, a: i16, mask_b: u32, b: 
     *out = (b as i8 as i16).wrapping_mul(128);
 }
 
-/// Look up a pre-baked voicing pattern and expand it to dibits.
+/// Look up a pre-baked voicing pattern and expand it into two pattern words.
 ///
 /// For `mode == 1` the index `(idx << (7 - sh)) as i16` selects a 32-bit
-/// pattern from the table at `0x10381720` — all-`0x5` nibbles with voiced bands
-/// punched in — which [`expand_dibits`] then stretches to two words of 4-bit
-/// symbols. Any other mode clears both outputs.
+/// pattern from `table` (the table at `0x10381720`), which [`expand_dibits`]
+/// then spreads over `out0` and `out1`. Any other mode clears both outputs.
 ///
-/// The shift count is a full 32-bit `7 - sh` masked to five bits by the
-/// hardware, and the shift itself is 16-bit, so a count of 16 or more yields
-/// index 0.
+/// The shift count is a full 32-bit `7 - sh` masked to five bits, as an x86
+/// shift does, and the shift itself is 16-bit, so a count of 16 or more
+/// yields index 0.
 ///
 /// Reference routine: `0x103125d0`.
 pub(crate) fn voicing_from_table(
@@ -349,22 +352,23 @@ pub(crate) fn voicing_from_table(
     }
 }
 
-/// Build the per-harmonic voiced/unvoiced flag vector from a
-/// small configuration block.
+/// Build the per-harmonic voiced/unvoiced flag vector for a parameter block.
 ///
-/// `cfg` is a 16-bit view of a control struct; `dst` is the 56-word flag array
-/// the struct points at (`cfg` byte offset `0x80`), passed separately here
-/// because the port cannot follow a pointer stored inside an `i16` slice.
+/// `cfg` is the parameter block viewed as `i16`; `dst` is its 56-word flag
+/// array. (The reference reaches the array through a pointer stored at byte
+/// offset `0x80` of the block; here it is a separate argument.)
 ///
 /// | `cfg[0]` | action |
 /// |---|---|
-/// | 1 | expand the packed 2-bit band mask at `cfg[4..6]` with [`voicing_expand`] |
+/// | 1 | expand the packed dibit pattern at `cfg[4..6]` with [`voicing_expand`] |
 /// | 2 | all-unvoiced |
-/// | 3 | all-unvoiced, then set one or two flags chosen by frame size |
+/// | 3 | a tone: all-unvoiced, then one or two harmonics flagged voiced |
 ///
-/// In mode 3 the frame-size class of `cfg[1]` decides how `cfg[3]` is read:
-/// class 0 uses it as a single index, classes 1–3 as a packed pair of byte
-/// indices (`hi = cfg[3] >> 8`, `lo = cfg[3] & 0xff`). Class 4 does nothing.
+/// In mode 3 the tone code `cfg[1]`, classified by [`frame_size_class`],
+/// decides how `cfg[3]` is read: class 0 (a single tone) uses it as one
+/// harmonic index, classes 1–3 (dual tones) as a packed pair of byte indices
+/// (`hi = cfg[3] >> 8`, `lo = cfg[3] & 0xff`). Class 4 sets nothing. Any other
+/// `cfg[0]` leaves `dst` untouched.
 ///
 /// Reference routine: `0x1030cc90`.
 pub(crate) fn voicing_setup(cfg: &[i16], dst: &mut [i16]) {
@@ -391,19 +395,18 @@ pub(crate) fn voicing_setup(cfg: &[i16], dst: &mut [i16]) {
     }
 }
 
-/// Expand a packed voicing decision word into one flag per
-/// harmonic.
+/// Expand a packed voicing decision word into one flag per harmonic.
 ///
-/// `mask` holds sixteen 2-bit band decisions (LSB = band 0), read out with an
-/// arithmetic shift so bands past the top replicate the sign. `step` is the
-/// harmonic spacing; the band index is the high half of a Q31 accumulator that
+/// `mask` holds sixteen 2-bit band decisions (LSB = band 0). `step` is the
+/// fundamental; the band index is the high half of an accumulator that
 /// advances by `step * 4` per harmonic, clamped to 15. Each harmonic ORs its
-/// band with the next one — a harmonic straddling a band boundary counts as
-/// voiced if either side is — and a resulting 3 is folded back to 1. Entries
-/// past `n` are zeroed out to 56.
+/// band's dibit with the next band's, and a resulting 3 is folded back to 1,
+/// so `dst[..n]` holds 0 (unvoiced), 1 (voiced) or 2 (the third state, which
+/// the voiced synthesiser renders as a pulse). Entries from `n` up to 56 are
+/// zeroed.
 ///
 /// `step` must be non-negative: a negative accumulator would index the band
-/// table backwards, off the reference's stack frame.
+/// table backwards, which the reference does not guard.
 ///
 /// Reference routine: `0x103177d0`.
 fn voicing_expand(dst: &mut [i16], mask: i32, step: i16, n: i16) {

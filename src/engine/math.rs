@@ -1,5 +1,8 @@
 //! Transcendental functions in fixed point: base-2 logarithm and exponential,
-//! arctangent, and the interpolated cosine lookup.
+//! fourth root, arctangent, and the interpolated cosine lookup.
+//!
+//! As in [`crate::engine::bfp`], `m@e` is a Q15 mantissa `m` at exponent `e`,
+//! the value `m · 2^(e - 15)`.
 
 use crate::engine::bfp::{add_norm, div_norm, mant_exp_gt, sub_norm};
 use crate::engine::fixed::{
@@ -9,14 +12,16 @@ use crate::engine::fixed::{
 use crate::engine::tables;
 use crate::engine::vector::{fill16, normalise_to_exp_inplace};
 
-/// Base-2 logarithm of `x * 2^-exp`, as a Q16.15 result.
+/// Base-2 logarithm of `x@exp`, i.e. of `x · 2^(exp - 15)`, with 16
+/// fractional bits: the return value is `65536 · log2(x@exp)`.
 ///
-/// `x` is normalised to Q30, the mantissa is offset by `sqrt(2)/2` and fed to a
-/// degree-4 minimax polynomial (coefficients in `.data`, see [`tables::LOG2_COEFFS`]); the
-/// exponent `exp - norm` is returned in the high 16 bits and the fractional
-/// part in the low 15. Both the polynomial's intermediate roundings
-/// (`+ 0x8000`, then masking off the low bits) and its final arithmetic
-/// `>> 15` are reproduced exactly.
+/// `x` is normalised to a mantissa in [0.5, 1), which is offset by `sqrt(2)/2`
+/// and fed to a degree-4 polynomial (coefficients [`tables::LOG2_COEFFS`]).
+/// The integer part `exp - norm` goes in the high word and the polynomial's
+/// value, the logarithm of the mantissa (between −1 and 0), is added below it.
+/// The polynomial's intermediate roundings (`+ 0x8000`, then masking off the
+/// low bits) and its final arithmetic `>> 15` are part of the result. A zero
+/// `x` is not normalised and is evaluated as the mantissa 0.
 ///
 /// Reference routine: `0x1030b100`.
 pub(crate) fn log2_q(x: i16, exp: i16) -> i32 {
@@ -48,12 +53,13 @@ pub(crate) fn log2_q(x: i16, exp: i16) -> i32 {
     (t >> 15).wrapping_add((exp.wrapping_sub(n) as i32) << 16)
 }
 
-/// `log2(x · 2^-exp)` rendered at a caller-chosen Q point.
+/// `log2(x@exp)` as a 16-bit mantissa at exponent `q`.
 ///
-/// Wraps [`log2_q`] (whose result is Q16.15), shifts it by
-/// `15 - q` with saturation, then rounds half-up into the high word. The result
-/// is therefore the base-2 logarithm as a 16-bit value with `q` fractional
-/// bits, saturated rather than wrapped at the ends.
+/// Takes [`log2_q`]'s result (16 fractional bits), shifts it by `15 - q` with
+/// saturation ([`shl_sat`]), then rounds half-up into the high word, also
+/// saturating. The return value is therefore `log2(x@exp) · 2^(15 - q)` — the
+/// logarithm with `15 - q` fractional bits — saturated rather than wrapped at
+/// the ends.
 ///
 /// Reference routine: `0x1030b1f0`.
 pub(crate) fn log2_at_q(x: i16, exp: i16, q: i32) -> i32 {
@@ -62,13 +68,14 @@ pub(crate) fn log2_at_q(x: i16, exp: i16, q: i32) -> i32 {
     s.saturating_add(0x8000) >> 16
 }
 
-/// `log2` of a half-scaled word, as a Q11 result.
+/// `log2` of a Q11 word: returns `4096 · log2(x / 2048)` as a signed 16-bit
+/// value.
 ///
 /// The input is promoted as `x << 15` (half of the usual `<< 16`) and
-/// normalised, so the logarithm is taken of `x/2`; the exponent handed to
-/// [`log2_q`] is `5 - norm`, which folds in a further 2^10 scale. The final
-/// `(r << 13) >> 17` keeps bits 4..19 of the Q16.15 logarithm, i.e. a Q11
-/// signed result.
+/// normalised, and the exponent handed to [`log2_q`] is `5 - norm`; together
+/// those make the argument `x · 2^-11`. The final `(l << 13) >> 17` keeps bits
+/// 4..=18 of the logarithm, sign-extended from bit 18: twelve fractional bits
+/// (equivalently `2 · log2` in Q11).
 ///
 /// Reference routine: `0x10314ee0`.
 pub(crate) fn log2_q11(x: i16) -> i32 {
@@ -81,12 +88,16 @@ pub(crate) fn log2_q11(x: i16) -> i32 {
     (l.wrapping_shl(0xd)) >> 0x11
 }
 
-/// Base-2 log-ish transform with a block exponent.
+/// Fourth root of a block-floating-point value. (The `log2` in the name is
+/// historical; nothing here is a logarithm.)
 ///
-/// Normalises `x`, evaluates a 4th-order polynomial (a `log2`/gain-mapping
-/// curve), renormalises the result, and folds the two exponents into `*exp`
-/// (scaled by 1/4). `tbl` must be the 4 `i16` at `0x1037f970` (indices 1..3
-/// are used). Returns the mantissa; `x == 0` returns 0 with `*exp = 0`.
+/// `x` is a 32-bit mantissa at exponent `*exp`. It is normalised to a
+/// mantissa `m` in [0.5, 1), a cubic polynomial approximates `m^(1/4)`, and
+/// the result is renormalised. The exponent is then divided by four, rounding
+/// up, and the remainder is paid for by multiplying the mantissa by one of the
+/// factors `2^(-3/4)`, `2^(-1/2)`, `2^(-1/4)` taken from `tbl[1..=3]`. `tbl`
+/// must be [`LOG_FIXUP`]. Returns the root's mantissa in the high word, with
+/// its exponent in `*exp`; `x == 0` returns 0 with `*exp = 0`.
 ///
 /// Reference routine: `0x1030af60`.
 fn log2_transform(x: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
@@ -133,17 +144,17 @@ fn log2_transform(x: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
     acc
 }
 
-/// The four `i16` at `0x1037f970` — the 2^(k/4) fixup factors
-/// `log2_transform` uses to fold a quarter-exponent back into the mantissa.
+/// The four `i16` at `0x1037f970`. Entries 1..=3 are `2^(k/4 - 1)` in Q15,
+/// the factors [`log2_transform`] uses to fold the remainder of its exponent
+/// division by four back into the mantissa; entry 0 is never read.
 const LOG_FIXUP: [i16; 4] = [16977, 19484, 23170, 27554];
 
-/// Log2 of a block-floating value, re-aligned to a caller-chosen
+/// Fourth root of a block-floating value, re-aligned to a caller-chosen
 /// exponent and rounded to a 16-bit result.
 ///
-/// Runs `log2_transform` on `x` with the incoming exponent
-/// `exp`, then shifts the mantissa by `new_exp - target_exp` and rounds with
-/// the usual `+ 0x8000, >> 16`. Only the low 16 bits of the exponent
-/// difference matter — the reference tests `cx` and shifts by `cl`.
+/// Runs [`log2_transform`] on `x` with the incoming exponent `exp`, then
+/// shifts the mantissa by the root's exponent less `target_exp` and rounds
+/// with the usual `+ 0x8000`, `>> 16` ([`shift_round16`]).
 ///
 /// Reference routine: `0x1030b0b0`.
 fn log2_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
@@ -152,25 +163,24 @@ fn log2_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
     shift_round16(m, e.wrapping_sub(target_exp))
 }
 
-/// Take the base-2 logarithm of a 32-bit energy vector and
-/// return it as Q15 words on one shared block exponent.
+/// Take the fourth root of a 32-bit energy vector and return it as Q15 words
+/// on one shared block exponent. (As with [`log2_transform`], the name says
+/// `log2` but the operation is `x^(1/4)` — the square root of a magnitude
+/// given its energy.)
 ///
-/// The whole vector arrives at a single block exponent `exp`. The output
-/// exponent is chosen as `(exp + 3) >> 2` — a quarter of the input exponent,
-/// rounded up — before any element is converted, so every `log2` result is
-/// produced pre-aligned to it by [`log2_at_exp`] rather than
-/// being rescaled afterwards. Once the vector is filled it is renormalised as a
-/// block ([`normalise_to_exp`]) and the shift credited to that
-/// exponent, which is returned.
+/// `src` holds `n` 32-bit values, each stored as two 16-bit words low half
+/// first, all at the single block exponent `exp`. The output exponent is
+/// chosen as `(exp + 3) >> 2` — a quarter of the input exponent, rounded up,
+/// which is the exponent a fourth root of the largest representable input
+/// needs — before any element is converted, so every root is produced
+/// pre-aligned to it by [`log2_at_exp`] rather than being rescaled afterwards.
+/// Once the vector is filled it is renormalised as a block
+/// ([`normalise_to_exp_inplace`]) and the shift credited to that exponent,
+/// which is returned.
 ///
-/// The `>> 2` is not arbitrary: a log2 of a value spanning `2^exp` needs only
-/// about `exp` units of range, so a quarter of the input exponent leaves the
-/// log comfortably inside a Q15 word while keeping the *whole vector* on one
-/// exponent — the block-floating-point discipline of SPEC §4.
-///
-/// Domain: `n >= 0`. The conversion loop is guarded (`0 < (short)n`)
-/// but the renormalisation that follows is not, so a negative count runs the
-/// original off the end of `dst`; no caller supplies one.
+/// Domain: `n >= 0`. The conversion loop skips a non-positive count; the
+/// reference's renormalisation that follows does not, so there a negative
+/// count runs off the end of `dst`. No caller supplies one.
 ///
 /// Reference routine: `0x10313d40`.
 pub(crate) fn log2_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16 {
@@ -186,13 +196,15 @@ pub(crate) fn log2_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16
     target as u16
 }
 
-/// `2^x`, split into an integer exponent and a Q31 mantissa.
+/// `2^x` for `x` with 16 fractional bits, split into an integer exponent and
+/// a Q31 mantissa.
 ///
 /// The integer part of `x` (its high 16 bits) plus one is written to `exp`, and
-/// the fractional part drives a degree-5 minimax polynomial whose coefficients
-/// are the powers of `ln 2` in Q16: `0x58b9 = 22713 ≈ ln2 * 2^15`,
-/// `0x3d7f ≈ (ln2)^2/2`, and so on. The result is `2^frac / 2` in Q31, hence
-/// the `+ 0x40000000` and the exponent bias of one.
+/// the fractional part drives a degree-5 polynomial, the series of
+/// `2^f = e^(f ln 2)`, whose coefficients are the scaled powers of `ln 2`:
+/// `0x58b9 = 22713 ≈ ln2 * 2^15`, `0x3d7f ≈ (ln2)^2/2`, and so on. The result
+/// is `2^frac / 2` in Q31, hence the `+ 0x40000000` and the exponent bias of
+/// one.
 ///
 /// Every stage truncates its accumulator (`& 0xffffe000`, `& 0xffffc000`,
 /// `& 0xffff8000`), shedding progressively fewer bits as the term shrinks; that
@@ -241,10 +253,11 @@ pub(crate) fn pow2_frac(x: i32, exp: &mut i16) -> i32 {
 
 /// `2^(x · 2^(in_exp-15))`, requantised to `out_exp`.
 ///
-/// `x` is promoted to Q31, aligned by `in_exp - 15`, fed to
-/// [`pow2_frac`], and the resulting (mantissa, exponent) pair is shifted to the
-/// caller's requested exponent and rounded with `+ 0x8000` before the final
-/// `>> 16`. The whole thing is the library's scalar exponential.
+/// `x` is promoted to the high word, aligned by `in_exp - 15` so that it has
+/// 16 fractional bits, and fed to [`pow2_frac`]; the resulting mantissa is
+/// shifted from its exponent to `out_exp` and rounded with `+ 0x8000` before
+/// the final `>> 16`. This is the scalar exponential; [`pow2_vector`] is the
+/// block form.
 ///
 /// Reference routine: `0x1030a890`.
 pub(crate) fn pow2_scaled(x: i16, in_exp: i16, out_exp: i16) -> i32 {
@@ -260,11 +273,11 @@ pub(crate) fn pow2_scaled(x: i16, in_exp: i16, out_exp: i16) -> i32 {
 /// Each input is scaled by `2^6` and fed to [`pow2_frac`], whose 16-bit
 /// mantissa lands in `dst` and whose exponent goes to a scratch array. The
 /// largest exponent becomes the block exponent, written to `*out_exp`, and
-/// every mantissa is shifted down to it. This is the inverse of the library's
-/// log-domain spectral representation.
+/// every mantissa is shifted down to it. This takes log-domain spectral
+/// magnitudes back to linear ones.
 ///
 /// Domain: `n` in `1 ..= 56` — the scratch exponent array is 56 words, and with
-/// `n <= 0` the reference reads it uninitialised.
+/// `n <= 0` the reference reads it uninitialised (here it reads as zero).
 ///
 /// Reference routine: `0x103163b0`.
 pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u16) {
@@ -285,9 +298,9 @@ pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u1
     }
     if (n as i16) > 0 {
         for i in 0..n as usize {
-            // All three arms collapse to one shift: for `sh < -30` the
-            // original's `dst[i] >> 15` is the sign fill, which is exactly the
-            // high half of `x >> 31`.
+            // The reference has three arms here; they collapse to one shift.
+            // For `sh < -30` it stores `dst[i] >> 15`, the sign fill, which is
+            // exactly the high half of `x >> 31`.
             let x = ((dst[i] as u16 as u32) << 16) as i32;
             let sh = exps[i].wrapping_sub(mx);
             dst[i] = high16(shift32(x, sh));
@@ -296,13 +309,10 @@ pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u1
     *out_exp = mx;
 }
 
-/// Clamp a level in dB to `[-60, +3]` and map it to a linear
-/// Q15-ish gain word: `(clamped * 0x1542c00 + 0x6bca01ff) >> 16`, i.e. about
-/// `340.17 * dB + 27594`.
-///
-/// A leaf reached only from the `init` closure, so it is reproduced privately
-/// here; it is covered by the differential test of [`gain_for_rate`], its only
-/// caller in scope.
+/// Clamp a level in dB to `[-60, +3]` and map it linearly to a 16-bit gain
+/// word: `(clamped * 0x1542c00 + 0x6bca01ff) >> 16`, i.e. about
+/// `340.17 * dB + 27594`. The mapping is affine in dB, so the word is a
+/// log-domain gain, not a linear amplitude. Used by `gain_for_rate`.
 ///
 /// Reference routine: `0x1030ce00`.
 pub(crate) fn db_to_gain(db: i16) -> i16 {
@@ -316,13 +326,15 @@ pub(crate) fn db_to_gain(db: i16) -> i16 {
     (v.wrapping_mul(0x0154_2c00).wrapping_add(0x6bca_01ff) >> 16) as i16
 }
 
-/// Interpolated lookup into the 512-entry cosine table at
-/// `0x1037f978`, indexed by a Q15 argument.
+/// Interpolated lookup into the 512-entry cosine table, indexed by a Q15
+/// argument.
 ///
-/// The argument is scaled by `2^10`, its magnitude taken, and the top bits
-/// index the table while the low 16 bits linearly interpolate to the next
-/// entry (wrapping mod 512). Returns the Q15 result in the low 16 bits of an
-/// `i32`. Pass `table` = the 512 `i16` at `0x1037f978`.
+/// The magnitude of `x` is used (cosine is even). `|x| / 64` is the table
+/// position: its integer part indexes the table and the remaining six bits,
+/// as a 16-bit fraction, interpolate linearly to the next entry (whose index
+/// wraps mod 512). Returns the Q15 result sign-extended to an `i32`. `table`
+/// must be the 512 `i16` at `0x1037f978` ([`tables::COS512`]); the one input
+/// `x = -0x8000` has position 512 and reads the word after them.
 ///
 /// Reference routine: `0x1030a5a0`.
 pub(crate) fn cos_lookup(x: i16, table: &[i16]) -> i32 {
@@ -343,18 +355,25 @@ pub(crate) fn cos_lookup(x: i16, table: &[i16]) -> i32 {
 
 /// Arctangent of a block-floating-point value.
 ///
-/// Returns the Q15 mantissa of `atan(x * 2^-exp)` and writes its exponent to
-/// `out_exp`. The argument is first folded into the first octant: above
-/// `0x4d41@2` (≈ tan 67.5°) the reciprocal is taken and `pi/4` (`0x6488`)
-/// is added at full weight; above `0x6a0a@-1` (≈ tan 22.5°) the identity
-/// `atan(x) = pi/8 + atan((x-t)/(1+xt))` is used, adding `pi/4` at half
-/// weight; below that the series is evaluated directly.
+/// Returns the Q15 mantissa of `atan(x@exp)`, in radians, and writes its
+/// exponent to `out_exp`. The argument's magnitude is first reduced to
+/// `|m| <= tan 22.5°`:
 ///
-/// The core is a degree-4 odd polynomial in `z = x^2` evaluated by Horner in
-/// block floating point — every stage renormalises and carries its own
-/// exponent, which is why the shift bookkeeping dominates the code. The
-/// coefficients appear as the unsigned Q16 immediates `0xe38e`, `0xb6db`,
-/// `0x6666` and `0xaaab`.
+/// - above `0x4d41@2` (≈ tan 67.5°), `atan(x) = π/2 - atan(1/x)`: `m = -1/x`
+///   and π/2 is added;
+/// - above `0x6a0a@-1` (≈ tan 22.5°), `atan(x) = π/4 + atan((x-1)/(x+1))`:
+///   `m = (x-1)/(x+1)` and π/4 is added;
+/// - below that `m = x` and nothing is added.
+///
+/// The offset is the one constant `0x6488` (π/4 in Q15) taken at exponent 1
+/// or 0.
+///
+/// The core is the odd series `m - m^3/3 + m^5/5 - m^7/7 + m^9/9`, written as
+/// a degree-4 polynomial in `z = m^2` and evaluated by Horner in block
+/// floating point — every stage renormalises and carries its own exponent,
+/// which is why the shift bookkeeping dominates the code. The coefficients
+/// 1/9, −1/7, 1/5 and −1/3 appear as the 16-bit immediates `0xe38e`,
+/// `0xb6db`, `0x6666` and `0xaaab`.
 ///
 /// The sign is stripped up front (with `-0x8000` clamped to `0x7fff`) and
 /// re-applied to the mantissa at the end.
@@ -493,23 +512,22 @@ fn atan_bfp(x: i16, exp: i16, out_exp: &mut i16) -> i16 {
 /// Four-quadrant arctangent of `y/x`, block floating point.
 ///
 /// `y` carries exponent `y_exp` and `x` carries `x_exp`; the result is returned
-/// as a mantissa with `*out_exp` set, in the same units as the rest of the
-/// phase machinery (`0x6488` is π/4 in Q15, so π/2 is `0x6488` at exponent 1
-/// and π is `0x6488` at exponent 2).
+/// as a mantissa with `*out_exp` set, in radians (`0x6488` is π/4 in Q15, so
+/// π/2 is `0x6488` at exponent 1 and π is `0x6488` at exponent 2).
 ///
 /// Structure: classify the quadrant from the two signs, pick the additive
 /// offset (0, +π or −π), normalise both operands, divide with [`div_norm`],
 /// take the principal arctangent with [`atan_bfp`], align it to the offset's
-/// exponent and add. The sum is then renormalised, which is the one place in
-/// this function where the `−1` block-exponent trap of SPEC §4.1 bites: the sum
-/// `atan + offset` really can be `-1`, and the reference's `bsr` then leaves a
-/// shift of **30**.
+/// exponent and add. The sum is then renormalised with [`norm_bsr`] behind a
+/// zero test, and the choice of that form matters: the sum `atan + offset`
+/// really can be `-1`, for which the reference shifts by **30**.
 ///
 /// Degenerate axes are answered directly and never reach the divide:
-/// `x == 0` gives ±π/2 (or 0 for `y == 0` too), and `y == 0` with `x < 0`
-/// gives π.
+/// `x == 0` gives ±π/2 (or 0 for `y == 0` too), and `y == 0` gives π for
+/// `x < 0` and 0 otherwise.
 ///
-/// Returns the value left in `eax`; callers use the low 16 bits.
+/// The mantissa is returned zero-extended from 16 bits, except for the −π/2
+/// constant, which is sign-extended; callers use the low 16 bits.
 ///
 /// Reference routine: `0x1030ad30`.
 pub(crate) fn atan2_bfp(y: i16, y_exp: i16, x: i16, x_exp: i16, out_exp: &mut i16) -> i32 {

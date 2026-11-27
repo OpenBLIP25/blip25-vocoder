@@ -28,50 +28,58 @@ use crate::engine::fixed::{high16, write_i32};
 use crate::engine::params::gain_for_rate;
 use crate::engine::vector::fill16;
 
-/// `enc_init(state, mode, reset)`: the encoder's power-on state.
+/// Bring the encoder state to its power-on values and install the mode's bit
+/// allocation.
 ///
-/// The mirror of `dec_init`. `reset` guards everything except
-/// the final call: with `reset == 0` only the bit allocation and AGC
-/// configuration are (re)installed, so the analysis history is preserved and
-/// the codec can be switched between AMBE and IMBE mid-stream. `mode` is the
-/// usual 1 = AMBE half-rate / 0 = IMBE selector and is only read by
-/// [`init_bit_alloc_and_agc`].
+/// The counterpart of `dec_init`. `mode` selects the codec (0 = IMBE, anything
+/// else = AMBE half-rate) and is only read by [`init_bit_alloc_and_agc`], which
+/// runs unconditionally as the last step and fills the bit-allocation
+/// descriptor at `+0x138a` and the block at `+0xabc`. Everything else is
+/// guarded by `reset`: with `reset == 0` the analysis history is preserved, so
+/// the codec can be switched between AMBE and IMBE mid-stream.
 ///
-/// The reset path is a map of the encoder state block. Byte offsets, with the
+/// The reset path zeroes the first `0xb70` words (bytes `0x000 .. 0x16e0`) and
+/// then seeds the following on top. Byte offsets from the state base, with the
 /// word index in brackets:
 ///
-/// | region | contents |
+/// | offset | contents |
 /// |---|---|
-/// | `0x000 .. 0x16e0` | zeroed (`0xb70` words) — everything below is seeded on top |
-/// | `0x1170` \[`0x8b8`\] | 7 words of `-15`, a set of block exponents |
-/// | `0x630` \[`0x318`\] | `0x2aab, 0x147b, 0x147b` — a level tracker's initial value and two copies of its bound |
-/// | `0x63a` \[`0x31d`\] | 5 words of `0x1000` (0.125 Q15) |
-/// | `0x644` \[`0x322`\] | 5 words of `0x7fff` |
-/// | `0x64e` \[`0x327`\] | five 8-word rows of `3` at a stride of 8 words |
-/// | `0x69e` \[`0x34f`\] | five 8-word rows of `1`, same stride |
-/// | `0x6ee` \[`0x377`\] | 5 exponents of `-30` (`0xffe2`), one per row |
-/// | `0x70a` \[`0x385`\] | 3 exponents of `-30` |
-/// | `0x710` \[`0x388`\] | three 8-word rows of `0x7fff`, stride 8 words |
-/// | `0x978`.. | the pitch tracker's seeds (see below) |
-/// | `0xa78` \[`0x53c`\] | 16 zeroed words with 16 exponents of `-30` at `0xa98` |
+/// | `0x630` \[`0x318`\] | `0x2aab, 0x147b, 0x147b` — `S_PITCH_TARGET` and the two words after it |
+/// | `0x63a` \[`0x31d`\] | the five pitch candidates, `0x1000` each |
+/// | `0x644` \[`0x322`\] | the five pitch-candidate errors, `0x7fff` each |
+/// | `0x64e` \[`0x327`\] | five 8-word rows of `3` (`S_BANDS`) |
+/// | `0x69e` \[`0x34f`\] | five 8-word rows of `1` (`S_BAND_MAGS`) |
+/// | `0x6ee` \[`0x377`\] | five exponents of `-30`, one per row |
+/// | `0x70a` \[`0x385`\] | three exponents of `-30` (envelope tracker words 9..12) |
+/// | `0x710` \[`0x388`\] | three 8-word rows of `0x7fff` (`S_ENERGIES`) |
+/// | `0x978 .. 0xabc` | seeds inside the level and noise trackers (below) |
+/// | `0x1170` \[`0x8b8`\] | the sub-band stage's seven segment exponents, `-15` each |
 /// | `0x122e` \[`0x917`\] | `0x2000` |
-/// | `0x1372` \[`0x9b9`\] | starting gain for frame class `0x20` at `-10` dB |
-/// | `0x137e` \[`0x9bf`\] | 6 words of `0xb001` |
+/// | `0x1372` \[`0x9b9`\] | tone tracker: the gain for channel-unit length `0x20` at `-10` dB |
+/// | `0x1374` \[`0x9ba`\] | tone tracker: the channel-unit length, `0x20` |
+/// | `0x137e` \[`0x9bf`\] | tone tracker: six amplitude words of `0xb001` |
 /// | `0x16a2` \[`0xb51`\] | the AGC parameter set ([`set_agc_defaults`]) |
 ///
-/// The pitch/level tracker block at `0x978 ..0xa78` is the interesting part: a
-/// descending ramp of candidate pitch words `0xa401, 0xa001, 0x9c01, 0x9801,
-/// 0x9401, 0x9001` at `0x98a`, ten more at `0x8c01` from `0x996`, then four
-/// 16-word histories — `5` (`0x9aa`), `0x7fff` (`0x9ca`), `5` (`0x9ea`) and
-/// `300` (`0xa0a`). `300` recurs at `0x986` and `0x984+2`, and `20000` at
-/// `0xa74`; these are the level-tracker's decay limits.
+/// The tracker seeds, given as word indices into the [`S_TRACKERS`] block
+/// (`+0x938`):
 ///
-/// [`frame_size_class`] ([`frame_size_class`]) is called with `0x20` and
-/// its result **discarded** — `eax` is reloaded with `0x20` on the next
-/// instruction. It is a pure function, so the call is dead and is not
-/// reproduced here.
+/// * `0x20` = `0xa000`, `0x21` = `0xf`, `0x24` = `0xe201`, `0x26` = `0`,
+///   `0x27` = `300`, `0x28` = `0xd301`;
+/// * `0x29 .. 0x39`, the sixteen band levels: the descending ramp `0xa401,
+///   0xa001, 0x9c01, 0x9801, 0x9401, 0x9001` followed by ten of `0x8c01`, with
+///   their sixteen exponents of `5` at `0x39 .. 0x49`;
+/// * three more sixteen-word vectors: `0x7fff` at `0x49`, `5` at `0x59` and
+///   `300` at `0x69`;
+/// * `0x9d` = `0xe200`, and the energy threshold at `0x9e`/`0x9f` =
+///   `20000` at exponent `-16`;
+/// * `0xa0 .. 0xb0`, sixteen band energies of zero, with their exponents of
+///   `-30` at `0xb0 .. 0xc0`;
+/// * `0xc0` (the tone classifier's enable word) and the word after it, zero.
 ///
-/// `state` must be at least `0xb80` words (`0x1700` bytes).
+/// The reference also calls [`frame_size_class`] with `0x20` on this path and
+/// discards the result. That function is pure, so the call is omitted.
+///
+/// `st` must be at least [`ENC_STATE_WORDS`] words.
 ///
 /// Reference routine: `0x10309ea0`.
 pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
@@ -126,33 +134,34 @@ pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
         set_agc_defaults(st, -22, 20, -10);
     }
 
-    // Unconditional: the bit-allocation vector at 0x138a and the AGC config
-    // block at 0xabc.
+    // Unconditional: the bit-allocation descriptor at +0x138a and the block
+    // at +0xabc.
     let (lo, hi) = st.split_at_mut(0x9c5);
     let alloc: &mut [i16; 13] = (&mut hi[..13]).try_into().unwrap();
     init_bit_alloc_and_agc(mode, alloc, &mut lo[0x55e..]);
 }
 
-/// Install the default adaptive-gain parameter set at
-/// `state + 0x16a2`.
+/// Install the default AGC parameter set at `+0x16a2` ([`S_AGC`]).
 ///
-/// A thin wrapper over [`set_agc_params`], which stores eleven 16-bit
-/// parameters: the first is duplicated into two slots, five of them are scaled
-/// by 256 on the way in, and four are stored raw. The constants supplied here
-/// are `-40, 0x4000, 0xccc, 0x333, 0xa3, 10, 0x19`.
-///
-/// `st` is the state block viewed as `i16`; the parameters land at word indices
-/// `0xb51 ..= 0xb5b`.
+/// A thin wrapper over [`set_agc_params`]: `a`, `b` and `c` become its first
+/// three arguments and the remaining seven are the constants `-40, 0x4000,
+/// 0xccc, 0x333, 0xa3, 10, 0x19`. [`enc_init`] calls it with `(-22, 20, -10)`.
 ///
 /// Reference routine: `0x1030da60`.
 fn set_agc_defaults(st: &mut [i16], a: i16, b: i16, c: i16) {
     set_agc_params(st, a, b, c, -0x28, 0x4000, 0xccc, 0x333, 0xa3, 10, 0x19);
 }
 
-/// The eleven-parameter store behind [`set_agc_defaults`].
+/// Store ten values into the eleven-word AGC vector at [`S_AGC`].
 ///
-/// Reproduced privately here rather than shared: it is a leaf of the AGC
-/// initialization path and has no other caller in scope.
+/// `level` is biased by 4, scaled by 256 and written to slots 0 and 1; the
+/// `q8_*` arguments are scaled by 256 and the `raw_*` arguments stored as they
+/// are, each into the slot its name carries. All arithmetic wraps.
+///
+/// The parameters are named for their storage slots because what each one
+/// means has not been established. The only evidence is how
+/// [`level_follow_gain`] reads the vector, whose doc lists the role each slot
+/// plays there.
 ///
 /// Reference routine: `0x1030daa0`.
 fn set_agc_params(
@@ -183,45 +192,46 @@ fn set_agc_params(
     st[W + 10] = q8_10.wrapping_mul(0x100);
 }
 
-/// The half-frame length window `enc_frame` forces its `nsamp` argument into.
+/// Lower bound of the window [`enc_frame`] forces its `nsamp` argument into.
 const NSAMP_MIN: i16 = 0x4c;
 
-/// See [`NSAMP_MIN`].
+/// Upper bound of that window; see [`NSAMP_MIN`].
 const NSAMP_MAX: i16 = 0x54;
 
 /// `flags` bit that enables the AGC level follower. Clear in the shipped path.
 const F_AGC_BIAS: u32 = 0x2000;
 
-/// The Q16 factor the AGC follower's Q15-ish gain is scaled by before it
-/// becomes the packer's log-magnitude bias: `0x1542c` = 87084 ≈ 1.3287.
+/// The Q16 factor that turns the AGC follower's gain into the packer's
+/// log-magnitude bias: `0x1542c` = 87084 ≈ 1.3288.
 ///
-/// It is a full 32-bit `imul` of the sign-extended `i16` follower output
-/// followed by an arithmetic `>> 16`; the product can exceed `i32` for a
-/// follower output near `0x7fff`, and the reference wraps rather than
-/// saturating, so the multiply is `wrapping_mul`.
+/// The follower's `i16` result is sign-extended, multiplied in 32 bits and
+/// shifted right arithmetically by 16. The product can exceed `i32` for a
+/// result near `0x7fff`; the reference wraps rather than saturating, so the
+/// multiply is `wrapping_mul`.
 const GAIN_SCALE: i32 = 0x1542c;
 
 /// Encode one 10 ms half-frame.
 ///
-/// Runs the analysis front end unconditionally, then — on odd half-frames only
-/// — the AGC level follower and the frame tail, which is what emits the
-/// payload. Returns the frame disposition (`0` on even half-frames) together
-/// with the packer's two deferred sink calls, exactly as
-/// [`frame_tail`] reports them.
+/// Runs the analysis front end unconditionally, then — only when bit 0 of
+/// `half` is set — the AGC level follower (if `flags & 0x2000`) and
+/// [`frame_tail`], which classifies the frame and writes the payload to
+/// `bits`. Returns `frame_tail`'s disposition word, or `0` on an even
+/// half-frame.
+///
+/// `nsamp` is the number of new samples in `pcm`; it is forced into
+/// `[0x4c, 0x54]` by signed 16-bit compares, so a negative request lands on
+/// the floor. `rate`, `flags` and `tbl` are passed through to [`frame_tail`].
 ///
 /// `blk0`/`blk1` are the frame tail's two 136-byte parameter blocks. In the
-/// original they are *raw stack* inside [`frame_tail`]; for a speech frame every
-/// word anything reads is written before it is read, but the background-level
-/// and signalling-tone classes promote a handful of never-written words
-/// straight into the retained parameter block. They are arguments here for the
-/// same reason they are arguments on [`frame_tail`]: so a caller
-/// (and a differential test) decides what those words hold rather than
-/// inheriting an unreproducible stack residue.
+/// reference they are uninitialised stack inside the frame tail: for a speech
+/// frame every word anything reads is written first, but the background-level
+/// and signalling-tone classes copy a handful of never-written words into the
+/// retained parameter block. They are arguments so that the caller decides
+/// what those words hold.
 ///
 /// Domain: `st` at least [`ENC_STATE_WORDS`] words, brought up by
-/// [`enc_init`]; `pcm` at least `clamp(nsamp)` words; `bits` at
-/// least the payload width of the configured mode; `blk0`/`blk1` at least
-/// `0x44` words.
+/// [`enc_init`]; `pcm` at least the clamped `nsamp` words; `bits` at least the
+/// payload width of the configured mode; `blk0`/`blk1` at least `0x44` words.
 ///
 /// Reference routine: `0x1030a0f0`.
 pub(crate) fn enc_frame(
@@ -239,14 +249,10 @@ pub(crate) fn enc_frame(
 ) -> u16 {
     debug_assert!(st.len() >= ENC_STATE_WORDS);
 
-    // 1. the half-frame length window. `cmp ax,0x54 / jle` then
-    //    `cmp ax,cx / cmovl` — both compares are 16-bit *signed*, so a
-    //    negative request lands on the floor rather than the ceiling.
-    //
-    //    The reference works in `eax` and only the in-range path preserves the
-    //    caller's high half; the callee reads 16 bits, so an `i16` is exact.
-    // Spelled out rather than `clamp`: the reference tests the ceiling first
-    // and the floor second, and only the second is a `cmov`.
+    // 1. the half-frame length window. Both compares are 16-bit and signed,
+    //    so a negative request lands on the floor rather than the ceiling.
+    //    Spelled out rather than `clamp` to keep the reference's order:
+    //    ceiling first, then floor.
     #[allow(clippy::manual_clamp)]
     let nsamp = if nsamp > NSAMP_MAX {
         NSAMP_MAX
@@ -259,7 +265,7 @@ pub(crate) fn enc_frame(
     // 2. analysis, on every half-frame.
     front_end(st, pcm, nsamp, flags, half, fe);
 
-    // 3. `test BYTE PTR [half],1` — bit 0 of the low byte, nothing else.
+    // 3. only bit 0 of `half` is tested.
     if half & 1 == 0 {
         return 0;
     }
@@ -273,7 +279,8 @@ pub(crate) fn enc_frame(
         // updates its own vector at S+0x16a2.
         let (head, tail) = st.split_at_mut(S_AGC);
         let g = level_follow_gain(&head[S_TRACKERS..], &head[S_PITCH_CAND..], tail) as i32;
-        // `cwde ; imul eax,eax,0x1542c ; sar eax,0x10 ; movzx eax,ax`
+        // Sign-extend, wrapping 32-bit multiply, arithmetic `>> 16`, keep the
+        // low word.
         (g.wrapping_mul(GAIN_SCALE) >> 16) as i16
     };
 
@@ -281,20 +288,38 @@ pub(crate) fn enc_frame(
     frame_tail(st, bits, rate, flags, gain, blk0, blk1, tbl)
 }
 
-/// One step of the adaptive noise/level follower, returning the
-/// suppression gain for the frame.
+/// One step of the AGC level follower; returns the gain for the frame.
 ///
-/// `p` is an 11-word tuning block: `p[0]` the tracked level, `p[4]` its floor,
-/// `p[5..9]` four attack/release coefficients, `p[9]` the per-frame step
-/// limit, `p[1..4]` the gain curve (offset, ceiling, floor) and `p[10]` the
-/// knee width. `st[0x25]` is the frame's measured level and `st[0x28]` the
-/// reference; `st[0x7b]` and `ctrl[5]` gate which coefficient is used.
+/// `p` is the AGC vector at [`S_AGC`], `st` the tracker block at
+/// [`S_TRACKERS`] and `ctrl` the state from [`S_PITCH_CAND`] on, so `ctrl[5]`
+/// is the first pitch-candidate error. The follower reads `p` as:
 ///
-/// The level moves toward the measurement by `coef * delta` (a Q15 one-pole),
-/// with `delta` limited to ±`p[9]`; below `0x2001` of confidence the update is
-/// skipped entirely. The gain is `p[1] - level` clamped into `[p[3], p[2]]`,
-/// then faded to zero linearly over the knee when the level is within `p[10]`
-/// of the reference.
+/// | slot | role |
+/// |---|---|
+/// | `p[0]` | the followed level (updated here) |
+/// | `p[1]` | gain offset: the raw gain is `p[1] - p[0]` |
+/// | `p[2]`, `p[3]` | upper and lower clamp of the gain |
+/// | `p[4]` | floor of the followed level |
+/// | `p[5] ..= p[8]` | four Q15 smoothing coefficients |
+/// | `p[9]` | step limit |
+/// | `p[10]` | knee width |
+///
+/// With `d = st[0x25] - p[0]` (the frame's measured level against the followed
+/// one, limited from below to `-p[9]`), the level moves by `coef · d >> 15`,
+/// where `coef` is
+///
+/// * `p[5]` when `d > p[9]` (`d` itself is not limited on this side),
+/// * `p[6]` when `0 < d <= p[9]`,
+/// * for `d <= 0`: `p[7]` when `st[0x7b] > 0x4000`, `ctrl[5] <= 0xccb` and
+///   `st[0x25] - st[0x28] > p[10]` all hold; otherwise `p[8]`, unless
+///   `st[0x7b] <= 0x2000`, in which case the level is left alone.
+///
+/// The level is then floored at `p[4]`. The gain is `p[1] - p[0]` clamped
+/// into `[p[3], p[2]]`; when the level is less than `p[10]` above `st[0x28]`
+/// the gain is further multiplied by `(p[0] - st[0x28]) / p[10]`.
+///
+/// All the 16-bit differences are taken as the high word of a wrapping 32-bit
+/// subtraction, so they wrap rather than saturate.
 ///
 /// Domain: `p[10] != 0` — the knee divide faults on a zero width.
 ///

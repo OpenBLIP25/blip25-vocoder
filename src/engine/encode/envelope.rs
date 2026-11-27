@@ -1,5 +1,5 @@
 //! Spectral-envelope matching: build a minimum-phase reference spectrum from
-//! the smoothed log magnitudes, align it in phase with the measured spectrum,
+//! the frame's power spectrum, align the measured spectrum with it in phase,
 //! and score the match per band.
 
 use crate::engine::bfp::{div_norm, dot_norm64, sqrt_norm};
@@ -13,73 +13,67 @@ use crate::engine::vector::{
     align_block_exp, copy16, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
 };
 
-/// Build the frame's minimum-phase reference spectrum, align the
-/// measured spectrum to it, score the eight voicing bands, and age the retained
-/// band scores.
+/// Build the frame's minimum-phase reference spectrum, align the measured
+/// spectrum with it, score the eight bands, and age the retained scores.
 ///
-/// This is the encoder's spectral-envelope stage. `power` is the 129-bin
-/// magnitude-squared spectrum at exponent `power_exp` (the reference adds
-/// `0x1e` to the argument on entry) and `meas` is the same frame's interleaved
-/// complex spectrum at `meas_exp` (`+0xf` on entry). What comes out is written
-/// into the tracker block `st`.
+/// `power` is the 129-bin magnitude-squared spectrum (`i32` bins as word
+/// pairs) at exponent `power_exp + 0x1e`, and `meas` the same frame's
+/// interleaved complex spectrum at `meas_exp + 0xf`; `meas` is overwritten.
+/// `amp`, `lvl` and `lvl_exp` drive the band mask, and `cos_tbl` is the
+/// 512-entry cosine table. The results go into the tracker block `st`.
 ///
-/// **The history shift comes first**, before anything is computed. Five
-/// parallel rows are advanced by one frame, oldest slot first so nothing is
-/// clobbered:
+/// **The history shift comes first.** Five rows, each three frames deep, are
+/// advanced by one frame, oldest slot first:
 ///
-/// | row | slots | meaning |
+/// | row | width | contents |
 /// |---|---|---|
 /// | `st[0], st[1], st[2]` | 1 word | linear phase offset |
-/// | `st[3], st[4], st[5]` | 1 word | (written elsewhere) |
-/// | `st[6], st[7], st[8]` | 1 word | (written elsewhere) |
+/// | `st[3], st[4], st[5]` | 1 word | written by another stage |
+/// | `st[6], st[7], st[8]` | 1 word | written by another stage |
 /// | `st[0x0c..], st[0x14..], st[0x1c..]` | 8 words | per-band match scores |
 /// | `st[0x24], st[0x25], st[0x26]` | 1 word | the band scores' shared exponent |
 ///
-/// Slot 0 of each row is this frame; slots 1 and 2 are the two previous frames.
+/// Slot 0 of each row is this frame; slots 1 and 2 are the two previous
+/// frames.
 ///
-/// **The reference spectrum is minimum phase.** MBE compares the measured
-/// spectrum against what a perfectly periodic excitation through the same
-/// spectral envelope would have produced, and that reference has to be
-/// *constructed*:
+/// **The reference spectrum** is what the power spectrum's envelope implies
+/// if the signal were minimum phase:
 ///
-/// 1. [`log_spectrum_pairs`] turns the 129 power bins into
-///    interleaved log-magnitude pairs.
-/// 2. [`minimum_phase_phasor`] takes the 256-point transform of
-///    that log spectrum and exponentiates it — the cepstral construction of a
-///    minimum-phase signal from its magnitude alone.
-/// 3. [`log2_vector`] separately produces the per-bin log
-///    magnitudes, which become the analysis **weight**: the smallest non-zero
-///    entry sets the normalisation shift `0xf - blockexp((min - 1) << 16)`, and
-///    [`reciprocal_vec`] inverts the vector at that shift. So
-///    quiet bins are weighted *up*, by the reciprocal of their own magnitude.
-/// 4. Both the reference and the measured spectrum are then windowed by that
-///    weight ([`window_complex_block`]) and multiplied by the
-///    conjugate of themselves shifted one bin ([`cplx_mul_conj_norm`],
-///    [`cplx_mul_conj_norm`]) — a one-bin autocorrelation of each spectrum, which is what
-///    makes the subsequent comparison insensitive to absolute phase.
+/// 1. [`log_spectrum_pairs`] turns the 129 power bins into interleaved
+///    log-magnitude pairs.
+/// 2. [`minimum_phase_phasor`] converts that log spectrum into unit phasors
+///    carrying the minimum-phase phase — the cepstral construction.
+/// 3. [`log2_vector`] separately produces the per-bin base-2 logs of the
+///    power spectrum on one block exponent, and [`window_complex_block`]
+///    scales the phasors by them. That product is the reference.
+/// 4. The same log vector is then inverted by [`reciprocal_vec`], at a shift
+///    set by its smallest non-zero entry `min`: 0 when `min == 1`, otherwise
+///    `0xf` minus the normalisation shift of `(min - 1) << 16`. The measured
+///    spectrum is scaled by these reciprocals.
+/// 5. Each of the two spectra is multiplied by the conjugate of itself
+///    shifted one bin ([`cplx_mul_conj_norm`], 128 bins), which makes the
+///    comparison that follows insensitive to absolute phase.
 ///
-/// **The weight vector is then reused as the band mask.**
-/// [`voiced_band_mask`] overwrites it with the eight-band
-/// voiced/unvoiced expansion driven by `amp`/`lvl`, and the first twelve bins
-/// are zeroed outright — below roughly 375 Hz nothing contributes to the
-/// voicing comparison. [`align_phase_and_score_bands`] then
-/// derives the single rotation that best aligns the two, writes the linear
-/// phase to `st[0]` and the eight band scores to `st[0x0c..0x14]`, and returns
-/// their shared exponent, which lands in `st[0x24]`. The slope constant it
-/// carries is `0xae84` at exponent 6.
+/// **The weight buffer is then reused as the band mask.**
+/// [`voiced_band_mask`] overwrites it with `0x4000` or 0 per band from
+/// `amp`/`lvl`, and its first twelve bins are zeroed outright, so nothing
+/// below about 375 Hz contributes. [`align_phase_and_score_bands`] then
+/// derives the rotation that best aligns the two spectra, writes the linear
+/// phase to `st[0]`, the eight band scores to `st[0x0c..0x14]` and the band
+/// energy exponent to `st[9]`, and returns the scores' shared exponent, which
+/// is stored in `st[0x24]`. The slope constant passed to it is `0xae84` at
+/// exponent 6.
 ///
-/// **The ageing loop is a per-band min-hold.** It runs only for a frame that
-/// looks like a *voiced onset*: `st[1] > 0` (last frame's phase offset
-/// positive), `st[0] < 0` (this frame's negative), and the two one-word rows
-/// ordered `st[9] >= st[10]`, with `st[6] >= st[7]` breaking the tie. When it
-/// runs, every band whose current score is *below* the retained one — compared
-/// after both are shifted to the common exponent `max(cur_exp, prev_exp) + 1` —
-/// has the retained score replaced by the current one, rescaled to the retained
-/// exponent. So the record of each band's best match can only improve within an
-/// utterance; it never decays here.
+/// **Finally a conditional per-band minimum.** It runs only when `st[1] > 0`
+/// (the previous frame's phase offset positive), `st[0] < 0` (this frame's
+/// negative) and `st[9] >= st[10]`, with `st[6] >= st[7]` also required when
+/// `st[9] == st[10]`. When it runs, each band whose current score is below
+/// the previous frame's — compared after both are shifted to one above the
+/// larger of the two exponents — has the previous frame's score (slot 1)
+/// replaced by the current one, rescaled to slot 1's exponent `st[0x25]`.
 ///
-/// Domains: `st` at least `0x27` words, `meas` at least `0x102`, `power` at
-/// least `0x81`, `amp`/`lvl` 8 each.
+/// Domain: `st` at least `0x27` words, `meas` at least `0x102`, `power` at
+/// least `0x102` words (129 bins), `amp`/`lvl` 8 each.
 ///
 /// Reference routine: `0x10314070`.
 pub(crate) fn spectral_envelope_frame(
@@ -113,7 +107,7 @@ pub(crate) fn spectral_envelope_frame(
     copy16(&mut st[0x14..], &row, 8);
     st[0x25] = st[0x24];
 
-    // -- minimum-phase reference and the analysis weight ---------------------
+    // -- minimum-phase reference, scaled by the log-power vector -------------
     let mut phas = [0i16; 0x102];
     let mut win = [0i16; 0x102];
     let mut sbuf = [0i16; 0x102];
@@ -124,7 +118,7 @@ pub(crate) fn spectral_envelope_frame(
     let src = snap(&mut sbuf, &phas);
     let ref_exp = window_complex_block(&mut phas, src, e as u16 as i32, &win, wexp as i32, 0x81);
 
-    // The smallest non-zero log magnitude sets the reciprocal's shift.
+    // The smallest non-zero log sets the reciprocal's shift.
     let mut min = 0x7fffi16;
     for &v in win[..0x81].iter() {
         if v != 0 && v < min {
@@ -134,8 +128,8 @@ pub(crate) fn spectral_envelope_frame(
     let shift = if min.wrapping_sub(1) == 0 {
         0u16
     } else {
-        // `(min - 1) << 16` can never be 0 or -1 here, so the normalisation is
-        // the plain `0x1e - bsr` form (SPEC §4.1 does not bite).
+        // `(min - 1) << 16` can never be 0 or -1 here, so its normalisation
+        // shift is simply `0x1e` minus the index of the top magnitude bit.
         let x = ((min.wrapping_sub(1) as i32) << 16) as u32;
         let mag = if (x as i32) < 0 { !x } else { x };
         let mut i = 31u32;
@@ -151,7 +145,7 @@ pub(crate) fn spectral_envelope_frame(
     let src = snap(&mut sbuf, &phas);
     let ref_exp = cplx_mul_conj_norm(&mut phas, src, ref_exp, &src[2..], ref_exp, 0x80);
 
-    // -- the measured spectrum through the same two stages -------------------
+    // -- the measured spectrum, scaled by the reciprocals --------------------
     let src = snap(&mut sbuf, &meas[..0x102]);
     let m = window_complex_block(meas, src, meas_exp, &win, win_exp as u16 as i32, 0x81);
     let src = snap(&mut sbuf, &meas[..0x102]);
@@ -173,7 +167,7 @@ pub(crate) fn spectral_envelope_frame(
     );
     st[0x24] = cur_exp as i16;
 
-    // -- per-band min-hold ---------------------------------------------------
+    // -- conditional per-band minimum into the previous frame's scores -------
     if st[1] > 0 && st[0] < 0 && st[9] >= st[10] && (st[9] != st[10] || st[6] >= st[7]) {
         let prev_exp = st[0x25];
         let top = if (cur_exp as i16) > prev_exp {
@@ -200,18 +194,17 @@ pub(crate) fn spectral_envelope_frame(
 
 /// Magnitude-squared spectrum to a log-magnitude complex vector.
 ///
-/// Each 32-bit bin is individually normalised, its mantissa passed to
-/// [`log2_at_q`] at Q5 with the exponent `exp - shift`, and the result written
-/// as the **real** part of an interleaved (re, im) pair whose imaginary part is
-/// zeroed. The output is therefore laid out ready for a complex transform of
-/// the log spectrum.
+/// Each of the `n` 32-bit bins in `src` is normalised individually, its
+/// mantissa passed to [`log2_at_q`] with five fractional bits and the
+/// exponent `exp - shift`, and the result written as the **real** part of an
+/// interleaved (re, im) pair whose imaginary part is zero. The output is thus
+/// laid out ready for a complex transform of the log spectrum.
 ///
-/// A bin whose mantissa collapses to zero, or whose exponent falls below
-/// `-0x1f`, is floored at `0x8000` (the most negative Q15 value) — the "log of
-/// zero" sentinel, not a wrap.
+/// A bin whose mantissa is zero, or whose exponent is `-0x20` or lower, is
+/// set to `0x8000`, the most negative word, standing for the log of zero.
 ///
-/// `n` is signed: a non-positive count writes nothing. Returns a constant 4,
-/// which is the block exponent the caller attaches to the Q5 logs.
+/// `n` is treated as signed: a non-positive count writes nothing. Returns the
+/// constant 4, the block exponent the caller attaches to the logs.
 ///
 /// Reference routine: `0x10313cb0`.
 fn log_spectrum_pairs(dst: &mut [i16], src: &[i16], exp: i32, n: u16) -> u32 {
@@ -232,41 +225,42 @@ fn log_spectrum_pairs(dst: &mut [i16], src: &[i16], exp: i32, n: u16) -> u32 {
     4
 }
 
-/// Turn a real log-magnitude spectrum into a unit phasor
-/// spectrum by cepstral folding: the classic minimum-phase / Hilbert-transform
-/// construction, done entirely in fixed point.
+/// Turn a real log-magnitude spectrum into the unit phasors of the matching
+/// minimum-phase spectrum, by the cepstral (Hilbert-transform) construction.
 ///
-/// With `n = 0x100` and `half = 0x80` (the only call, from [`spectral_envelope_frame`]):
+/// With `n = 0x100`, so `half = 0x80` (the only call, from
+/// [`spectral_envelope_frame`]):
 ///
-/// 1. **Inverse real FFT** ([`inverse_real_fft`], [`inverse_real_fft`], `log2n = 8`) of
-///    the 129-point real log spectrum — this is the *cepstrum*.
-/// 2. **Fold to a causal sequence**: halve `c[0]` and `c[half]`, then scale the
-///    whole `half + 1` window by `0x70f7` (0.8826 Q15) and renormalise. Halving
-///    the two self-conjugate taps is exactly the `2·u[n]` weighting of the
-///    discrete Hilbert transform; the `0x70f7` factor is the fixed headroom the
-///    subsequent forward transform needs.
-/// 3. **Lifter**: zero everything from `half + 1` to `n - 1`, discarding the
-///    anticausal half of the cepstrum.
-/// 4. **Forward real FFT** ([`rfft_forward`]) — the imaginary
-///    part of the result is the minimum-phase phase spectrum.
-/// 5. **Phase → phasor** ([`cos_pairs`]): each odd word (the
-///    phase) is replaced by the interleaved pair `(cos φ, sin φ)` read from the
-///    512-entry table at `0x1037f978`.
+/// 1. **Inverse real FFT** ([`inverse_real_fft`]) of the 129-point real log
+///    spectrum: the cepstrum.
+/// 2. **Fold to a causal sequence**: halve `c[0]` and `c[half]`, scale the
+///    first `half + 1` words by `0x70f7` (0.8826 in Q15), subtract 2 from the
+///    exponent and renormalise. Halving the two end taps relative to the rest
+///    is the causal weighting of the discrete Hilbert transform. `0x70f7`
+///    equals `4·ln 2 / π` to the precision of the constant, which is
+///    consistent with it being, together with the exponent adjustment, the
+///    conversion from base-2 log units to the phase units [`cos_pairs`] takes.
+/// 3. **Lifter**: zero words `half + 1 .. n`, discarding the anticausal half
+///    of the cepstrum.
+/// 4. **Forward real FFT** ([`rfft_forward`]): the imaginary part of the
+///    result is the minimum-phase phase spectrum.
+/// 5. **Phase to phasor** ([`cos_pairs`]): the `half` imaginary words are
+///    replaced by interleaved `(cos φ, sin φ)` pairs from `cos_tbl`, written
+///    from the start of `buf`.
 ///
-/// `buf` therefore leaves as `half` interleaved unit `(cos, sin)` pairs — the
-/// phase reference the encoder's spectral matcher uses to make a
-/// magnitude-only spectrum comparable to a complex one.
+/// Words `2·half` and `2·half + 1` of `buf` are left as the forward transform
+/// wrote them.
 ///
-/// The exponent bookkeeping is done in a 32-bit slot of which only the low 16
-/// bits are written by the callees, so a `-2` that borrows leaves `0xffff` in
-/// the high half; that word is what the forward transform receives, and it is
-/// reproduced here rather than cleaned up.
+/// The exponent is carried in a 32-bit value of which only the low 16 bits
+/// are replaced by the renormalisation, so when the `- 2` borrows, `0xffff`
+/// stays in the high half. That word is what the forward transform receives
+/// in the reference, and it is reproduced here rather than cleaned up.
 ///
-/// Returns 0 unconditionally (the reference's `return 0`).
+/// Returns 0 unconditionally; the caller uses it as the phasors' exponent.
 ///
 /// Reference routine: `0x10313db0`.
 fn minimum_phase_phasor(buf: &mut [i16], exp_in: i32, log2n: i32, n: i16, cos_tbl: &[i16]) -> i32 {
-    let half = ((n / 2) as u16) as i16; // (short)n / 2, kept as a 16-bit index
+    let half = ((n / 2) as u16) as i16; // kept as a 16-bit index
     let keep = (half as u16).wrapping_add(1); // half + 1 words survive the lifter
 
     let r = inverse_real_fft(buf, exp_in, log2n, 1);
@@ -297,12 +291,18 @@ fn minimum_phase_phasor(buf: &mut [i16], exp_in: i32, log2n: i32, n: i16, cos_tb
     0
 }
 
-/// Generate interpolated cosine pairs from a source spectrum.
+/// Convert `n` phase words into interleaved `(cos, sin)` pairs.
 ///
-/// For each of `n` input words, block-shifts it (masking to a Q-window via
-/// `exp`), then produces two cosine-table samples 90° apart (`+0x1800000` in
-/// phase) written as consecutive output pairs. Uses the 512-entry table at
-/// `0x1037f978`. `src`/`out` must hold `2*n` words each.
+/// `src` is read at a stride of two words. Each word, at block exponent
+/// `exp`, is a phase in turns: its integer part and sign bit are masked off
+/// and the fraction is taken to 15 bits, so one turn spans `0 .. 0x8000`.
+/// (For `exp <= 0` the word is first shifted by `exp` and only the sign bit
+/// is masked.) The cosine is read from the 512-entry table at `0x1037f978`
+/// with linear interpolation between adjacent entries, 64 phase steps per
+/// entry. The second output is the same lookup three quarters of the table
+/// further on (`+0x1800000`), wrapped modulo 512, which is the sine.
+///
+/// `src` must hold `2n - 1` words and `out` `2n`.
 ///
 /// Reference routine: `0x10314380`.
 fn cos_pairs(out: &mut [i16], src: &[i16], exp: i16, n: u16, table: &[i16]) {
@@ -372,23 +372,19 @@ fn cos_pairs(out: &mut [i16], src: &[i16], exp: i16, n: u16, table: &[i16]) {
     }
 }
 
-/// Multiply an interleaved (re, im) vector by a real window and
-/// renormalise the block.
+/// Multiply an interleaved (re, im) vector by a real window and renormalise
+/// the block.
 ///
-/// `src` holds `n` complex pairs; `win[i]` scales pair `i`'s real and imaginary
-/// parts alike, as `hi16(x · w · 2)` — the standard Q15×Q15 product of
-/// SPEC §4. The result is written to `dst` and then renormalised in place by
-/// [`normalise_to_exp`] over `2·n` words, so the whole complex
+/// `src` holds `n` complex pairs; `win[i]` scales both parts of pair `i` as
+/// the high word of `x · w · 2`. The result is written to `dst` and then
+/// renormalised by [`normalise_to_exp`] over `2n` words, so the whole complex
 /// block shares one exponent.
 ///
-/// The incoming exponent is `(exp + exp_add) & 0xffff`; the return value is
-/// that exponent after the renormalisation credit. The reference returns it in
-/// `ax` only, leaving the high half of `eax` as whatever the callee left, so
-/// only 16 bits are meaningful.
+/// The incoming exponent is the low 16 bits of `exp + exp_add`; the return
+/// value is that exponent after the renormalisation.
 ///
-/// `n` is signed: a non-positive count skips the windowing but still
-/// renormalises (over a count of `2n`, which is also non-positive, so nothing
-/// moves and the exponent gains the empty-vector shift).
+/// `n` is treated as signed: a non-positive count skips the multiply, and
+/// the renormalisation then runs over a count that is also non-positive.
 ///
 /// Reference routine: `0x10313ad0`.
 fn window_complex_block(
@@ -409,15 +405,15 @@ fn window_complex_block(
         }
     }
 
-    // The reference normalises in place (dst and src are the same pointer).
+    // Normalise `dst` in place, via a snapshot.
     let mut sbuf = [0i16; 0x104];
     let scratch = snap(&mut sbuf, &dst[..2 * n as usize]);
     normalise_to_exp(dst, scratch, n.wrapping_mul(2), &mut e);
     e
 }
 
-/// Multiply one interleaved complex vector by the conjugate of
-/// another, then renormalise the result to a block exponent.
+/// Multiply one interleaved complex vector by the conjugate of another, then
+/// renormalise the result to a block exponent.
 ///
 /// For each of `n` bins, with `a = (re, im)` and `b = (re, im)` read as
 /// consecutive Q15 word pairs:
@@ -427,19 +423,17 @@ fn window_complex_block(
 /// dst.im = (a.im·b.re - a.re·b.im) >> 16
 /// ```
 ///
-/// which is `a · conj(b)` — the cross-spectrum whose phase is the phase
-/// difference between the two vectors. **The products are not doubled** before
-/// the `>> 16` (contrast SPEC §4.1's usual `a·b·2 >> 16`), so the result is one
-/// bit down from Q15; the exponent seeded below accounts for that with its
-/// `+ 1`.
+/// which is `a · conj(b)`, whose phase is the phase difference between the
+/// two. **The products are not doubled** before the `>> 16`, unlike the usual
+/// Q15 multiply, so the result is one bit down from Q15; the `+ 1` in the
+/// exponent accounts for that. The sums and differences wrap in 32 bits.
 ///
-/// The block exponent starts at `exp_a + exp_b + 1` and [`normalise_to_exp`]
-/// ([`normalise_to_exp`]) then rescales all `2n` words to fill the register and adds
-/// its own shift. The final exponent is returned.
+/// The block exponent starts at `exp_a + exp_b + 1`; [`normalise_to_exp`]
+/// then rescales all `2n` words and adjusts it. The final exponent is
+/// returned.
 ///
-/// A non-positive `n` skips the multiply loop entirely but **still**
-/// renormalises `2n` words — which for `n <= 0` is a no-op inside the callee —
-/// and returns `exp_a + exp_b + 1` unchanged.
+/// A non-positive `n` skips the multiply loop and renormalises a count of
+/// `2n`, which does nothing for `n == 0`.
 ///
 /// Reference routine: `0x10313b60`.
 fn cplx_mul_conj_norm(
@@ -478,16 +472,16 @@ fn cplx_mul_conj_norm(
     exp
 }
 
-/// Expand eight band voicing decisions into a 128-bin mask.
+/// Expand eight per-band decisions into a 128-bin mask of `0x4000` or 0.
 ///
-/// Band `k` is voiced (`0x4000`) when its amplitude `amp[k]` reaches `0x1999`
-/// (0.2) *and* its level `lvl[k]` is representable at exponent `exp` — the
-/// `exp - norm < -0x2a` test rejects a band more than 42 binary points below
-/// scale, and a `lvl[k]` of 0 or -1 rejects outright (for -1 the normalisation
-/// shift is the degenerate 31, which shifts the value to zero).
+/// Band `k` gets `0x4000` when `amp[k]` is at least `0x1999` (0.2 in Q15)
+/// *and* its level `lvl[k]` is significant at exponent `exp`: with `norm` the
+/// normalisation shift of `lvl[k] << 16`, the band is cleared when
+/// `exp - norm < -0x2a`, or when `lvl[k]` is 0. A `lvl[k]` of -1 is also
+/// cleared: its shift is the degenerate 31, which shifts the value to zero.
 ///
-/// Bin boundaries are 0, 13, 29, 45, 61, 77, 93, 109, 128: the first band is 13
-/// bins wide, the middle six are 16, and the last runs to the end of the
+/// Bin boundaries are 0, 13, 29, 45, 61, 77, 93, 109, 128: the first band is
+/// 13 bins wide, the middle six are 16, and the last runs to the end of the
 /// 128-bin half-spectrum.
 ///
 /// Reference routine: `0x103145a0`.
@@ -513,38 +507,35 @@ fn voiced_band_mask(dst: &mut [i16], amp: &[i16], lvl: &[i16], exp: i16) {
     }
 }
 
-/// Align the measured spectrum to the reference in phase, then
-/// score the eight bands.
+/// Align one spectrum with the other in phase, then score the eight bands.
 ///
-/// The MBE voicing decision compares a synthetic reference spectrum against the
-/// measured one. That comparison is meaningless if the two are offset in phase,
-/// so this derives the single complex rotation that best aligns them and
-/// applies it before scoring.
+/// Comparing two spectra bin by bin is meaningless if they are offset in
+/// phase, so this derives the single complex rotation that best aligns them
+/// and applies it before scoring. `reference` is the spectrum that gets
+/// rotated (in place); `meas` is left alone.
 ///
-/// 1. [`complex_correlate`] accumulates the windowed
-///    cross-spectrum `Σ ref·conj(meas)` over 127 bins, returning it as a
-///    complex `(re, im)` pair at one shared exponent.
-/// 2. [`atan2_bfp`] turns that pair into an angle. Scaled by
-///    `slope` and shifted by `slope_exp - 7`, it is written to `out[0]`: the
-///    **linear phase term**, i.e. the sub-sample time offset between the two
-///    spectra.
-/// 3. The same pair, clamped to symmetric Q15 (`-0x7fff`), is then
-///    normalised to unit magnitude: `|z|²` is accumulated in 64 bits,
-///    normalised ([`norm64`]), square-rooted ([`sqrt_norm`],
-///    [`sqrt_norm`]), and `0.5 / |z|` obtained by [`div_norm`].
-///    Scaling both components by that gives the unit phasor. A non-positive
-///    `|z|²` leaves the pair unscaled at exponent 0.
-/// 4. [`rotate_spectrum_by_phasor`] rotates all 127 measured
-///    bins by it, and [`band_spectral_match`] writes the eight
-///    per-band error/energy ratios into `out`.
+/// Note the names are from this function's point of view and are the reverse
+/// of its caller's: [`spectral_envelope_frame`] passes its constructed
+/// minimum-phase spectrum as `meas` and the measured spectrum as `reference`.
 ///
-/// So `out[0]` carries the linear phase and `out[0x0c..0x14]` the band scores —
-/// two different products of the same correlation.
+/// 1. [`complex_correlate`] accumulates the windowed cross-spectrum
+///    `Σ win·meas·conj(reference)` over 127 bins, returning it as a complex
+///    `(re, im)` pair at one shared exponent.
+/// 2. [`atan2_bfp`] turns that pair into an angle. Multiplied by `slope` and
+///    shifted by the angle's exponent plus `slope_exp - 7`, it is written to
+///    `out[0]`: the **linear phase term**. A right shift of more than 30
+///    leaves only the sign.
+/// 3. The same pair, with `-0x8000` raised to `-0x7fff`, is normalised to
+///    unit magnitude: `|z|²` is accumulated in 64 bits, normalised
+///    ([`norm64`]), square-rooted ([`sqrt_norm`]) and its reciprocal taken
+///    with [`div_norm`]; both components are scaled by that. If the
+///    normalised `|z|²` is not positive the pair is left unscaled and its
+///    exponent taken as 0.
+/// 4. [`rotate_spectrum_by_phasor`] rotates the 127 bins of `reference` by
+///    it, and [`band_spectral_match`] writes the eight per-band error/energy
+///    ratios to `out[0x0c..0x14]` and the energy exponent to `out[9]`.
 ///
-/// Note that the reference reads the *third* word of `complex_correlate`'s
-/// two-word output when assembling `atan2`'s first argument. That word is
-/// uninitialised stack, but it lands only in the high half of a value whose
-/// low half is all `atan2_bfp` uses, so it is not load-bearing.
+/// Returns the band ratios' shared exponent.
 ///
 /// Reference routine: `0x10313ec0`.
 fn align_phase_and_score_bands(
@@ -607,22 +598,24 @@ fn align_phase_and_score_bands(
     band_spectral_match(meas, meas_exp, reference, rot as i16, out)
 }
 
-/// Windowed complex correlation of two interleaved spectra.
+/// Windowed complex correlation of two interleaved spectra: `Σ w·a·conj(b)`.
 ///
 /// `a` and `b` hold `n` interleaved `(re, im)` pairs and `w` a real window.
 /// The window is applied to `a` first — `(a·w) << 2 >> 16`, truncated back to
-/// 16 bits — and the product with `b` is then accumulated in **two 64-bit**
-/// accumulators, one for `re·re + im·im` and one for `re·im − im·re`. Each
-/// individual product is formed as a *wrapping 32-bit* `x·y·2` and only then
-/// sign-extended to 64 bits, so a product that overflows `i32` wraps rather
-/// than widening.
+/// 16 bits — and the products with `b` are accumulated in two 64-bit
+/// accumulators, `re·re + im·im` for the real part and `b.re·a.im − b.im·a.re`
+/// for the imaginary part. Each individual product is formed as a *wrapping
+/// 32-bit* `x·y·2` and only then sign-extended to 64 bits, so a product that
+/// overflows `i32` wraps rather than widening.
 ///
 /// Each accumulator is normalised by [`norm64`], its exponent set to
-/// `exp_a − shift + exp_b`, and both are then brought to the larger of the two
-/// exponents. `out[0]` and `out[1]` receive the high words.
+/// `exp_a − shift + exp_b`, and both are then brought to the larger of the
+/// two exponents. `out[0]` and `out[1]` receive the high words of the real
+/// and imaginary parts.
 ///
-/// The return value's low half is the shared exponent; the high half is the
-/// sign fill of `out[1]`, which is why it is returned as `u32`.
+/// The low half of the return value is the shared exponent, which is all the
+/// caller uses; the high half is the sign fill of `out[1]`, as in the
+/// reference.
 ///
 /// Reference routine: `0x10314660`.
 fn complex_correlate(
@@ -677,8 +670,8 @@ fn complex_correlate(
     ((((r2 as i32) >> 16) as u32) & 0xffff_0000) | (mx as u16 as u32)
 }
 
-/// Multiply an interleaved complex spectrum by one fixed
-/// complex phasor, then renormalise it.
+/// Multiply an interleaved complex spectrum by one fixed complex phasor, in
+/// place, then renormalise it.
 ///
 /// `buf` holds `n` interleaved `(re, im)` `i16` pairs at block exponent
 /// `spec_exp`; `phasor` is a single `(re, im)` pair at exponent `phasor_exp`.
@@ -689,19 +682,13 @@ fn complex_correlate(
 /// im' = (re·pi + pr·im) >> 16
 /// ```
 ///
-/// Note the `>> 16`, not the usual doubled `>> 15`: the products are *not*
-/// renormalised, which is why the output exponent gains the extra `+1` in
-/// `spec_exp + phasor_exp + 1`. The whole `2n` words are then block-normalised
-/// by [`normalise_to_exp`] and the final exponent returned.
+/// Note the `>> 16` of undoubled products rather than the usual Q15 multiply,
+/// which is why the output exponent is `spec_exp + phasor_exp + 1`. The sums
+/// wrap in 32 bits. The `2n` words are then block-normalised by
+/// [`normalise_to_exp`] and the final exponent returned.
 ///
-/// The reference takes separate source and destination pointers but its only
-/// caller ([`align_phase_and_score_bands`]) passes the same buffer for both, and the loop reads
-/// each pair before writing it, so the in-place form here is exact.
-///
-/// In the encoder this applies the frame's global phase correction — the
-/// phasor is built by [`align_phase_and_score_bands`] from an `atan2` of the accumulated
-/// cross-spectrum — to the whole analysis spectrum before the band matcher
-/// ([`band_spectral_match`]) scores it.
+/// [`align_phase_and_score_bands`] uses this to apply the frame's phase
+/// correction before [`band_spectral_match`] scores the bands.
 ///
 /// Reference routine: `0x103138e0`.
 fn rotate_spectrum_by_phasor(
@@ -731,31 +718,30 @@ fn rotate_spectrum_by_phasor(
     exp as u16
 }
 
-/// Per-band match between a reference spectrum and the measured
-/// one.
+/// Per-band mismatch between two complex spectra, relative to the energy of
+/// the first.
 ///
-/// Both spectra are complex, stored as interleaved `(re, im)` `i16` pairs, so
-/// one bin is four bytes. The half-spectrum is cut into eight bands at bins
-/// `0, 13, 29, 45, 61, 77, 93, 109, 127` — the first is 13 bins wide, the next
-/// six 16 bins, and the last runs to bin 127. Per band:
+/// Both spectra are interleaved `(re, im)` `i16` pairs. The half-spectrum is
+/// cut into eight bands at bins `0, 13, 29, 45, 61, 77, 93, 109, 127` — the
+/// first is 13 bins wide, the next six 16 bins, and the last runs to bin 127.
+/// Per band:
 ///
-/// * [`sq_diff_norm`] gives `Σ|ref − meas|²` as a block-floating value — the
-///   match error;
-/// * [`dot_norm64`] over the same `2·bins` words gives `Σ|meas|²` — the band
-///   energy — whose exponent is offset by `2·meas_exp` because the dot product
+/// * [`sq_diff_norm`] gives `Σ|reference − meas|²` as a block-floating value,
+///   the match error;
+/// * [`dot_norm64`] over the same `2·bins` words gives `Σ|meas|²`, the band
+///   energy, whose exponent is offset by `2·meas_exp` because the dot product
 ///   squares the mantissas.
 ///
 /// The eight errors and the eight energies are each brought onto one shared
 /// exponent by [`align_block_exp`]. A three-tap moving sum (band `i−1`, `i`,
 /// `i+1`, truncated at the ends) is then taken over both, and the ratio
-/// `error / energy` is written to `out[0x0c + i]` with its own exponent; a band
-/// whose smoothed energy normalises to zero yields `0x4000 @ 2^1` instead of
-/// dividing. Those eight ratios are finally aligned onto one exponent, which is
-/// the return value, and the energy exponent is left in `out[9]`.
+/// `error / energy` is written to `out[0x0c + i]` with its own exponent; a
+/// band whose summed energy is zero yields `0x4000` at exponent 1 instead of
+/// dividing. Those eight ratios are finally aligned onto one exponent, which
+/// is the return value, and the energies' shared exponent is left in `out[9]`.
 ///
-/// The smoothing is what makes this a *voicing* measurement rather than a bare
-/// residual: a band is judged against its neighbours, so a single mismatched
-/// bin cannot declare a band unvoiced on its own.
+/// Because of the moving sum each band is judged together with its
+/// neighbours, so one badly matched band does not stand alone.
 ///
 /// Reference routine: `0x103136e0`.
 fn band_spectral_match(
@@ -776,7 +762,7 @@ fn band_spectral_match(
         if i == 7 {
             hi = 0x7f;
         }
-        let base = ((lo as i16) as i32 * 4) as usize; // byte offset
+        let base = ((lo as i16) as i32 * 4) as usize; // byte offset of the band
         let word = base / 2;
         let n = hi.wrapping_sub(lo) as i16;
 
@@ -852,13 +838,14 @@ fn band_spectral_match(
 /// Summed squared difference of two block-floating vectors.
 ///
 /// The operand with the larger exponent is halved and the other is aligned to
-/// one bit below it (`e_lo - e_hi - 1`), so the difference cannot overflow; the
-/// squares are accumulated in 64 bits, normalised, and returned as a mantissa
-/// with `*exp_out = 2·e_hi + 2 - shift`. The doubled exponent is because the
-/// value is a *square*.
+/// one bit below it (a shift of `e_lo - e_hi - 1`), so the difference cannot
+/// overflow; the squares are accumulated in 64 bits, normalised, and returned
+/// as a mantissa with `*exp_out = 2·e_hi + 2 - shift`. The exponent is
+/// doubled because the value is a square.
 ///
-/// `n` counts complex points — the loop runs `2n` times. The operands are
-/// swapped internally so the caller's order does not matter.
+/// `n` counts complex points, so `2n` words of each operand are read. The
+/// operands are ordered by exponent internally, so the caller's order does
+/// not matter.
 ///
 /// Reference routine: `0x103139a0`.
 fn sq_diff_norm(exp_out: &mut i16, x: &[i16], x_exp: i16, y: &[i16], y_exp: i16, n: i16) -> i16 {

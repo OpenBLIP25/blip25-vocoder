@@ -1,6 +1,8 @@
 //! Spectral reconstruction and enhancement between the decoded parameter
-//! block and the synthesisers: log magnitudes to linear amplitudes, and the
-//! voicing-driven shaping of the harmonic spectrum.
+//! block and the synthesisers: log magnitudes to linear amplitudes, the
+//! energy-preserving enhancement of the harmonic amplitudes, the roll-offs at
+//! both ends of the band, and the spectral slope that seeds the voiced
+//! phases.
 
 use crate::engine::bfp::{div32_half, div_norm, dot_norm64, frac_at_exp, sqrt_norm};
 use crate::engine::fixed::{
@@ -12,13 +14,13 @@ use crate::engine::vector::{
     copy16, fill16, normalise_to_exp, rebase_block_exp, scale_block_exp, scale_vec,
 };
 
-/// Turn a vector of log2-domain harmonic magnitudes into linear
-/// magnitudes sharing one block exponent, and zero-pad it to 56 harmonics.
+/// Turn a vector of log2-domain harmonic magnitudes into linear magnitudes
+/// sharing one block exponent, and zero-pad it to 56 harmonics.
 ///
-/// Reached from the synthesiser ([`dec_synth_subframe`]). Three passes over `v[0..n]`:
+/// Three passes over `v[0..n]`:
 ///
-/// 1. Clamp every log value to `±0x77ff` — a *symmetric* clamp one notch inside
-///    full scale, not the usual `i16` saturation (SPEC §4, per-operation).
+/// 1. Clamp every log value to `±0x77ff` — the codec's symmetric
+///    log-magnitude range, not the usual `i16` saturation.
 /// 2. Take the maximum, promoted to Q31 (`x << 16`), starting from `i32::MIN`.
 /// 3. The shared output exponent is `high16((max >> 11) + 0x10000)`, i.e.
 ///    `ceil` of the largest log value in the coarse units the exponential
@@ -69,21 +71,21 @@ pub(crate) fn expand_log_mags(v: &mut [i16], exp: &mut i16, n: u16) {
     fill16(&mut v[cnt as usize..], 0, 0x38i16.wrapping_sub(cnt));
 }
 
-/// Renormalise the harmonic magnitude vector held in the
-/// decoder state, dropping harmonics that fall past the band edge.
+/// Attenuate the harmonics above 0.6 of the band and bring the magnitude
+/// vector back to one block exponent.
 ///
-/// The state is addressed by word: `[2]` is the harmonic count, `[6]` the
-/// fundamental in Q15, `[8..]` the magnitudes and `[66]` their shared block
-/// exponent. Starting from `count * f0` scaled by 2^13, harmonics are peeled
-/// off the top while the running frequency exceeds `0x4ccd` (0.6 of Nyquist);
-/// each peeled magnitude is scaled by 1/3 (`0xd556`, verified as a positive
-/// 54614 in the disassembly), individually normalised, and given its own
-/// exponent, while the frequency drops by `f0/8`. The per-harmonic exponents
-/// are then maximised and every magnitude is shifted down to that common
-/// exponent, which is written back to `[66]`.
+/// `state` is the parameter block by word: `[2]` is the harmonic count, `[6]`
+/// the fundamental `f0` in Q15, `[8..]` the magnitudes and `[66]` their shared
+/// block exponent. A running frequency starts at `count · f0 / 8` and walks
+/// down from the top harmonic by `f0 / 8` per step for as long as it exceeds
+/// `0x4ccd` (Q15 0.6); each harmonic passed is multiplied by that frequency
+/// times `0xd556 / 2^16` (5/6; the constant is unsigned), individually
+/// normalised, and given its own exponent. The largest per-harmonic exponent
+/// then becomes the common one, every magnitude is shifted down to it, and it
+/// is written back to `[66]`.
 ///
-/// The count must be at least 1 — with 0 the reference returns an uninitialised
-/// stack word as the new exponent.
+/// The count must be at least 1 — with 0 the reference's new exponent is an
+/// uninitialised value.
 ///
 /// Reference routine: `0x1030c700`.
 #[inline(never)]
@@ -127,8 +129,8 @@ pub(crate) fn refine_mags(state: &mut [i16]) {
         hi = (next >> 16) as i16;
     }
 
-    // The common exponent is kept in a register; `exps[0]` itself is *not*
-    // overwritten, so harmonic 0 is rescaled like every other one.
+    // The common exponent is kept apart from `exps[0]`, so harmonic 0 is
+    // rescaled like every other one.
     let mut max = exps[0];
     if (u9 as i16) > 1 {
         for &e in &exps[1..u9 as usize] {
@@ -160,20 +162,22 @@ pub(crate) fn refine_mags(state: &mut [i16]) {
     state[66] = max;
 }
 
-/// Weight a harmonic magnitude vector by `(k·w0 / wmax)^2`.
+/// Roll off the harmonics below `fmax` by `(k·w0 / fmax)^2`.
 ///
-/// `state[6]` (`+0x0c`) is the fundamental `w0` and `state[8..]` (`+0x10`) the
-/// per-harmonic vector. `fmax` is clamped to `0x3333` (0.4 of full scale) and
-/// its reciprocal taken once with [`div_norm`]; the loop then walks `k·w0` up to
-/// that limit, forming `(k·w0 · 1/wmax)^2` in block floating point and scaling
-/// harmonic `k-1` by it. Each accumulation of `w0` saturates.
-///
-/// The result is the rising `f^2` tilt applied to the spectrum before the
-/// voicing decision.
+/// `state[6]` is the fundamental `w0` and `state[8..]` the per-harmonic
+/// magnitudes; `fmax` is a frequency in the same units as `w0` (the decoder
+/// passes its tracked fundamental, [`S_LEVEL`]). `fmax` is clamped to `0x3333`
+/// (Q15 0.4) and its reciprocal taken once with [`div_norm`]; the loop then
+/// walks `k·w0` for as long as it stays below that limit, forming
+/// `(k·w0 / fmax)^2` in block floating point and scaling harmonic `k-1` by it.
+/// Harmonics at or above the limit are left alone. Each accumulation of `w0`
+/// saturates.
 ///
 /// Domain: `fmax >= 1` (a zero divisor faults) and `state[6] >= 1` (the loop
 /// advances by `w0` and never terminates otherwise). The vector must hold
 /// `ceil(fmax / w0)` words.
+///
+/// [`S_LEVEL`]: crate::engine::decode::state::S_LEVEL
 ///
 /// Reference routine: `0x1030cb40`.
 pub(crate) fn weight_harmonics_by_freq_sq(state: &mut [i16], fmax: i16) {
@@ -205,33 +209,31 @@ pub(crate) fn weight_harmonics_by_freq_sq(state: &mut [i16], fmax: i16) {
     }
 }
 
-/// One pass of voicing-driven spectral shaping over a harmonic
-/// amplitude vector.
+/// Spectral enhancement of a harmonic amplitude vector: sharpen the formant
+/// structure without changing the vector's energy.
 ///
-/// `amps` holds `n` harmonic amplitudes at block exponent `*exp`. The stage
-/// runs four of the layer-2/3 routines in sequence:
+/// `amps` holds `n` harmonic amplitudes at block exponent `*exp`, and `omega`
+/// is the frame's fundamental. In order:
 ///
-/// 1. [`harmonic_energy_and_corr`] measures the vector's energy
-///    and its correlation with a cosine at the trial fundamental `omega`, and
-///    leaves that cosine in a 56-word scratch buffer.
-/// 2. [`track_level`] folds the energy into the caller's leaky
-///    background-level tracker `(level, level_exp)`. This happens
-///    unconditionally — the tracker keeps running even on frames that are not
-///    shaped.
-/// 3. When the energy mantissa is positive, [`voicing_gains`]
-///    splits it into voiced and unvoiced gains, [`shape_by_headroom`]
-///    ([`shape_by_headroom`]) applies them against the cosine reference, and
-///    [`scale_to_target_energy`] restores the *original*
-///    energy, so the shaping redistributes energy across the spectrum without
-///    changing its total.
+/// 1. [`harmonic_energy_and_corr`] measures the vector's energy and its
+///    correlation with a cosine at `omega`, and leaves that cosine in a
+///    56-word scratch buffer.
+/// 2. [`track_level`] folds the energy into the caller's leaky level tracker
+///    `(level, level_exp)`. This happens unconditionally — the tracker keeps
+///    running even on frames that are not enhanced.
+/// 3. When the energy mantissa is positive, [`voicing_gains`] turns the two
+///    measurements into the frame-wide coefficients of the per-harmonic
+///    weight, [`shape_by_headroom`] applies the weights against the cosine
+///    reference, and [`scale_to_target_energy`] restores the *original*
+///    energy, so the enhancement redistributes energy across the spectrum
+///    without changing its total.
 ///
-/// The energy mantissa slot is reused as the unvoiced gain's exponent by
-/// `voicing_gains`, so the target handed to step 3 is the value saved before
-/// step 2 — reproducing that save is load-bearing.
+/// `voicing_gains` overwrites the energy and correlation cells with its
+/// results, so the target handed to [`scale_to_target_energy`] is the energy
+/// saved before that call.
 ///
 /// Domain: `omega >= 0` and `omega·64·n < 512·65536` (the cosine index is not
-/// masked), and the voiced/unvoiced difference must not cancel exactly, since
-/// `voicing_gains` divides by it unguarded.
+/// masked), and the product `voicing_gains` divides by must not be zero.
 ///
 /// Reference routine: `0x10317aa0`.
 pub(crate) fn shape_spectrum_by_voicing(
@@ -273,19 +275,24 @@ pub(crate) fn shape_spectrum_by_voicing(
     }
 }
 
-/// Split a harmonic into its voiced and unvoiced gains.
+/// The two frame-wide coefficients of the enhancement weight, from the energy
+/// and the cosine correlation.
 ///
-/// Given a total amplitude `amp @ 2^amp_exp` and a cross term `cross @
-/// 2^cross_exp`, forms the sum and difference of their energies at a common
-/// exponent `2·amp_exp + 1`, divides the fixed constant `0x3cd013a9` by
-/// `(difference · amp · gain)` and scales the sum and the cross term by that
-/// reciprocal. The two results come back as block-floating pairs:
-/// `(*v_mant, *v_exp)` for the voiced gain and `(*u_mant, *u_exp)` for the
-/// unvoiced one. A difference that cancels exactly yields
-/// `(0, 0)` and `(0x7fff, 0)`.
+/// Given the energy `amp @ 2^amp_exp` and the correlation
+/// `cross @ 2^cross_exp`, forms the sum and difference of their squares at a
+/// common exponent `2·amp_exp + 1`, takes the reciprocal
+/// `0x3cd013a9 / (difference · amp · gain)` (`gain` is the fundamental) and
+/// scales the sum of squares and the product `cross · amp` by it. The two
+/// results come back as block-floating pairs: `(*v_mant, *v_exp)` for the
+/// constant term (from the sum of squares) and `(*u_mant, *u_exp)` for the
+/// coefficient of the per-harmonic cosine (from the product). A zero mantissa
+/// keeps the exponent of its normalisation alone, without the bias.
+///
+/// A difference that cancels exactly yields `(0, 0)` for the cosine term and
+/// `(0x7fff, 0)` for the constant.
 ///
 /// **The divisor must be non-zero**: if `(difference·amp)·gain` is zero the
-/// original normalises zero to zero and divides by it.
+/// reference normalises zero to zero and divides by it.
 ///
 /// Reference routine: `0x10317b80`.
 fn voicing_gains(
@@ -367,32 +374,29 @@ fn voicing_gains(
     }
 }
 
-/// Harmonic-vector energy and its correlation with a cosine of
-/// the trial fundamental.
+/// Harmonic-vector energy and its correlation with a cosine of the
+/// fundamental.
 ///
 /// Two block-floating-point results come out of one pass over the amplitude
 /// vector `amps`:
 ///
 /// * **Energy** — `sum a[i]²`, taken by the 64-bit dot product [`dot_norm64`]
-///   ([`dot_norm64`]) of the vector with itself. Its mantissa is `high16` of
-///   that call's return (the decompiler's bare `extraout_var`) and
-///   its exponent is the callee's, biased by `2·exp_adj`.
-/// * **Correlation** — `sum (a[i]²>>16) · cos(i·omega)`, accumulated in 64 bits
-///   and block-normalised by `norm64` plus the 64-bit shift
-///   helpers, exponent `2·exp_adj − shift`. A mantissa of `-0x8000` is folded
-///   to `-0x7fff` (the symmetric-Q15 clamp of SPEC §4.1).
+///   of the vector with itself. Its mantissa is the high half of that
+///   product's normalised value and its exponent is the dot product's, biased
+///   by `2·exp_adj` (`exp_adj` is the vector's block exponent).
+/// * **Correlation** — `sum (a[i]²>>16) · cos((i+1)·omega)`, accumulated in 64
+///   bits and block-normalised by [`norm64`], exponent `2·exp_adj − shift`. A
+///   mantissa of `-0x8000` is folded to `-0x7fff`, keeping it symmetric.
 ///
 /// If the energy mantissa is zero the correlation is reported as `(0, 0)` and
 /// the cosine buffer is left untouched.
 ///
 /// The cosines are also written out to `cos_out`, one per harmonic; the phase
-/// runs `omega·64·(i+1)` in Q16 and the table index is the **signed** high half
-/// with no mask, so the reference relies on the caller keeping the trial
-/// fundamental small.
+/// runs `omega·64·(i+1)` in Q16 and the table index is the **signed** high
+/// half with no mask, so the caller must keep the fundamental small enough.
 ///
 /// Domain: `0 <= omega` and `omega·64·n < 512·65536` so the cosine index stays
-/// inside the 512-word table; `cos_out` must not alias `amps` (the reference
-/// stores the cosine before reading the amplitude at the same index).
+/// inside the 512-word table.
 ///
 /// Reference routine: `0x10317ff0`.
 fn harmonic_energy_and_corr(
@@ -448,28 +452,19 @@ fn harmonic_energy_and_corr(
     *out_corr = if m == -0x8000 { -0x7fff } else { m };
 }
 
-/// Rescale a block-floating-point vector so its energy equals a
-/// target, in place.
+/// Rescale a block-floating-point vector so its energy equals a target, in
+/// place.
 ///
-/// The vector is first renormalised to fill the word ([`normalise_to_exp`],
-/// [`normalise_to_exp`]), which credits the shift to `*exp`. Its energy is then
-/// `dot(v, v)` in a 64-bit accumulator ([`dot_norm64`]) with
-/// exponent `dot_exp + 2·(*exp)` — twice the vector exponent, because energy is
-/// a square.
+/// The vector is first renormalised to fill the word ([`normalise_to_exp`]),
+/// which credits the shift to `*exp`. Its energy is then `dot(v, v)` in a
+/// 64-bit accumulator ([`dot_norm64`]) with exponent `dot_exp + 2·(*exp)` —
+/// twice the vector exponent, because energy is a square.
 ///
 /// If the energy mantissa is zero the vector is left alone. Otherwise the gain
-/// is `sqrt(target / energy)` in block floating point ([`div_norm`],
-/// [`div_norm`], then [`sqrt_norm`]), applied with
-/// [`scale_vec`]. The gain's exponent is added to `*exp`; if the result is
-/// positive the vector is shifted back down to exponent 0 with
-/// [`scale_block_exp`] so it cannot be left over-scaled.
-///
-/// Decompiler artefact: the `exp` *argument slot* is reused as the
-/// scratch exponent handed to `div_norm` and `sqrt_norm`, which is why Ghidra
-/// shows `&param_2` being passed after `param_2` was a pointer. `div_norm`
-/// always writes it before `sqrt_norm` reads it, so its initial contents never
-/// matter — confirmed by mutation: seeding `scratch` non-zero leaves every test
-/// green.
+/// is `sqrt(target / energy)` in block floating point ([`div_norm`], then
+/// [`sqrt_norm`]), applied with [`scale_vec`]. The gain's exponent is added to
+/// `*exp`; if the result is positive the vector is shifted back down to
+/// exponent 0 with [`scale_block_exp`] so it cannot be left over-scaled.
 ///
 /// Reference routine: `0x10317d70`.
 fn scale_to_target_energy(buf: &mut [i16], exp: &mut i16, n: u16, target: i16, target_exp: i16) {
@@ -511,13 +506,13 @@ fn scale_to_target_energy(buf: &mut [i16], exp: &mut i16, n: u16, target: i16, t
     }
 }
 
-/// Halve the bottom eighth of a spectrum and shape the rest by
-/// how much headroom each bin has under a threshold.
+/// Apply the per-harmonic enhancement weights: leave the bottom eighth of the
+/// spectrum alone and scale every other bin by a clamped weight.
 ///
 /// The whole block's exponent is raised by one, so every bin is implicitly
 /// halved. The lowest `n/8` bins are rescaled to that new exponent by
-/// [`rebase_block_exp`] and therefore keep their value exactly.
-/// Each remaining bin `i` gets a gain
+/// [`rebase_block_exp`] and therefore keep their value. Each remaining bin `i`
+/// gets a gain
 ///
 /// ```text
 /// margin = (thresh · 2^16) @ exp_thresh  -  (ref[i] · scale · 2) @ exp_scale
@@ -525,20 +520,21 @@ fn scale_to_target_energy(buf: &mut [i16], exp: &mut i16, n: u16, target: i16, t
 /// spec[i] = spec[i] · clamp(g, 0x2000, 0x4ccd) · 2 >> 16
 /// ```
 ///
-/// where both operands are first brought to the common exponent
-/// `e = max(exp_scale, exp_thresh) + 1`, the two [`sqrt_norm`]
-/// calls thread one exponent through (with the block exponent added in
-/// between), and a result still normalised at exponent 2 or more is taken as
-/// "wide open" and given the ceiling directly.
+/// where `(thresh, exp_thresh)` and `(scale, exp_scale)` are the constant and
+/// cosine coefficients from [`voicing_gains`] and `ref` (`reference`) is the
+/// cosine vector. Both operands are first brought to the common exponent
+/// `max(exp_scale, exp_thresh) + 1`, the two [`sqrt_norm`] calls thread one
+/// exponent `e` through (with the block exponent added in between), and a
+/// result whose exponent is still 2 or more is taken as "wide open" and given
+/// the ceiling directly.
 ///
 /// The clamp window `[0x2000, 0x4ccd]` is Q15 `[0.25, 0.6]`, so against the
-/// doubled block exponent the effective per-bin gain is `[0.5, 1.2]`: the low
-/// eighth is passed through and the upper bins are attenuated or mildly lifted
-/// according to their margin. A zero margin takes the floor.
+/// doubled block exponent the effective per-bin gain is `[0.5, 1.2]`. A zero
+/// margin takes the floor.
 ///
-/// `exp` is the block exponent cell, read and post-incremented. A count with
-/// `n/8 >= n` — which includes every non-positive `n` — only bumps the exponent
-/// and returns.
+/// `exp` is the block exponent cell, read and then incremented. A count with
+/// `n/8 >= n` — which includes every non-positive `n` — only bumps the
+/// exponent and returns.
 ///
 /// Reference routine: `0x10317e20`.
 fn shape_by_headroom(
@@ -560,7 +556,7 @@ fn shape_by_headroom(
     let e_blk = *exp as u16 as i32;
     rebase_block_exp(spec, &head, lo as u16, e_blk, e_blk + 1);
 
-    // Common exponent for the two operands, formed 16-bit and zero-extended.
+    // Common exponent for the two operands, formed in 16 bits.
     let e = if exp_thresh > exp_scale {
         exp_thresh
     } else {
@@ -621,14 +617,13 @@ fn clamp_gain(v: i32, sh: i16) -> i16 {
 }
 
 /// Leaky accumulate of `add` into the block-floating-point value
-/// `(*val, *exp)`.
+/// `(*val, *exp)`: `val = 0.95·val + 0.05·add`.
 ///
-/// `*val` is scaled by 0xf334/2^16 (0.95) and `add` by 0xcccc/2^16 (0.8) with a
-/// further 4-bit attenuation, the two are aligned to the larger exponent,
-/// summed and renormalised. A zero sum, or an exponent that has fallen below
-/// −16, is pinned to 0x7fff with exponent −17 — the "value is effectively
-/// infinite / uninitialised" sentinel. This is a background-level tracker with
-/// a 0.95 forget factor.
+/// `*val` is scaled by `0xf334 / 2^16` (0.95) and `add` by `0xcccc / 2^16`
+/// (0.8) with a further 4-bit shift (0.05 in all), the two are aligned to the
+/// larger exponent, summed and renormalised. A zero sum, or an exponent that
+/// has fallen below −16, is pinned to mantissa `0x7fff`, exponent −17: the
+/// tracker's floor.
 ///
 /// Reference routine: `0x10318130`.
 fn track_level(val: &mut i16, exp: &mut i16, add: i16, add_exp: i16) {
@@ -657,13 +652,14 @@ fn track_level(val: &mut i16, exp: &mut i16, add: i16, add_exp: i16) {
     *exp = ex;
 }
 
-/// Leak a tracked level towards a new observation, but only
-/// once the voicing pattern is dense enough.
+/// Leak a tracked value towards a new observation, but only when enough of
+/// the frame is voiced.
 ///
-/// If at least 8 of the 16 even-numbered bits of `flags` are set, the state
-/// becomes `0.9 * state + 0.1 * obs` (`0xe666` and `0xcccc >> 3` are unsigned
-/// Q16 fractions); otherwise it is held. The 8-of-16 test uses
-/// `popcount_low` over the masked word.
+/// If at least 8 of the 16 dibits of the voicing pattern `flags` have their
+/// low (voiced) bit set, the result is `0.9 * state + 0.1 * obs` (`0xe666` and
+/// `0xcccc >> 3` are unsigned Q16 fractions); otherwise `state` is returned
+/// unchanged. The decoder uses this to track the fundamental over voiced
+/// frames.
 ///
 /// Reference routine: `0x10317780`.
 pub(crate) fn smooth_level_if_voiced(state: u16, obs: i16, flags: u32) -> u16 {
@@ -678,11 +674,11 @@ pub(crate) fn smooth_level_if_voiced(state: u16, obs: i16, flags: u32) -> u16 {
 
 /// Spectral slope: extend the envelope, then differentiate it.
 ///
-/// [`build_spectrum_history`] lays `src[0..n]` into a 0x68-word
-/// scratch with symmetric extensions at both edges, and
-/// [`hilbert_diff`] runs the ten-tap antisymmetric
-/// (Hilbert / differentiating) filter of `0x10381c18` over it. The extension
-/// exists purely so the filter never reads past the data.
+/// [`build_spectrum_history`] lays `src[0..n]` into a 0x68-word scratch with
+/// extensions at both edges, and [`hilbert_diff`] runs the ten-tap
+/// antisymmetric (Hilbert / differentiating) filter `taps` (the table at
+/// `0x10381c18`) over it. The extension exists purely so the filter never
+/// reads past the data.
 ///
 /// `out` receives `n` slope values with words `n..0x38` zeroed.
 ///
@@ -695,18 +691,18 @@ pub(crate) fn spectral_slope(out: &mut [i16], src: &[i16], n: i16, taps: &[i16])
     hilbert_diff(out, &scratch, n as u16, taps);
 }
 
-/// Lay a spectral envelope into the analysis history block and
-/// extend it.
+/// Lay a spectral envelope into the slope filter's scratch block and extend
+/// it at both edges.
 ///
-/// Word `0x13` is zeroed, `src[0..n]` is copied to words `0x14..`, and the
-/// remainder out to word `0x53` is filled with a straight ramp falling by
-/// `0x5c5` per bin from the last source value (a saturating subtract of
-/// `0xfa3b << 16`). Words past `0x54` are then filled by walking *backwards*
-/// from word `0x52`, mirroring the tail, and finally words `0x12` down to `0x00`
-/// mirror words `0x14` upwards. The result is a symmetric extension on both
-/// edges so the following interpolation never reads past the data.
+/// Word `0x13` of `state` (the scratch) is zeroed, `src[0..n]` is copied to
+/// words `0x14..`, and the remainder out to word `0x53` is filled with a
+/// straight ramp falling by `0x5c5` per bin from the last source value (a
+/// saturating add of `0xfa3b << 16`). When `n` exceeds `0x2d`, words from
+/// `0x54` up to `0x13 + n + 0x14` are then filled by walking *backwards* from
+/// word `0x52`, mirroring the tail. Finally words `0x12` down to `0x00` mirror
+/// words `0x14` upwards.
 ///
-/// Domain: `1 <= n <= 0x40`; the state must hold `0x68` words.
+/// Domain: `1 <= n <= 0x40`; `state` must hold `0x68` words.
 ///
 /// Reference routine: `0x103178e0`.
 fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
@@ -747,15 +743,15 @@ fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
     }
 }
 
-/// Ten-tap antisymmetric (Hilbert / differentiating) filter over
-/// a spectrum, sliding one word per output.
+/// Ten-tap antisymmetric (Hilbert / differentiating) filter over a spectrum,
+/// sliding one word per output.
 ///
-/// The taps at `0x10381c18` are `18411/(2k+1)` for `k = 0..9`, i.e. the
-/// truncated impulse response of a Hilbert transformer. Each output is
-/// `sum_k 2·t_k·(x[b+2+2k] − x[b−2k])` accumulated in a wrapping 32-bit
+/// The taps (the table at `0x10381c18`) are `18411/(2k+1)` for `k = 0..9`,
+/// i.e. the truncated impulse response of a Hilbert transformer. Each output
+/// is `sum_k 2·t_k·(x[b+2+2k] − x[b−2k])` accumulated in a wrapping 32-bit
 /// register, then reduced by [`frac_at_exp`] at exponent 1. `b` starts at word
 /// `0x13` of `src` and advances by one per output, so `src` is read over words
-/// `1 ..= 0x32 + n`.
+/// `1 ..= 0x26 + n`.
 ///
 /// Outputs `n..0x38` are zeroed.
 ///

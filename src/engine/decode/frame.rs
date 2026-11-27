@@ -23,12 +23,12 @@ const R_SILENCE: i16 = 0;
 /// i.e. with the high bit set.
 const R_TONE: i16 = 0x8002u16 as i16;
 
-/// Frame was **not** decoded: `cur` was filled from one of the two templates
-/// and the failure was recorded in the status shift register.
+/// Frame was **not** decoded: `cur` was filled from the hold or the give-up
+/// block and the failure was recorded in the frame-history register.
 const R_REPEAT: i16 = 0x20;
 
-/// Every constant table the two frame decoders reach as a global, gathered so
-/// the selector can forward whichever set the chosen codec needs.
+/// Every constant table the two frame decoders use, gathered so that
+/// [`decode_frame`] can forward whichever set the chosen codec needs.
 ///
 /// The AMBE decoder uses `submode`, `voicing_patterns`, `gain32`, `block_lens`,
 /// `prba9`, `prba7`, `coef_books` and `blob`; the IMBE decoder uses `nibbles`,
@@ -64,87 +64,76 @@ pub(crate) struct FrameTables<'a> {
     pub blob: &'a [i16],
 }
 
-/// Decode one 20 ms frame's parameters and decide what the
-/// frame *is*.
+/// Decode one 20 ms frame's parameters and decide what the frame *is*.
 ///
 /// This is the decoder's frame sequencer. `dec_synth` calls it once per frame,
-/// on `half = 0`, with `cur` the fresh 68-byte parameter block and `synth` the
-/// block at `state + 1000` that both half-frames are synthesised from
-///. Everything else it needs — the previous frame, the control
-/// block, the allocation vector, the level estimate and the tone tracker —
-/// lives at fixed offsets in `state`, listed above.
+/// on `half = 0`. `cur` is the frame's parameter block — the one kept at
+/// `+0x3e8` of the state, from which the second half-frame is synthesised —
+/// and `synth` the zeroed block the first half-frame is synthesised from.
+/// `voffs` is the clamped half-frame length. Everything else it needs — the
+/// previous frame, the control block, the allocation descriptor, the level
+/// estimate and the tone tracker — lives at fixed offsets in `state`.
 ///
 /// The body is four stages:
 ///
 /// 1. **Flags.** `flags |= state[S_CTRL_FLAGS]`, so the control block can
-///    force a disposition, and the status shift register is shifted up one
-///    place to make room for this frame's verdict.
+///    force a disposition, and the frame-history register `state[S_HISTORY]`
+///    is shifted up one place to make room for this frame's verdict.
 ///
 /// 2. **Decode**, unless `flags & 0xc` asks for a forced repeat (`4`) or a
 ///    forced mute (`8`). [`decode_frame`] is given `cur`, `synth`, the
-///    previous block, the payload and the allocation vector; a non-zero
+///    previous block, the payload and the allocation descriptor; a non-zero
 ///    status splits on **bit 3**: set is a hard failure that goes straight to
-///    the give-up template, clear only disqualifies the frame from the
-///    `cur[0]` disposition below. Only the second is reachable — see the
-///    coverage notes.
+///    the give-up block, clear only disqualifies the frame from the `cur[0]`
+///    disposition below. Only the second occurs in practice (see the notes).
 ///
 /// 3. **Signalling sequence.** `cur[1]` — the tone symbol the decoder wrote,
 ///    `0xff` when the frame is not a tone — is pushed through
 ///    [`tone_seq_track`], which may *substitute* a scripted symbol while its
 ///    countdown runs. If it substituted (or if `flags & 0x4000` replays the
 ///    cached tone instead), the frame is rebuilt as a tone:
-///    [`pitch_config_init`] lays the tone's band configuration into `cur` at
-///    the mean of the two band levels the symbol names, and success — a return
-///    of **0**, not a non-zero — is what makes this a tone frame, reported as
-///    [`R_TONE`]. A rejected channel-unit length (return 4) simply falls
-///    through to the ordinary disposition.
+///    [`pitch_config_init`] lays the tone's parameters into `cur` at the mean
+///    of the two magnitudes the symbol names, and success — a return of
+///    **0** — is what makes this a tone frame, reported as [`R_TONE`]. A
+///    rejected channel-unit length (return 4) simply falls through to the
+///    ordinary disposition.
 ///
-/// 4. **Disposition.** With neither forced flag and neither repeat nor mute
-///    raised, `cur[0]` — the frame class the decoder wrote — selects the
-///    return: 1 speech, 2 silence, 3 tone. Class 1 is refined once more: on an
-///    **IMBE** stream (`alloc[0] == 0`) a `cur[1]` other than `0xff` means the
-///    frame really is a tone after all, so it returns [`R_TONE`] rather than
-///    [`R_SPEECH`]. Anything else — a forced flag, a raised repeat/mute, or an
-///    unrecognised class — copies a template into `cur` and returns
-///    [`R_REPEAT`]: the *give-up* template if the decoder raised bit 3, the
-///    caller forced a mute, or the status register shows three consecutive
-///    failures (`status & 0xe == 0xe`), otherwise the *hold* template. `cur` is
-///    promoted into `synth` and the failure is recorded as `status |= 1`.
+/// 4. **Disposition.** With neither forced flag and neither failure raised,
+///    `cur[0]` — the frame class the decoder wrote — selects the return:
+///    1 speech, 2 silence, 3 tone. Class 1 is refined once more: on an
+///    **IMBE** stream (`state[S_ALLOC] == 0`) a `cur[1]` other than `0xff`
+///    means the frame is a tone after all, so it returns [`R_TONE`] rather
+///    than [`R_SPEECH`]. Anything else — a forced flag, a failure, or an
+///    unrecognised class — copies a stored block into `cur` and returns
+///    [`R_REPEAT`]: the *give-up* block if the decoder raised bit 3, the
+///    caller forced a mute, or the history shows three consecutive failures
+///    (`history & 0xe == 0xe`), otherwise the *hold* block. `cur` is handed
+///    on to `synth` and the failure is recorded as `history |= 1`.
 ///
-/// Both exits bump the previous block's frame counter; the decoded exits also
-/// clear `state[S_CLEARED]`.
+/// Every exit advances the previous block's frame counter, which saturates at
+/// 100; the decoded exits also clear `state[S_CLEARED]`.
 ///
-/// Coverage notes — every line is bit-exact against the reference, but four
-/// details are transcribed rather than *distinguished* by any input, and two
-/// of them are dead code in the reference:
+/// Notes. Four details are reproduced from the reference although no input
+/// distinguishes them:
 ///
-/// * **`hard_fail` is unreachable.** [`decode_frame`] returns only 0 or 4 on
-///   every path of both codecs, so bit 3 of its status is never set and the
-///   give-up template is never selected by *that* route (it is still reached
-///   through `flags & 8` and through the run-length test, both covered).
-///   Swapping the template on this branch survives mutation.
-/// * **The `cur[1] != 0xff` refinement of frame class 1 is unreachable.**
-///   Class 1 is only ever written by a decoder that also writes `cur[1] =
-///   0xff`; the one thing that could change it, the IMBE signalling-tone
-///   detector, cannot be made to accept through the bit stream (see the
-///   matching note on `decode_frame_imbe`). The conjunction is therefore
-///   verified *false* on both codecs — dropping the `cur[1]` test is caught,
-///   because it makes IMBE return [`R_TONE`] — but dropping the `alloc[0]`
-///   test survives, and the [`R_TONE`] outcome of this branch is unverified.
-/// * **`flags & 0x80` is dead.** It is forwarded as [`decode_frame`]'s
-///   `allow_high`, which that function's own tests show no input makes
-///   observable.
-/// * **The two band-count lookups are the same lookup** in the reachable
-///   domain. [`tone_seq_track`] only ever substitutes symbol 20 or 21, whose
+/// * **The hard failure is unreachable.** Neither codec is known to return a
+///   status other than 0 or 4 through [`decode_frame`], so bit 3 is never set
+///   and the give-up block is never selected by *that* route. It is still
+///   reached through `flags & 8` and through the run of three failures.
+/// * **The `cur[1] != 0xff` refinement of class 1 is unreachable.** Class 1 is
+///   only written by a decoder that also writes `cur[1] = 0xff`; the one thing
+///   that could change it, the IMBE signalling-tone detector, cannot be made
+///   to accept through the bit stream (see `decode_frame_imbe`).
+/// * **`flags & 0x80` has no effect.** It is forwarded as [`decode_frame`]'s
+///   `allow_high`, which changes nothing there.
+/// * **The two slot lookups are the same lookup** in the reachable domain.
+///   [`tone_seq_track`] only ever substitutes symbol 20 or 21, whose
 ///   frame-size class is 0, and [`band_count_for_mode`] ignores its third
-///   argument for class 0 — so the `1` and the `0` select the same word and
-///   the mean is of a word with itself. The two calls are kept because the
-///   original makes them; the distinction would only appear for a symbol in
-///   `0x80..=0xa3`, which the tracker cannot produce.
+///   argument for class 0 — so the mean is of a word with itself. The
+///   distinction would only appear for a symbol in `0x80..=0xa3`, which the
+///   tracker cannot produce.
 ///
-/// `state` must be at least `0x3f4` words (`0x7e8` bytes). `flags` is the
-/// 16-bit value the caller pushes — the reference reads the argument slot as a
-/// word and reuses the same slot for the return value.
+/// `state` must be at least `0x3f4` words (`0x7e8` bytes).
 ///
 /// Reference routine: `0x1030d5d0`.
 pub(crate) fn decode_frame_params(
@@ -157,7 +146,7 @@ pub(crate) fn decode_frame_params(
     state: &mut [i16],
     t: &FrameTables<'_>,
 ) -> i16 {
-    // 1. flags, and the status shift register.
+    // 1. flags, and the frame-history register.
     let flags = flags | state[S_CTRL_FLAGS] as u16;
     state[S_HISTORY] = state[S_HISTORY].wrapping_mul(2);
 
@@ -198,9 +187,8 @@ pub(crate) fn decode_frame_params(
         }
     }
 
-    // 3. signalling sequence. The reference zero-extends `cur[1]` into a
-    // 32-bit stack slot and passes its address; the tracker writes only the
-    // low word back, so the value stays zero-extended.
+    // 3. signalling sequence. The tracker works on a copy of `cur[1]` and may
+    // replace it with a scripted symbol.
     let mut sym = cur[1];
     let substituted = tone_seq_track(&mut sym, &mut state[S_TONE_SEQ..], 0);
 
@@ -252,8 +240,8 @@ pub(crate) fn decode_frame_params(
                 }
             }
         }
-        // The low byte of the status register: three consecutive undecoded
-        // frames.
+        // The low byte of the frame-history register: three consecutive
+        // undecoded frames.
         if state[S_HISTORY] as u16 as u8 & 0xe == 0xe {
             S_GIVEUP_PARAMS
         } else {
@@ -265,8 +253,8 @@ pub(crate) fn decode_frame_params(
     finish_undecoded(state)
 }
 
-/// Copy `state[at..]` into `cur`, promote `cur` into `synth`, and record the
-/// failure in the status shift register.
+/// Copy the parameter block at `state[at..]` into `cur`, hand `cur` on to
+/// `synth`, and record the failure in the frame-history register.
 fn state_copy(cur: &mut [i16], synth: &mut [i16], state: &mut [i16], at: usize) {
     copy_params_reset_phase(cur, &state[at..]);
     copy_params_reset_phase(synth, cur);
@@ -280,12 +268,13 @@ fn finish_decoded(state: &mut [i16], ret: i16) -> i16 {
     ret
 }
 
-/// Tail of the exit that filled `cur` from a template.
+/// Tail of the exit that filled `cur` from the hold or the give-up block.
 fn finish_undecoded(state: &mut [i16]) -> i16 {
     bump_frame_counter(&mut state[S_PREV_PARAMS..]);
     R_REPEAT
 }
 
+/// Advance the previous block's frame counter, saturating at 100.
 #[inline(never)]
 fn bump_frame_counter(state: &mut [i16]) {
     let c = &mut state[PREV_FRAME_COUNTER];
@@ -294,53 +283,37 @@ fn bump_frame_counter(state: &mut [i16]) {
     }
 }
 
-/// Decode one frame's payload with whichever codec this stream
-/// is configured for.
+/// Decode one frame's payload with whichever codec the stream is configured
+/// for.
 ///
 /// The whole body is one branch on **`alloc[0]`**, word 0 of the 13-word
-/// bit-allocation descriptor of SPEC §3:
+/// bit-allocation descriptor:
 ///
 /// | `alloc[0]` | codec | decoder |
 /// |---|---|---|
 /// | 0 | IMBE, 88 payload bits | [`decode_frame_imbe`] |
 /// | non-zero | AMBE half rate, 49 payload bits | [`decode_frame_ambe`] |
 ///
-/// That word is not an incidental flag: [`imbe_bit_alloc`]
-/// writes `0` into it and [`ambe_bit_alloc`] writes `1`, so the
-/// descriptor the stream's `init` built *is* the mode selector, and it stays
-/// consistent because each decoder rebuilds the descriptor for its own codec on
-/// every frame. This is the only place in the decode path where the mode of
-/// SPEC §1 is read.
+/// That word is not an incidental flag: `imbe_bit_alloc` writes `0` into it
+/// and `ambe_bit_alloc` writes `1`, so the descriptor the stream's `init`
+/// built *is* the codec selector, and it stays consistent because each decoder
+/// rebuilds the descriptor for its own codec on every frame. This is the only
+/// place in the decode path where the codec is chosen.
 ///
-/// The two decoders do not take the same arguments, and the selector simply
-/// carries the union: `rate` (the AMBE sub-mode index) is dropped on the IMBE
-/// path, and `voffs`, `mant` and `exp` are dropped on the AMBE path. Nothing is
-/// translated or defaulted — a dead argument is never touched.
+/// The two decoders do not take the same arguments, and this function carries
+/// the union: `rate` (the AMBE sub-mode index) is dropped on the IMBE path,
+/// and `voffs`, `mant` and `exp` are dropped on the AMBE path. The reference
+/// also passes the sizes of the `cur` and `synth` blocks, which neither
+/// decoder reads; they are omitted here.
 ///
-/// Two further arguments the caller passes are dead in *both* directions: the
-/// second and fourth are the literal `0x44` byte size of the `cur` and `synth`
-/// blocks (see [`PARAM_BLOCK_BYTES`]), pushed by [`decode_frame_params`] and never
-/// forwarded. They are omitted here rather than modelled as ignored parameters;
-/// the differential test passes garbage in those slots to show the omission is
-/// sound.
+/// `allow_high`, which the caller derives as `flags & 0x80`, goes to the AMBE
+/// decoder only, where it would lift the `w0 <= 0x6bca` clamp in
+/// `fundamental_from_log2`. It has no effect through this path: the AMBE
+/// pitch field is 7 bits in every sub-mode, and the largest fundamental its
+/// codes can produce is `0x6657`, below the clamp.
 ///
-/// `allow_high` is likewise forwarded to the AMBE decoder (where it gates
-/// [`fundamental_from_lag`]'s high-fundamental range) and to the
-/// IMBE decoder's last parameter, which its body never reads. The caller
-/// derives it as `flags & 0x80`.
-///
-/// **`allow_high` is dead through this path**, and the port keeps it only
-/// because the reference passes it. Its one consumer is the `w0 > 0x6bca` clamp
-/// in [`fundamental_from_log2`], and the AMBE lag field is
-/// `b1 = 7` bits in every sub-mode: the largest fundamental 128
-/// lags can produce is `0x6657`, below the clamp. `selector_allow_high_is_dead`
-/// proves both halves of that — the arithmetic over the whole lag domain, and
-/// bit-exact agreement of real frames decoded under both values of the flag.
-/// A mutation that replaces it with a constant therefore survives; the branch
-/// is genuinely unreachable, not untested.
-///
-/// Returns the chosen decoder's status verbatim, zero-extended from 16 bits:
-/// 0 on success, 4 for a rejected frame, or the tone decoder's own status.
+/// Returns the chosen decoder's status: 0 on success, 4 for a rejected frame,
+/// or the tone decoder's own status.
 ///
 /// Reference routine: `0x1030b870`.
 fn decode_frame(

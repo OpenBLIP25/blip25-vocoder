@@ -1,5 +1,5 @@
-//! The analysis front end: input conditioning, the windowed spectrum, and
-//! the per-half-frame sequencing of the analysis stages.
+//! The analysis front end: input high-pass, the analysis ring, the two
+//! windowed spectra, and the per-half-frame sequencing of the analysis stages.
 
 use crate::engine::encode::envelope::spectral_envelope_frame;
 use crate::engine::encode::filterbank::subband_filterbank;
@@ -15,80 +15,75 @@ use crate::engine::fft::rfft_forward;
 use crate::engine::fixed::{high16, mul_q15, mul_round, read_i32, sat64, shl_sat, write_i32};
 use crate::engine::vector::{copy16, cplx_mag_sq_x2, fill16, normalise_to_exp_inplace};
 
-/// Every constant table [`front_end`]'s closure reaches as a global. They are
-/// arguments so a differential test can prove the port and the reference share them
-/// rather than assuming it.
+/// The constant tables the front end reads. They are passed in rather than
+/// referenced as globals so that a test can supply the reference's own copies.
 pub(crate) struct FrontEndTables<'a> {
-    /// `0x1037f880` — 100 Q15 taps, half of the symmetric 199-tap Hamming
-    /// **primary** analysis window.
+    /// `0x1037f880` — 100 Q15 taps: the first half, centre tap included, of the
+    /// symmetric 199-tap Hamming window of the **primary** analysis.
     pub hamming: &'a [i16],
-    /// `0x1037f780` — 128 Q15 taps, half of the 255-tap wide ramp used by the
-    /// **secondary** (pitch) analysis.
+    /// `0x1037f780` — 128 Q15 taps: the first half, centre tap included, of the
+    /// 255-tap window of the **secondary** (pitch) analysis.
     pub wide_win: &'a [i16],
-    /// `0x1037fed4` — half of the 32-wide sub-band taper.
+    /// `0x1037fed4` — 16 Q15 taps, half of the 32-sample sub-band taper.
     pub taper: &'a [i16],
-    /// `0x1037fef4` — the 7 × 16 interpolation filter; four taps are read.
+    /// `0x1037fef4` — the symmetric 7-tap interpolation filter, stored as its
+    /// four distinct taps.
     pub interp: &'a [i16],
-    /// `0x1037ff04` — the 64-tap sub-band analysis window.
+    /// `0x1037ff04` — the 58-sample sub-band spectrum window, stored as its
+    /// 29-tap half.
     pub subband_win: &'a [i16],
     /// `0x1037f978` — the 512-entry Q15 cosine table.
     pub cos: &'a [i16],
-    /// `0x10380080` — 80 Q15 taps for the 40-band filter bank.
+    /// `0x10380080` — the Q15 fold taps of the 40-band filter bank.
     pub fb_win: &'a [i16],
-    /// `0x1037ff40` — the 160-entry DCT-IV kernel of that filter bank.
+    /// `0x1037ff40` — the 160-entry cosine table of that filter bank's DCT-IV.
     pub fb_tbl: &'a [i16],
     /// `0x10381ba8` — the signalling-tone class and frequency tables.
     pub tone: ToneTables<'a>,
 }
 
-/// Take 10 ms of new audio and run the whole analysis front end
-/// over it.
+/// Take one half-frame of new audio and run the whole analysis front end over
+/// it.
 ///
-/// This is the encoder's per-half-frame sequencer, and it establishes the order
-/// the whole analysis happens in. Five stages:
+/// This is the encoder's per-half-frame sequencer. Five stages, in order:
 ///
-/// 1. **The analysis ring advances.** The 383-word history at `S+0x13a4`
-///    shifts down by `nsamp` words and the new audio lands at the top. Unless
-///    bit `0x100` of `flags` is set the audio is filtered on the way in by the
-///    third-order DC blocker of SPEC §7.2 ([`dc_blocker`]) whose
-///    six-word `i32` memory is the very base of the state block; with that bit
-///    set the samples are copied straight through and the filter memory is not
-///    touched. So the ring holds *filtered* audio and everything downstream
-///    sees a signal with a triple zero at DC.
+/// 1. **The analysis ring advances.** The 383-word history at `S_RING`
+///    (`+0x13a4`) shifts down by `nsamp` words and the new audio lands at the
+///    top. Unless bit `0x100` of `flags` is set, the audio is filtered on the
+///    way in by [`dc_blocker`], whose six-word `i32` memory is the first
+///    twelve words of the state block; with the bit set the samples are
+///    copied straight through and the filter memory is not touched.
 ///
-/// 2. **The spectrum shift register ages.** The three `0x102`-word rows at
-///    `S+0x18`, `S+0x21c` and `S+0x420` move down one place, as do their three
-///    block exponents at `S+0x624`…`S+0x628`. The encoder therefore keeps the
-///    three most recent power spectra, which is what lets the packer address
-///    them by slot number.
+/// 2. **The spectrum rows age.** The three `0x102`-word rows at `S_SPEC`,
+///    `S_SPEC_ROW1` and `S_SPEC_ROW2` move down one place, as do their three
+///    block exponents at `S_SPEC_EXP`. The state therefore always holds the
+///    three most recent power spectra, newest first.
 ///
-/// 3. **The primary analysis.** [`analysis_fft`] windows 199
-///    ring samples — starting 28 words in, so the window's centre sits a fixed
-///    distance behind the newest sample — with the symmetric Hamming window at
-///    `0x1037f880`, takes a 256-point real FFT at exponent −7, and writes the
-///    129 magnitude-squared bins into the newest spectrum row. Its returned
-///    block exponent becomes `S+0x624`. This is the *narrow* analysis, and it
-///    is the one the amplitude envelope is measured from.
+/// 3. **The primary analysis.** [`analysis_fft`] windows 199 ring samples,
+///    starting `RING_ANALYSIS` (28) words in, with the Hamming window, takes
+///    a 256-point real FFT at exponent −7, and writes the 129
+///    magnitude-squared bins into the newest spectrum row and their block
+///    exponent into `S_SPEC_EXP`.
 ///
 /// 4. **The sub-band front end and the pitch / voicing decision.**
-///    [`analyse_frame`] always advances the sixteen-band filter
-///    bank and the noise trackers, and on the odd half-frame additionally runs
-///    the *wide* 255-tap secondary analysis and the pitch refinement. Its
-///    out-parameter is dead: it is forwarded to stage 5, which never reads it.
+///    [`analyse_frame`] always advances the sixteen-band sub-band analysis and
+///    the level and noise trackers, and when `half > 0` additionally runs the
+///    255-tap secondary analysis and the pitch stage. The flag word it is
+///    handed starts at zero on every call and is discarded afterwards.
 ///
-/// 5. **Spectral envelope, band voicing, filter-bank taps**
-///    ([`analyse_frame_spectrum`]) and then **signalling-tone
-///    classification** ([`tone_class_half_frame`]) over the
-///    freshly written spectrum, at the exponent stage 3 returned, gated by the
-///    enable word at `S+0xab8`.
+/// 5. **Spectral envelope, band voicing and the 40-band filter bank**
+///    ([`analyse_frame_spectrum`]), then **signalling-tone classification**
+///    ([`tone_class_half_frame`]) over the newest spectrum row at the
+///    exponent stage 3 returned, with the enable word at `S_TONE_ENABLE`.
 ///
-/// The 516-byte scratch is shared between stages 3 and 5 — it is the FFT
-/// buffer and then the filter bank's window scratch — which is exact because
-/// nothing reads it across the boundary.
+/// One 258-word scratch buffer serves stage 3 as the FFT buffer and stage 5 as
+/// the filter bank's input buffer; nothing is carried in it between the two.
 ///
-/// Domain: `0 < nsamp <= 0x72`, the half-frame length `enc_frame` clamps to
-/// `[0x4c, 0x54]`; `pcm` at least `nsamp` words; `st` the whole
-/// [`ENC_STATE_WORDS`]-word encoder state, brought up by `enc_init`.
+/// Domain: `0 < nsamp <= 0x72` ([`enc_frame`] clamps it to `[0x4c, 0x54]`;
+/// the DC blocker's own limit is 84); `pcm` at least `nsamp` words; `st` the
+/// whole `ENC_STATE_WORDS`-word encoder state, brought up by `enc_init`.
+///
+/// [`enc_frame`]: crate::engine::encode::enc_frame
 ///
 /// Reference routine: `0x1030a190`.
 pub(crate) fn front_end(
@@ -119,8 +114,8 @@ pub(crate) fn front_end(
             *m = read_i32(st, 2 * k);
         }
         let n = nsamp.max(0) as usize;
-        // The reference filters straight into the ring; `pcm` is the caller's
-        // buffer and cannot alias the state, so no scratch is needed.
+        // Filter straight into the ring: `pcm` cannot alias the state, so no
+        // scratch is needed.
         dc_blocker(&mut mem, &mut st[at..at + n], pcm, nsamp as u16);
         for (k, m) in mem.iter().enumerate() {
             write_i32(st, 2 * k, *m);
@@ -154,11 +149,10 @@ pub(crate) fn front_end(
         st[S_SPEC_EXP] = e;
     }
 
-    // Stages 4 and 5a work directly on the state block, exactly as the reference
-    // does: the spectrum, level-tracker and sub-band sub-states are three
-    // *adjacent* windows (`0x18 + 0x490 == 0x938`, `0x938 + 0x10c == 0xb50`),
-    // so one `split_at_mut` chain hands out all three with their original
-    // lengths, and the analysis ring sits above all of them.
+    // Stages 4 and 5a work directly on the state block. The spectrum, tracker
+    // and sub-band blocks are three *adjacent* windows, so one `split_at_mut`
+    // chain hands out all three at their full lengths; the analysis ring sits
+    // above all of them.
     const _: () = assert!(
         S_SPEC + S_SPEC_WORDS == S_TRACKERS
             && S_TRACKERS + S_TRACKERS_WORDS == S_SUBBAND
@@ -174,7 +168,7 @@ pub(crate) fn front_end(
 
         // 4. sub-band front end, and once per frame the pitch / voicing
         //    decision.
-        // The reference's `local_208`, initialised to zero and never read again.
+        // The pitch stage's flag word: zero going in, not read after the call.
         let mut dead = 0i16;
         analyse_frame(
             sub,
@@ -220,28 +214,30 @@ pub(crate) fn front_end(
     }
 }
 
-/// The decoder's third-order DC blocker and output stage.
+/// The encoder's input high-pass: a third-order DC blocker followed by a gain
+/// and rounding stage.
 ///
-/// Input words are promoted to Q31 and scaled by 1/4, then run through
+/// Each input word is promoted to Q31 and scaled by 1/4, then run through
 ///
 /// ```text
 /// y1[n] = C1·y1[n-1] + x[n] - x[n-1]
 /// Y[n]  = y1[n] + (y1[n-2] - 2·y1[n-1]) + C2·Y[n-1] - C3·Y[n-2]
 /// ```
 ///
-/// with `C1 = 0x78ab/2^15 = 0.9424`, `C2 = 2·0x7c20/2^15 = 1.9398` and
+/// with `C1 = 0x78ab/2^15 = 0.9427`, `C2 = 2·0x7c20/2^15 = 1.9395` and
 /// `C3 = 0x78af/2^15 = 0.9428` — a triple zero at DC. Both recursions are
-/// accumulated in 64 bits and clamped to `i32` on store, but note that **the
-/// unclamped `y1` feeds the second stage**: the saturated value is only what
-/// gets remembered as `y1[n-1]`.
+/// accumulated in 64 bits and clamped to `i32` on store, but **the unclamped
+/// `y1` feeds the second stage**: the saturated value is only what is
+/// remembered as `y1[n-1]`.
 ///
-/// The output stage multiplies by `0x78aa`, saturating-shifts left by 2 and
-/// rounds with `+0x8000` before taking the high word.
+/// The output stage multiplies `Y` by `0x78aa` (Q15), shifts left by 2 with
+/// saturation, adds `0x8000` with saturation and takes the high word.
 ///
-/// `st` is the six-word `i32` state: `[x[n-1], y1[n-1], y1[n-1], Y[n-1],
-/// y1[n-2], Y[n-2]]` — slots 1 and 2 are genuinely duplicated by the reference.
-/// `n <= 84` (the scratch buffer is 84 words) and a non-positive `n` is a
-/// complete no-op, state included.
+/// `st` is the six-word `i32` memory `[x[n-1], y1[n-1], y1[n-1], Y[n-1],
+/// y1[n-2], Y[n-2]]`; slots 1 and 2 hold the same value, as in the reference.
+/// `n` is a signed 16-bit count: a non-positive `n` does nothing at all, the
+/// memory included, and `n` must not exceed 84, the size of the intermediate
+/// buffer.
 ///
 /// Reference routine: `0x1030fa40`.
 fn dc_blocker(st: &mut [i32], out: &mut [i16], src: &[i16], n: u16) {
@@ -303,37 +299,32 @@ fn dc_blocker(st: &mut [i32], out: &mut [i16], src: &[i16], n: u16) {
     }
 }
 
-/// Window a segment of the input, transform it, and optionally
-/// take its magnitude-squared spectrum.
-///
-/// This is the encoder's spectral analysis stage, and it is where the
-/// `state+0x22c` magnitude-squared array documented in FINDINGS §7 comes from.
-/// Four steps:
+/// Window a segment of the input, transform it, and optionally take its
+/// magnitude-squared spectrum.
 ///
 /// 1. `count` input words are copied into a 256-word scratch buffer and
-///    renormalised in place ([`normalise_to_exp`]), which yields
-///    a block exponent `s`. **The scratch buffer is the reason `count` is
-///    capped at 256** — the window is 199 taps, well inside it.
+///    renormalised in place ([`normalise_to_exp_inplace`]), which yields a
+///    block exponent `s`.
 /// 2. The scratch is multiplied by the symmetric window `win` and laid into
-///    `fft_buf` split around the buffer's ends ([`apply_sym_window`],
-///    [`apply_sym_window`]), zero-padding the middle to the transform length
-///    `N = 1 << log2n`. That split is the circular time-alignment which puts
-///    the window's centre at sample 0, so the transform's phase reference is
-///    the middle of the analysis window rather than its edge.
-/// 3. A real forward FFT ([`rfft_forward`]) at exponent
-///    `exp_in + s` — the caller's exponent plus the credit earned in step 1.
+///    `fft_buf` by [`apply_sym_window`], zero-padded to the transform length
+///    `N = 1 << log2n`. With `out_off == 0` the two window halves go to
+///    opposite ends of the buffer, which puts the window's centre at sample 0:
+///    the transform's phase reference is the middle of the analysis window
+///    rather than its edge.
+/// 3. A real forward FFT ([`rfft_forward`]) at exponent `exp_in + s`, with
+///    `extra` as its `stage_flag`.
 /// 4. If `mag` is supplied, `N/2 + extra` bins are converted to `2(re²+im²)`
-///    ([`cplx_mag_sq_x2`]) and the returned exponent is
-///    **doubled**, because squaring doubles the exponent.
+///    ([`cplx_mag_sq_x2`]) and the returned exponent is **doubled**, because
+///    squaring doubles the exponent.
 ///
-/// Returns the spectrum's block exponent (`i16`; the reference leaves junk in
-/// the high half of `eax`, `mov ax, si`).
+/// Returns the block exponent of whichever spectrum was produced.
 ///
 /// Domain: `0 < count <= 0x100`, `4 <= log2n <= 8`; `input` at least `count`
-/// words, `win` at least `count/2 + 1`, `fft_buf` at least `N + 2`, `mag` at
-/// least `N/2 + extra`. `out_off` must be 0 for an odd `count` or `count/2` for
-/// an even one — any other value makes the two window halves and the zero-fill
-/// overrun the transform buffer, in the reference as much as here.
+/// words, `win` at least `count/2` taps plus the centre tap for an odd
+/// `count`, `fft_buf` at least `N + 2` words, `mag` at least `N/2 + extra`
+/// entries. `out_off` must be 0 for an odd `count` or `count/2` for an even
+/// one; any other value makes the window halves and the zero-fill overrun the
+/// transform buffer.
 ///
 /// Reference routine: `0x1030d890`.
 fn analysis_fft(
@@ -372,18 +363,19 @@ fn analysis_fft(
     }
 }
 
-/// Multiply a signal segment by a symmetric window stored as its
-/// right half, writing the result outwards from the centre.
+/// Multiply a signal segment by a symmetric window stored as one half,
+/// writing the result outwards from the centre and zero-padding to `len`.
 ///
-/// `win[h]` is the window's centre (`h = count / 2`) and `win[h-1-j]` walks out
-/// towards the edge; the same coefficient scales `input[h+odd+j]` and
-/// `input[h-1-j]`, which is what makes the window symmetric with only half of
-/// it stored. An odd `count` emits the centre tap first.
+/// With `h = count / 2`, `win[0]` is the window's edge and `win[h-1]` the tap
+/// next to the centre; the same coefficient `win[h-1-j]` scales
+/// `input[h+odd+j]` and `input[h-1-j]`. An odd `count` has a centre tap
+/// `win[h]`, which is emitted first. Each product is [`mul_round`].
 ///
-/// The two halves are written to opposite ends of `out`: forward from
-/// `out_off` (or from 0 when `out_off == 0`) and backward from `out_off - 1`
-/// (or `len - 1`). The gap left in the middle, `len - count` words, is zeroed —
-/// this is the zero-padding that precedes the FFT.
+/// The upper half of the segment is written forward from `out[out_off]` and
+/// the lower half backward from `out[out_off - 1]`; when `out_off == 0` the
+/// backward half instead starts at `out[len - 1]`, i.e. it wraps to the end
+/// of the buffer. The `len - count` words following the forward half are
+/// zeroed.
 ///
 /// `out_off` must be 0 or at least `h`, otherwise the backward half runs off
 /// the front of the buffer.
@@ -422,61 +414,41 @@ pub(crate) fn apply_sym_window(
     fill16(&mut out[fwd as usize..], 0, len.wrapping_sub(count));
 }
 
-/// Advance the sub-band front end, and once per frame run the
+/// Advance the sub-band front end, and once per frame run the secondary
 /// spectral analysis and the pitch / voicing decision.
 ///
-/// Called from the front end ([`front_end`]) for **every** half-frame, after the
-/// DC blocker has pushed the new audio into the 383-word analysis ring and
-/// after the primary 199-tap Hamming analysis has produced this frame's
-/// magnitude-squared spectrum. It splits cleanly in two:
+/// Called by [`front_end`] for every half-frame, after the new audio is in the
+/// analysis ring. Two parts:
 ///
-/// 1. [`subband_analysis_step`] always runs. It converts
-///    `advance` new ring samples into eight-sample analysis hops, ages the
-///    band hold counters and peak trackers, folds the sixteen sub-band
-///    energies into the long-term level/gain trackers in `trk`, and — when
-///    `half > 0` — builds the eight-band × two-half-frame spectrum and its
-///    per-band exponents.
+/// 1. [`subband_analysis_step`] always runs. It turns the `advance` new ring
+///    samples into eight-sample analysis hops, folds the sixteen sub-band
+///    energies into the level and noise trackers in `trk`, and — when
+///    `half > 0` — builds the eight-band spectrum (`spec`, `band_exp`) and
+///    the summed spectrum (`total`).
 ///
-/// 2. Everything else runs **only when `half > 0`**, i.e. once per 20 ms
-///    frame, on the second half-frame call. That is the whole reason the
-///    encoder has a one-frame delay: the pitch and voicing decision
-///    cannot be made until both halves of the frame have been analysed.
+/// 2. Everything else runs **only when `half > 0`**:
 ///
-///    * [`analysis_fft`] takes the **secondary** analysis: 255
-///      ring samples through the 128-tap wide ramp window at `0x1037f780`, a
-///      256-point real FFT at exponent −7, and the magnitude-squared spectrum
-///      of its 128 bins. This is a *different* window from the front end's
-///      199-tap Hamming — the encoder runs two analyses of the same audio, a
-///      narrow one for the amplitude envelope and this wide one for pitch.
-///    * [`pitch_voicing_frame`] then refines the fundamental
-///      against that power spectrum with the sub-band `total` vector as its
-///      correlation input, takes the band voicing decision from the eight-band
-///      spectrum, applies the octave clamp, and conditions the per-band voicing
-///      gains on the noise picture in `trk`.
+///    * [`analysis_fft`] takes the **secondary** analysis: the first 255 ring
+///      samples through the wide window, a 256-point real FFT at exponent −7,
+///      and the magnitude-squared spectrum of its 128 bins. This is a
+///      different window from the front end's 199-tap Hamming: the encoder
+///      analyses the same audio twice, once for the amplitude envelope and
+///      once, here, for pitch.
+///    * [`pitch_voicing_frame`] then refines the pitch against that power
+///      spectrum with `total` as its correlation input, takes the band
+///      voicing decision from the eight-band spectrum, and updates the
+///      per-band voicing measures in `st` (the `S_SPEC` window) using the
+///      tracker state in `trk`.
 ///
-/// **Three stack buffers are aliased in the reference**, and all three aliases
-/// turn out to be unobservable — which is worth stating explicitly, because two
-/// of them look load-bearing.
+/// `flag` is the pitch stage's flag word: the pitch tracker may set it and
+/// [`pitch_voicing_frame`] reads it back within the same call.
 ///
-/// * The 516-byte spectral buffer is passed to [`analysis_fft`] as *both* the
-///   transform buffer and the magnitude output. The magnitudes overwrite the
-///   128 complex bins in place, which is exact because each `i32` result lands
-///   on precisely the pair it was computed from. The transform buffer is
-///   `N + 2 = 258` words and the magnitudes cover only 256, so the 129th `i32`
-///   is the Nyquist bin's two words reinterpreted rather than a magnitude.
-///   This port reconstructs that word anyway; a mutation test confirms the
-///   pitch stage reads only the 128 real magnitudes and never the 129th, while
-///   perturbing the 128th does break the comparison.
-/// * The 64-byte slot serves as both the sub-band energy accumulator and the
-///   eight-band total. The accumulator is consumed before the total is written,
-///   and the total is written in full (32 words), so separating them is exact.
-/// * The 512-byte band spectrum abuts that slot, and band 7's `i32` scratch
-///   runs 64 bytes past its end into it; the total overwrites those bytes
-///   afterwards, so nothing survives the call that the caller reads.
-///
-/// The reference's seventh and ninth arguments (the caller's `flags & 0x80` and
-/// `S+0x16b8`), and the word it fetches from `trk[0xc0]` to pass on, are pushed
-/// and read by nothing.
+/// The reference keeps the transform buffer and the power spectrum in one
+/// stack buffer, so its 129th power entry is really the transform's Nyquist
+/// pair (words 256 and 257) read as an `i32`. That value is reproduced in
+/// `energy[128]`; the pitch stage is only expected to use the 128 real
+/// magnitudes. The reference likewise overlaps `acc`, `total` and the tail of
+/// `spec`; their uses never overlap in time, so they are separate arrays here.
 ///
 /// Reference routine: `0x1030e020`.
 fn analyse_frame(
@@ -492,10 +464,8 @@ fn analyse_frame(
     subband_win: &[i16],
     wide_win: &[i16],
 ) {
-    // The reference's stack frame, in ascending address order: local_454 (the
-    // eight band exponents), local_444 (the band spectrum), local_244 (the
-    // sub-band accumulator, then the eight-band total), local_204 (the
-    // transform buffer, then the power spectrum).
+    // The eight band exponents, the eight-band spectrum, the summed spectrum
+    // and the sixteen sub-band energy accumulators.
     let mut band_exp = [0i16; 8];
     let mut spec = [0i16; 0x120];
     let mut total = [0i16; 32];
@@ -530,8 +500,8 @@ fn analyse_frame(
             8,
             0,
         );
-        // The 129th entry is the transform buffer's Nyquist pair, which the
-        // in-place magnitude pass never reaches.
+        // The 129th entry is the transform buffer's Nyquist pair, as in the
+        // reference, where the two buffers are one.
         energy[128] = ((fft_buf[257] as u16 as u32) << 16 | fft_buf[256] as u16 as u32) as i32;
 
         pitch_voicing_frame(
@@ -547,45 +517,43 @@ fn analyse_frame(
     }
 }
 
-/// The encoder's spectral analysis stage: envelope matching,
-/// band voicing, and two 40-band filter-bank taps over the new audio.
+/// The spectral stage of the front end: envelope matching, band voicing, and
+/// two 40-band filter-bank outputs over the new audio.
 ///
-/// **Envelope first.** [`spectral_envelope_frame`] constructs the
-/// minimum-phase reference spectrum from the frame's 129 power bins, compares
-/// the measured spectrum against it, and writes the linear phase plus the eight
-/// per-band match scores into the tracker at `+0x6e0`. Both of its exponent
-/// arguments come from the single spectrum exponent word at `+0x60c`: the power
-/// spectrum uses it as it stands, the complex spectrum uses it **halved** — an
-/// arithmetic 16-bit `>> 1`, then zero-extended, so a negative exponent enters
-/// the callee as a large positive one. The two eight-word vectors it reads,
-/// `amp` at `+0x636` and `lvl` at `+0x686`, are the first and the sixth vectors
-/// of the band voicing working block, and `+0x6d6` is that block's exponent.
+/// `sp` is the `S_SPEC` window of the state (offsets in [`sp`]), `cfg` the
+/// tracker block at `S_TRACKERS`, `ring` the analysis ring and `work` the
+/// caller's scratch, which on entry still holds the primary analysis's complex
+/// spectrum.
 ///
-/// **Then band voicing**, but only when `active > 0` — i.e. once per 20 ms
-/// frame, not once per half. [`frame_band_voicing`] resolves the
-/// mid-frame parameter triple, divides the upper 128 spectral bins by the lower
-/// 128 to get the high-band energy ratio, and turns that plus the four
-/// eight-band vectors into the per-band voicing metric and weights, which land
-/// back in the same tracker. `mode` is the word at `cfg + 0x180`.
+/// **Envelope first.** [`spectral_envelope_frame`] compares that complex
+/// spectrum against a minimum-phase reference built from the newest power
+/// row, and writes the linear phase and the eight per-band match scores into
+/// the tracker at `sp::TRK`. Both of its exponent arguments come from the one
+/// spectrum exponent word at `sp::EXP`: the power spectrum uses it as it
+/// stands, the complex spectrum uses it **halved** — an arithmetic 16-bit
+/// `>> 1`. Both are then zero-extended, so a negative exponent enters the
+/// callee as a large positive 32-bit value. Its `amp` and `lvl` inputs are the
+/// eight words at `sp::BANDS` and `sp::LVL`, with `sp::LVL_EXP` as the
+/// latter's exponent.
 ///
-/// **Then the filter-bank history ages and two new taps are taken.** The three
-/// 80-word output rows at `+0x72e`, `+0x7ce`, `+0x86e` shift up one place, as do
-/// their exponent pairs at `+0x90e`, `+0x912`, `+0x916`; then two consecutive
-/// 80-sample windows of the analysis ring — starting at ring word
-/// `2·(0x72 − advance)` and 40 words later — are copied into the scratch buffer
-/// and run through [`subband_filterbank`] with `n = 40` at
-/// exponent 15, writing 40 sub-band amplitudes each into the newest row and
-/// their block exponents into `+0x90e` and `+0x910`.
+/// **Then band voicing**, only when `active > 0` (the caller passes its
+/// `half`). [`frame_band_voicing`] works on copies of the `sp::BANDS` block,
+/// the eight words at `sp::MID` and the first `sp::TRK_V` words of the
+/// tracker, which are written back afterwards; its mode argument is the word
+/// at byte `+0x180` of `cfg`.
 ///
-/// So the two taps overlap by half a window and land 40 samples apart: a 10 ms
-/// hop at 8 kHz, one per half-frame.
+/// **Then the filter-bank history ages and two new outputs are taken.** The
+/// three 80-word rows at `sp::FB` (`+0x72e`, `+0x7ce`, `+0x86e`) move up one
+/// place, as do their exponent pairs at `sp::FB_EXP` (`+0x90e`, `+0x912`,
+/// `+0x916`). Then two 80-sample stretches of the ring — starting at ring
+/// word `2·(0x72 − advance)` and 40 words later, so they overlap by half —
+/// are copied into `work` and run through [`subband_filterbank`] at exponent
+/// 15. Each writes 40 sub-band amplitudes into its half of the newest row,
+/// and the two block exponents go to `+0x90e` and `+0x910`.
 ///
-/// The reference passes a sixth argument to [`frame_band_voicing`] that the callee never
-/// reads; it is not modelled.
-///
-/// Domain: `advance` is the number of new samples, `<= 0x72` so the ring index
-/// stays non-negative, and the ring must hold `2·(0x72 − advance) + 0x78` words.
-/// `work` is the caller's 258-word scratch, of which the first 80 are used.
+/// Domain: `advance <= 0x72` so the ring index is non-negative; the ring must
+/// hold `2·(0x72 − advance) + 0x78` words; `work` at least 258 words, of which
+/// the filter bank uses the first 80.
 ///
 /// Reference routine: `0x1030f710`.
 fn analyse_frame_spectrum(
@@ -641,7 +609,7 @@ fn analyse_frame_spectrum(
         ew -= 2;
     }
 
-    // Two 80-sample taps, 40 samples apart.
+    // Two 80-sample filter-bank inputs, 40 samples apart.
     let mut at = (0x72i16.wrapping_sub(advance)).wrapping_mul(2);
     let mut out_w = sp::FB;
     let mut exp_w = sp::FB_EXP;

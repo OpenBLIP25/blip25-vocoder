@@ -23,85 +23,81 @@ pub(crate) mod disposition {
     pub const ACTIVE: u16 = 0x0002;
 }
 
-/// Classify the finished 20 ms frame and hand the analysis to
-/// the packer.
+/// Classify the finished 20 ms frame and hand the analysis to the packer.
 ///
-/// `enc_frame` calls this on the **odd** half-frame only, after [`front_end`]
-/// has filled the state block for both halves, and it is where the encoder
-/// decides what kind of frame to transmit. Its `gain` is the AGC follower's
-/// per-frame value, [`level_follow_gain`] scaled by `0x1542c / 2^16`, and zero unless
-/// bit `0x2000` of `flags` is set. Four steps:
+/// [`enc_frame`] calls this on the **odd** half-frame only, after
+/// [`front_end`] has filled the state block for both halves; it is where the
+/// encoder decides what kind of frame to transmit. `gain` is the AGC
+/// follower's per-frame log-domain bias — [`level_follow_gain`] scaled by
+/// `0x1542c / 2^16` — and is zero unless bit `0x2000` of `flags` is set.
+/// Four steps:
 ///
-/// 1. **A gate and a timer.** Bit `0x800` of `flags` — the caller's request for
-///    a background-noise frame — is cleared outright when the allocation
-///    vector's mode word at `S+0x138a` is zero, i.e. **IMBE never emits one**;
-///    an IMBE frame is always class 1 or class 3.
+/// 1. **A gate and a timer.** Bit `0x800` of `flags` — the caller's request
+///    for a background-noise frame — is cleared outright when the allocation
+///    descriptor's mode word at `S+0x138a` is zero, i.e. **IMBE never emits
+///    one**; an IMBE frame is always class 1 or class 3.
 ///
-///    Then [`rearm_timer`] reloads the activity countdown at
-///    tracker `+0x40` with 1024000 if either bit of the pair at bit
-///    `cfg[1] + 2` is set in the tracker's flag word at `+0x44` — the same word
-///    the packer's per-slot activity mask comes from. The decompiler types that
-///    helper `void`, but it leaves `0x400` (fired) or `0` in `eax` and the
-///    caller uses it: it is the first bit of the returned disposition *and* the
-///    gate on step 2's second arm.
+///    Then [`rearm_timer`] reloads the activity countdown at tracker `+0x40`
+///    with 1024000 if either bit of the pair at bit `cfg[1] + 2` is set in
+///    the tracker's flag word at `+0x44` — the same word the packer's
+///    per-slot activity mask comes from. Whether it fired is the `0x400` bit
+///    of the returned disposition *and* the gate on step 2's second arm.
 ///
-///    That countdown is the very word [`band_level_floor`] latches its running
-///    minimum in, so a re-arm resets the noise floor high — and the two can
-///    never collide, because the class-2 arm is reachable only when the timer
-///    did *not* fire.
+///    That countdown is the very word [`band_level_floor`] latches its
+///    running minimum in, so a re-arm resets the noise floor high — and the
+///    two can never collide, because the class-2 arm is reachable only when
+///    the timer did *not* fire.
 ///
 /// 2. **The class**, one of three, in the order the reference tests them:
-///    * **3, signalling tone.** [`take_signalling_entry`] found
-///      a pending entry, either forced by bit `0x4000` or waiting in one of the
-///      tracker's two slots. Its two-word data pair is biased by `gain` and
-///      becomes the packer's `peaks`; the disposition gains `0x8002`.
+///    * **3, signalling tone.** [`take_signalling_entry`] found a pending
+///      entry, either forced by bit `0x4000` or waiting in one of the tone
+///      tracker's two half-frame slots. Its two-word amplitude pair is biased
+///      by `gain` and becomes the packer's `peaks`; the disposition gains
+///      `0x8002`.
 ///    * **2, background level.** Only when the timer did *not* re-arm and bit
-///      `0x800` survived step 1. [`band_level_floor`] writes the
-///      16 log-domain band levels, biased by `gain`, into the packer's
-///      `template`, and **replaces** the disposition with its own result — `2`
-///      if the minimum-statistics noise floor moved down this frame, `0` if
-///      not.
-///    * **1, speech**, otherwise. `gain` goes into the context's log-magnitude
-///      bias instead, so the AGC reaches the harmonic amplitudes rather than a
-///      parameter vector; the disposition gains `2`.
+///      `0x800` survived step 1. [`band_level_floor`] writes the 16
+///      log-domain band levels, biased by `gain`, into the packer's
+///      `template`, and **replaces** the disposition with its own result —
+///      `2` if the minimum-statistics noise floor moved down this frame, `0`
+///      if not.
+///    * **1, speech**, otherwise. `gain` becomes the context's log-magnitude
+///      bias instead, so the AGC reaches the harmonic amplitudes rather than
+///      a parameter vector; the disposition gains `2`.
 ///
 ///    So the AGC gain lands in exactly one of three places depending on what
 ///    the frame turned out to be, and never in more than one.
 ///
-/// 3. **The signalling sequence tracker** ([`tone_seq_track`], [`tone_seq_track`],
-///    always mode 1) sees the entry's tag whatever the class was, and while its
-///    countdown runs it *substitutes* a scripted symbol for it. The packer
-///    receives the substituted tag as its channel-unit word, not the reference.
+/// 3. **The signalling sequence tracker** ([`tone_seq_track`], always mode 1)
+///    sees the entry's tag whatever the class was, and while its countdown
+///    runs it *substitutes* a scripted symbol for it. The packer receives the
+///    substituted tag as its channel-unit word, not the original.
 ///
-/// 4. **The packer** ([`pack_frame`]) turns all of that into the
-///    channel frame, with `flags & 0x200` as the tone flag and `flags & 0x80`
-///    as the high-band permission. Its 0x4c-byte context is `0x1030fe40`'s
-///    block of nineteen interior pointers into the state — the sub-band history
-///    and magnitudes, the five pitch candidates and their errors, the previous
-///    frame's pitch, the three-slot spectrum matrix and its exponents, the
-///    spectral-envelope tracker, the per-slot band energies and exponents, the
-///    activity mask at `S+0x97c` and the level trackers — re-expressed here as
-///    the views the port's packer wants. Bit `0x40` of `flags` becomes the
-///    sink's enable and `p4` its last argument.
+/// 4. **The packer** ([`pack_frame`]) turns all of that into the channel
+///    frame, with `flags & 0x200` as the tone flag and `flags & 0x80` as the
+///    high-pitch permission. Its [`FrameCtx`] is a set of views into the
+///    state — the sub-band history and magnitudes, the five pitch candidates
+///    and their errors, the previous frame's pitch, the three-row spectrum
+///    matrix and its exponents, the spectral-envelope tracker, the per-slot
+///    band energies and exponents and the activity mask at `S+0x97c` — plus
+///    the log-magnitude bias from step 2.
 ///
-/// Two things this establishes that are worth writing down. `flags & 0x80`,
-/// the high-pitch permission, is **unreachable from here**: it only changes the
-/// answer when the reconstructed fundamental clears `0x6bca`, and the AMBE
-/// pitch codebook's own reconstruction is bounded below that, so no input to
+/// Two consequences worth recording. `flags & 0x80`, the high-pitch
+/// permission, is **unreachable from here**: it only changes the answer when
+/// the reconstructed fundamental clears `0x6bca`, and the AMBE pitch
+/// codebook's own reconstruction is bounded below that, so no input to
 /// [`frame_tail`] can exercise it. And `S+0xac2` — word 3 of the retained
-/// parameter block — is written from one of the two stack blocks that no path
-/// ever fills, so its value is stack residue; nothing reads it back.
+/// parameter block — is copied from a word of `blk0` that no path fills, so
+/// in the reference its value is stack residue; nothing reads it back.
 ///
-/// Returns the disposition word and the packer's two sink dispatches (see
-/// [`pack_frame`]); the reference performs the calls, which bit `0x40` of
-/// `flags` enables and which are disabled on every path the P25 wrapper takes.
+/// Returns the disposition word (see [`disposition`]). The reference can also
+/// call an optional per-slot callback from the packer when bit `0x40` of
+/// `flags` is set; nothing enables it, so this implementation omits it.
 ///
 /// **The two `0x44`-word parameter blocks are uninitialised stack in the
-/// original.** For a speech frame the slot analysis and the quantiser fill
+/// reference.** For a speech frame the slot analysis and the quantiser fill
 /// every word anything reads; for the other classes a handful of words are
-/// simply promoted into the state block unwritten. They are arguments here so
-/// the caller decides what the packer sees in them, and so a differential test
-/// can plant the same contents on both sides instead of passing by luck.
+/// promoted into the state block unwritten. They are arguments here so that
+/// the caller decides what those words hold.
 ///
 /// Domain: `st` the whole [`ENC_STATE_WORDS`]-word encoder state after a
 /// [`front_end`] pair; `bits` at least the payload; `blk0`/`blk1` at least
@@ -125,9 +121,9 @@ pub(crate) fn frame_tail(
         flags
     };
 
-    // 1b. the activity timer. Its `eax` is both a bit of the disposition and
-    // the gate below, so the condition is formed here as well as inside the
-    // call.
+    // 1b. the activity timer. Whether it fires is both a bit of the
+    // disposition and the gate below, so the condition is formed here as well
+    // as inside the call.
     let sel = get_word1(&st[S_ALLOC..]);
     let trk_flags = st[S_ACTIVE_MASK];
     let hit =
@@ -169,8 +165,8 @@ pub(crate) fn frame_tail(
     } else {
         class = 1;
         code |= disposition::ACTIVE;
-        // The reference bumps the context view's own log-magnitude bias word,
-        // which `0x1030fe40` had just set to zero.
+        // The reference adds `gain` to the context's log-magnitude bias word,
+        // which starts every frame at zero.
         level_bias = level_bias.wrapping_add(gain);
     }
 
@@ -183,18 +179,12 @@ pub(crate) fn frame_tail(
         );
     }
 
-    // 4. the packer. The context's pointer slots become value views over a
-    // snapshot of the state; the two regions the packer writes — the retained
-    // parameter block and the allocation vector — are put back afterwards, and
-    // neither overlaps anything the context points at.
-    //
-    // No snapshot is taken: the two written regions are a strict suffix of the
-    // state and every view the context hands out lives below them, so a pair of
-    // `split_at_mut`s reproduces the reference's aliasing exactly and for free.
-    // `pblk` (`S+0xabc`) and `cfg` (`S+0x138a`) overlapped in the snapshot form
-    // — `cfg` was copied back last and therefore won — and here they are simply
-    // adjacent, which is the same thing as long as the packer never reaches
-    // past `S+0x138a` through `pblk`.
+    // 4. the packer. It writes only the retained parameter block (`pblk`,
+    // `S+0xabc`) and the allocation descriptor (`cfg`, `S+0x138a`), which
+    // together are a strict suffix of the state; every view the context
+    // hands out lies below them. Two `split_at_mut`s therefore give the same
+    // aliasing the reference's raw pointers have, provided the packer never
+    // reaches past `S+0x138a` through `pblk`.
     let (snap, tail) = st[..ENC_STATE_WORDS].split_at_mut(S_PREV_PARAMS);
     let (pblk, cfg) = tail.split_at_mut(S_ALLOC - S_PREV_PARAMS);
     let ctx = FrameCtx {
@@ -233,34 +223,34 @@ pub(crate) fn frame_tail(
     code
 }
 
-/// Convert the 16 band energies to the log domain and update the
-/// running background minimum.
+/// Convert the 16 band energies to log-domain levels and update the running
+/// background minimum.
 ///
-/// `state` is addressed by byte offset: 16 band mantissas at `+0x52`, their 16
-/// exponents at `+0x72`, and an `i32` at `+0x40` holding the previously latched
-/// total.
+/// `state` is the tracker block ([`S_TRACKERS`]), addressed by byte offset:
+/// 16 band mantissas at `+0x52`, their 16 exponents at `+0x72`, and an `i32`
+/// at `+0x40` holding the previously latched total.
 ///
 /// For each band `k`:
 ///
-/// * the mantissa is aligned by `exp − 5` and biased by `0x7800 << 16`, giving
-///   the same log-domain origin the amplitude clamp of [`log_amp_clamped`]
-///   uses; the high word of that is the band's provisional level;
-/// * a per-band tilt is subtracted — a ramp starting at `-0x400` and stepping by
-///   `-0x40` per band, i.e. a fixed spectral pre-emphasis across the 16 bands;
-/// * the tilted value is floored at `0x66`, passed through [`log2_at_q`] at Q5
-///   and biased by `-0x21d`, and if that correction is negative it is added to
-///   the provisional level with 32-bit saturation. The saturation limit is taken
-///   from the **second** operand (the level), the per-call-site variation SPEC
-///   §4.1 warns about;
+/// * the mantissa is aligned by `exp − 5` and biased by `0x7800 << 16`, the
+///   top of the log-amplitude range `log_amp_clamped` clamps to; the high
+///   word of that is the band's provisional level;
+/// * a per-band tilt is subtracted — a ramp starting at `-0x400` and stepping
+///   by `-0x40` per band, i.e. a fixed spectral pre-emphasis across the 16
+///   bands;
+/// * the tilted value is floored at `0x66`, passed through [`log2_at_q`] at
+///   Q5 and biased by `-0x21d`, and if that correction is negative it is
+///   added to the provisional level with 32-bit saturation. The saturation
+///   limit is chosen by the sign of the **second** operand (the level);
 /// * the result is written to `out[k]` and summed.
 ///
 /// The total is then compared against the latched one with a hysteresis of
 /// `30·K/64` where `K` is `0x4000`, or `0x2000` once the total exceeds
 /// `0x10000` — a *smaller* margin for loud frames. Only a total that falls
-/// below the latched value by more than that margin replaces it, and only then
-/// does the function return `2`; otherwise `0`. It is therefore a
-/// minimum-statistics noise-floor tracker: it follows the level down quickly
-/// and never follows it up.
+/// below the latched value by more than that margin replaces it, and only
+/// then does the function return `2`; otherwise `0`. It is therefore a
+/// minimum-statistics noise-floor tracker: it follows the level down and
+/// never follows it up.
 ///
 /// Reference routine: `0x1031d6c0`.
 fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
@@ -314,13 +304,15 @@ fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
     0
 }
 
-/// Fetch the active signalling entry, or synthesise one from
-/// the caller's flags.
+/// Fetch the pending signalling entry, or synthesise one from the caller's
+/// flags.
 ///
-/// With bit 0x4000 set in `flags` the entry is taken straight from the state
-/// block (`state[2]` as the tag, `state[1]` duplicated into both data words)
-/// and `state[0]` is armed with 1; otherwise [`find_active_entry`] scans the
-/// two slots and `state[0]` is cleared. Returns whether an entry was produced.
+/// `state` is the tone tracker ([`S_TONE_TRK`]). With bit `0x4000` set in
+/// `flags` the entry is taken straight from the tracker's cached words —
+/// `state[2]` as the tag, `state[1]` duplicated into both amplitude words —
+/// and `state[0]` is set to 1; otherwise [`find_active_entry`] scans the two
+/// half-frame slots and `state[0]` is cleared. Returns whether an entry was
+/// produced.
 ///
 /// Reference routine: `0x103100e0`.
 fn take_signalling_entry(
@@ -345,13 +337,14 @@ fn take_signalling_entry(
     found
 }
 
-/// Select the first "active" entry in a two-slot table.
+/// Select the first half-frame slot of the tone tracker that holds a tone.
 ///
-/// The state block holds two tag words at byte offsets 10 and 12; the first
-/// whose tag != 0xff is chosen, its tag stored to `out_tag` and its two data
-/// words (at `+0xe/+0x10` for slot 0, `+0x12/+0x14` for slot 1) copied to
-/// `out_pair`. Returns whether an active entry was found (`tag != 0xff`).
-/// `out_pair` is left untouched when nothing is active.
+/// `state` is the first `0x16` bytes of the tracker. The two per-half-frame
+/// class words are at byte offsets 10 and 12; the first that is not `0xff`
+/// (speech) is chosen, stored to `out_tag`, and its amplitude pair (at
+/// `+0xe/+0x10` for slot 0, `+0x12/+0x14` for slot 1) copied to `out_pair`.
+/// Returns whether a tone was found. When neither slot holds one, `out_tag`
+/// is `0xff` and `out_pair` is left untouched.
 ///
 /// Reference routine: `0x10316ee0`.
 fn find_active_entry(state: &[u8], out_tag: &mut i16, out_pair: &mut [i16; 2]) -> bool {
@@ -369,13 +362,13 @@ fn find_active_entry(state: &[u8], out_tag: &mut i16, out_pair: &mut [i16; 2]) -
     *out_tag != 0xff
 }
 
-/// If either bit of the pair selected by `sel` is set in the
-/// flag word at state `+0x44`, re-arm the timer at state `+0x40` to 0xfa000.
+/// Reload the activity countdown `timer` (tracker `+0x40`) with `0xfa000`
+/// (1024000) if either bit of the pair selected by `sel` is set in `flags`,
+/// the tracker's flag word at `+0x44`.
 ///
-/// The decompiled `-(ushort)(cond) & 0x400` is just the compiler materialising
-/// a boolean; the mask value is irrelevant to the branch. The pair mask is
-/// `3 << (sel + 2)`, so `sel` selects a two-bit field starting at bit 2.
-/// 0xfa000 = 1024000, a countdown reload.
+/// The pair mask is `3 << (sel + 2)`, with the shift count masked to five
+/// bits as on x86. The reference routine also returns `0x400` when it fires;
+/// [`frame_tail`] forms the same condition itself instead.
 ///
 /// Reference routine: `0x1031d680`.
 fn rearm_timer(flags: i16, sel: i8, timer: &mut i32) {
@@ -385,11 +378,7 @@ fn rearm_timer(flags: i16, sel: i8, timer: &mut i32) {
     }
 }
 
-/// Read the second 16-bit field of a structure.
-///
-/// Ghidra types this `undefined2 f(int)`; it is `mov ax, [arg+2]`, so only the
-/// low half of the returned register is meaningful. Used as an accessor for a
-/// packed pair whose first word is the one the caller already has.
+/// Read word 1 of a block: for the allocation descriptor, the slot base.
 ///
 /// Reference routine: `0x1030b8d0`.
 fn get_word1(p: &[i16]) -> i16 {

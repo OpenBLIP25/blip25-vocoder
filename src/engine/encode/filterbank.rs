@@ -1,55 +1,55 @@
-//! The critically-sampled 40-band analysis filter bank.
+//! The 40-band analysis filter bank: an MDCT-style fold and DCT-IV over 80
+//! samples, run twice per half-frame by the front end.
 use crate::engine::bfp::div_norm;
 use crate::engine::fixed::{high16, norm_scan_or_zero, norm_shift_mant, shift32};
 use crate::engine::vector::{normalise_to_exp, snap};
 
-/// The encoder's critically-sampled analysis filter bank: a
-/// time-domain-aliasing fold followed by a length-`n` DCT-IV, block-floating
+/// The encoder's critically sampled analysis filter bank: a
+/// time-domain-aliasing fold followed by an `n`-point DCT-IV, block-floating
 /// throughout.
 ///
-/// `x` holds `2n` windowed input samples at block exponent `*exp`; `window`
-/// holds `2n` Q15 taps. The result is `n` sub-band amplitudes in `out`, all
-/// brought to one common block exponent, which the return value carries.
+/// `x` holds `2n` input samples at block exponent `exp` and is overwritten as
+/// working storage. `window` holds the Q15 fold taps, of which the first `n`
+/// are read. `tbl` is the 160-entry Q15 cosine table at `0x1037ff40`,
+/// `T[m] = round(32767·cos(2π(m + ½)/160))`. The `n` sub-band amplitudes are
+/// written to `out` on one common block exponent, which is returned.
 ///
-/// **Stage 1 — TDAC fold.** After renormalising the `2n` input words, pairs are
-/// folded to `n` values:
-///
-/// ```text
-/// x[i]      = (x[i]·w[i]      - x[n-1-i]·w[n-1-i]) >> 16
-/// x[n-1-i]  = (x[n+i]·w[n-1-i] + x[2n-1-i]·w[i])   >> 16      i = 0 .. n/2-1
-/// ```
-///
-/// which is the standard MDCT windowing-and-folding butterfly. The products
-/// accumulate in 64 bits and are taken `>> 17` of the doubled product, i.e.
-/// `>> 16` of the plain one.
-///
-/// **Stage 2 — DCT-IV.** For each output bin `k` the routine accumulates
+/// **Stage 1 — fold.** The `2n` input words are renormalised, then folded to
+/// `n` values:
 ///
 /// ```text
-/// acc(k) = Σ_j  s_a(k)·x[j]·T[a_k + j·(2k+1)]  +  s_d(k)·x[n-1-j]·T[a_k + 120 + j·(2k+1)]
+/// x[i]     = (x[i]·w[i]       - x[n-1-i]·w[n-1-i]) >> 16
+/// x[n-1-i] = (x[n+i]·w[n-1-i] + x[2n-1-i]·w[i])    >> 16      i = 0 .. n/2-1
 /// ```
 ///
-/// over `j = 0 .. n/2-1`, where `T` is the 160-entry Q15 table at `0x1037ff40`
-/// — `T[m] = round(32767·cos(2π(m + ½)/160))` — indexed modulo 160, the start
-/// phase is `a_k = (20 + 41k) mod 160` and the per-sample advance is `2k + 1`.
-/// The `+120` offset is the three-quarter-period lookup that supplies the
-/// second (sine) leg. The two legs' signs rotate with `k mod 4` as
-/// `(+,−), (+,+), (−,+), (−,−)`, i.e. the quadrant rotation of a complex
-/// exponential.
+/// the standard MDCT window-and-fold butterfly. The doubled products are
+/// combined in 64 bits and shifted right by 17. The `n` folded words are
+/// renormalised again.
 ///
-/// Each accumulator is normalised by the SPEC §4.4 idiom, its mantissa scaled
-/// by `1/n` (obtained once as `div_norm(0x40000000, 1, …)`, [`div_norm`]), and
-/// its own exponent recorded.
+/// **Stage 2 — DCT-IV.** For each output bin `k`,
 ///
-/// **Stage 3 — common exponent.** The largest exponent over the *non-zero*
-/// bins wins (strict `<`, so the first maximum is kept), every bin is shifted
-/// to it, and the caller receives `(exp_after_stage_2) + 1 + recip_exp +
-/// max_exp`. If every bin is zero the routine returns `-0x20` and leaves `out`
-/// untouched — the "silent band" sentinel.
+/// ```text
+/// acc(k) = 2·Σ_j  s_a(k)·x[j]·T[a_k + j·(2k+1)]  +  s_d(k)·x[n-1-j]·T[a_k + 120 + j·(2k+1)]
+/// ```
 ///
-/// Domain: `n` even and `2 ≤ n ≤ 40` (the phase increment is reduced modulo 160
-/// by a single conditional subtraction, which only covers `n ≤ 40`; the sole
-/// caller, [`analyse_frame_spectrum`], uses `n = 40` with an 80-word window).
+/// over `j = 0 .. n/2-1`, with `T` indexed modulo 160 and the start phase
+/// `a_k = (20 + 41k) mod 160`. The `+120` offset is three quarters of the
+/// table's period, which supplies the sine leg. The signs `(s_a, s_d)` rotate
+/// with `k mod 4` as `(+,−), (+,+), (−,+), (−,−)`. The sum is exact in 64
+/// bits. Each accumulator is normalised with [`norm_shift_mant`], its mantissa
+/// multiplied by `1/n` (computed once with [`div_norm`]), and its own exponent
+/// recorded.
+///
+/// **Stage 3 — common exponent.** The largest exponent among the *non-zero*
+/// bins is found (strict `<`, so the first maximum is kept), every bin is
+/// shifted to it, and the return value is the stage-1 exponent plus one, plus
+/// the exponent of `1/n`, plus that maximum. If every bin is zero the routine
+/// returns `-0x20` with `out` all zero.
+///
+/// Domain: `n == 40` and `window`/`x` of 80 words, which is the only size the
+/// codec uses; the function asserts it, because stage 2 is driven by index
+/// tables built for 40 bins ([`fb40_indices`]). The reference's loop is
+/// general for even `n <= 40`.
 ///
 /// Reference routine: `0x1031cb10`.
 pub(crate) fn subband_filterbank(
@@ -64,7 +64,7 @@ pub(crate) fn subband_filterbank(
     let halfn = (ns >> 1) as u16; // n/2 pairs in the fold and in each bin sum
     let mut e = exp as u16 as i16;
 
-    // --- stage 1: renormalise, then the TDAC fold -------------------------
+    // --- stage 1: renormalise, fold, renormalise ---------------------------
     {
         let mut sbuf = [0i16; 0x102];
         let src = snap(&mut sbuf, &x[..2 * n as usize]);
@@ -160,13 +160,14 @@ pub(crate) fn subband_filterbank(
     -0x20
 }
 
-/// Cosine-table indices for [`subband_filterbank`]'s DCT-IV at 40 bins:
-/// `[bin][tap]`, for the ascending-input taps (`desc == false`) or the
-/// descending ones.
+/// Cosine-table indices for [`subband_filterbank`]'s DCT-IV at 40 bins,
+/// `[bin][tap]`: for the ascending-input taps when `desc` is false, for the
+/// descending-input taps when it is true.
 ///
-/// The reference walks two alternating phase registers modulo 160 as it goes;
-/// this runs that same recurrence at compile time, so the table is the
-/// original's index sequence rather than a formula for it.
+/// The reference steps two alternating phase registers modulo 160, each
+/// wrapped by a single conditional subtraction. This runs the same recurrence
+/// at compile time, so the table is the reference's own index sequence rather
+/// than a closed formula for it.
 const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
     let mut t = [[0u8; 20]; 40];
     let mut inc: i16 = 0x29;
@@ -206,6 +207,8 @@ const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
     t
 }
 
+/// [`fb40_indices`] for the ascending-input taps.
 static FB40_ASC: [[u8; 20]; 40] = fb40_indices(false);
 
+/// [`fb40_indices`] for the descending-input taps.
 static FB40_DESC: [[u8; 20]; 40] = fb40_indices(true);

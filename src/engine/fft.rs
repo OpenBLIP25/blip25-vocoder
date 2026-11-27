@@ -7,20 +7,27 @@ use crate::engine::vector::cplx_block_exp;
 
 /// The complete in-place radix-2 FFT.
 ///
-/// `buf` holds `2^log2n` interleaved `(re, im)` pairs. Before every other pass
-/// the block exponent is re-measured with [`cplx_block_exp`]; a block that
-/// still has headroom (`exp > 1`) runs the plain pass,
-/// otherwise the halving pass runs and the block exponent is credited (see
-/// [`radix2_pass`]). The credit is accumulated as the 16-bit pattern
-/// `0xffff` per scaled pass — reproduced literally, because it is added into a
-/// 32-bit accumulator without sign extension — and subtracted from `exp_in` to
-/// give the returned block exponent.
+/// `buf` holds `2^log2n` interleaved `(re, im)` pairs, and the return value is
+/// the block exponent of the result given that of the input, `exp_in`.
+///
+/// Growth is controlled pass by pass. The headroom of the block is measured
+/// with [`cplx_block_exp`] at the start and again before every other pass
+/// (in between it is assumed to drop by two bits per pass). A block that
+/// still has headroom (more than 1) runs the plain pass; otherwise the
+/// halving pass runs and the block exponent is credited (see
+/// [`radix2_pass`]). The first pass scales by 1, 1/2 or 1/4 for a headroom of
+/// 2 or more, 0..=1, or negative. Each halving is accumulated as the 16-bit
+/// pattern `0xffff` — reproduced literally, because the reference adds it
+/// into a 32-bit accumulator without sign extension — and the total is
+/// subtracted from `exp_in`. The result is therefore `exp_in` plus the number
+/// of halvings only in its low 16 bits, which is the part callers use.
 ///
 /// Structure: [`bit_reverse`], then [`bfly_pairs`] for the first (twiddle-free)
-/// pass, then `log2n - 1` twiddled passes with the span doubling and the
-/// twiddle stride halving from 0x80.
+/// pass, then `log2n - 1` twiddled passes with the span doubling each time.
 ///
-/// Domain: `2 <= log2n <= 7` — the bit-reversal tables cover up to 128 points.
+/// Domain: `3 <= log2n <= 7` — the bit-reversal tables cover 8 to 128 points.
+/// (The debug assertion also admits 2, but [`bit_reverse`] has no 4-point
+/// table and would permute such a block with the 128-point one.)
 ///
 /// Reference routine: `0x1031a370`.
 pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
@@ -37,8 +44,8 @@ pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
     bfly_pairs(buf, size, acc as i16);
     acc &= 0xffff;
 
-    // `bit_reverse` only has tables for the documented sizes; beyond them the
-    // transform was never defined.
+    // `bit_reverse` only has tables up to 128 points, and the stage twiddles
+    // stop at span 64; beyond that the transform was never defined.
     debug_assert!((2..=7).contains(&log2n), "fft: log2n {log2n} out of range");
     let data = &mut buf[..2 * size as usize];
     for pass in 1..log2n {
@@ -60,14 +67,16 @@ pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
 /// In-place bit-reversal permutation for an FFT of `size`
 /// points.
 ///
-/// The swap lists are stored as *incremental* index deltas: two running
-/// pointers start at the base of the buffer, each entry advances them by its
-/// delta pair, and the two words at the resulting positions are exchanged —
-/// then both pointers step one further and a second exchange is made. Data is
-/// interleaved `(real, imag)`, which is why swaps come in adjacent pairs.
+/// The swap lists are stored as *incremental* index deltas, after a leading
+/// count: two running cursors start at the base of the buffer, each entry
+/// advances them by its delta pair, and the two words at the resulting
+/// positions are exchanged — then both cursors step one further and a second
+/// exchange is made. Data is interleaved `(real, imag)`, which is why swaps
+/// come in adjacent pairs.
 ///
-/// Sizes 8, 16, 32 and 64 select their own table; anything else falls to the
-/// 128-point table, which needs a 256-word buffer.
+/// Sizes 8, 16, 32 and 64 select their own table; anything else — including
+/// 4, for which no table exists — falls to the 128-point table, which needs a
+/// 256-word buffer.
 ///
 /// Reference routine: `0x1031a870`.
 fn bit_reverse(buf: &mut [i16], size: i16) {
@@ -93,8 +102,9 @@ fn bit_reverse(buf: &mut [i16], size: i16) {
 }
 
 /// Twiddles regrouped per FFT pass so [`radix2_pass`] reads them
-/// contiguously: the pass of span `S` (2, 4, .. 64) owns `[S-2 .. 2S-2)`, entry
-/// `k` being `tables::COS512[k * 256/S]` (cos) and `tables::COS512[128 + k * 256/S]` (sin).
+/// contiguously: the pass of span `S` (2, 4, .. 64) owns `[S-2 .. 2S-2)`,
+/// entry `k` being `tables::COS512[k * 256/S]` (cos) or
+/// `tables::COS512[128 + k * 256/S]` (sin).
 const fn stage_twiddles(sin: bool) -> [i16; 126] {
     let mut t = [0i16; 126];
     let mut span = 2usize;
@@ -137,8 +147,7 @@ static LANES2: ([i32; 4], [i32; 4]) = lane_twiddles::<4>();
 
 static LANES4: ([i32; 8], [i32; 8]) = lane_twiddles::<8>();
 
-/// One twiddled FFT pass over the whole buffer (`0x1031a710` scaled,
-/// `0x1031a580` plain).
+/// One twiddled FFT pass over the whole buffer, in its scaled or plain form.
 ///
 /// The buffer is walked in groups of `2 * span` complex points; each group's
 /// even half `e` is combined with its rotated odd half `o`:
@@ -148,9 +157,11 @@ static LANES4: ([i32; 8], [i32; 8]) = lane_twiddles::<8>();
 /// e' = e/2 + (t, u)           o' = e/2 - (t, u)
 /// ```
 ///
-/// The two stages of the reference are the same butterfly and differ only in
-/// which 16 bits of the 32-bit result they keep: `SH = 16` is the scaled stage
-/// (bits 16..31, halving the block), `SH = 15` the plain one (bits 15..30).
+/// The reference has two routines for this. They are the same butterfly and
+/// differ only in which 16 bits of the 32-bit result they keep: `SH = 16` is
+/// the scaled pass (bits 16..=31, halving the block), `SH = 15` the plain one
+/// (bits 15..=30, wrapping if the block has no headroom). Spans 2 and 4 are
+/// handed to [`radix2_lanes`].
 #[inline(always)]
 fn radix2_pass<const SH: u32>(data: &mut [i16], span: usize) {
     match span {
@@ -205,15 +216,15 @@ fn radix2_lanes<const SH: u32, const L: usize>(data: &mut [i16], cc: &[i32; L], 
     }
 }
 
-/// In-place radix-2 butterflies over pairs of complex words,
-/// with an optional downscale.
+/// The first, twiddle-free FFT pass: in-place butterflies over adjacent pairs
+/// of complex points, with an optional downscale.
 ///
 /// Each group of four words is one butterfly on the complex pair
-/// `(x[0], x[1])` / `(x[2], x[3])`: sum in place, difference into the second.
-/// `mode == 0` is unscaled and wraps at 16 bits; `mode == -2` scales by 1/4 and
-/// any other value by 1/2, both computed in 32 bits before truncation — the
-/// block-floating-point guard against growth through the FFT stages.
-/// `n` counts complex points; `ceil(n/2)` groups are processed.
+/// `(x[0], x[1])` / `(x[2], x[3])`: sum into the first, difference into the
+/// second. `mode == 0` is unscaled and wraps at 16 bits; `mode == -2` scales
+/// by 1/4 and any other value by 1/2, both computed in 32 bits before
+/// truncation — the block-floating-point guard against growth through the
+/// FFT passes. `n` counts complex points; `ceil(n/2)` groups are processed.
 ///
 /// Reference routine: `0x1031aa20`.
 fn bfly_pairs(x: &mut [i16], n: i16, mode: i16) {
@@ -227,9 +238,9 @@ fn bfly_pairs(x: &mut [i16], n: i16, mode: i16) {
         _ => 1,
     };
     for q in x[..4 * cnt as usize].chunks_exact_mut(4) {
-        // `mode == 0` is the same expression with `sh == 0`: the sum of two
-        // `i16` cannot leave the low 17 bits, so `((a + b) >> 0) as i16` is
-        // exactly `a.wrapping_add(b)`. One arm covers all three modes.
+        // The reference's unscaled arm adds in 16 bits. That is the same
+        // expression with `sh == 0`: `(a + b) as i16` is exactly
+        // `a.wrapping_add(b)`, so one arm covers all three modes.
         let (a0, a2) = (q[0] as i32, q[2] as i32);
         q[0] = ((a0 + a2) >> sh) as i16;
         q[2] = ((a0 - a2) >> sh) as i16;
@@ -242,23 +253,25 @@ fn bfly_pairs(x: &mut [i16], n: i16, mode: i16) {
 /// Forward real-input FFT of `2^log2n` samples.
 ///
 /// A real transform of length `N = 2^log2n` is computed as a complex transform
-/// of length `N/2` ([`fft`]) followed by one conjugate-symmetric
-/// merge stage ([`fft_merge_stage`], [`fft_merge_stage`], variant 0). `buf` holds the
-/// `N` real samples on entry and the `N/2 + 1` complex bins on exit, so it must
-/// be at least `N + 2` words long.
+/// of length `N/2` ([`fft`]) followed by one conjugate-symmetric merge stage
+/// ([`fft_merge_stage`], variant 0). `buf` holds the `N` real samples on entry
+/// and the complex bins, interleaved, on exit.
 ///
-/// `stage_flag` selects how the DC/Nyquist pair is handled: with `stage_flag`
-/// zero the merge writes the Nyquist bin out to `buf[N]`/`buf[N+1]` and the
-/// caller then also clears `buf[1]` (the imaginary part of DC, which is
-/// identically zero for real input).
+/// `stage_flag` selects how the DC/Nyquist pair is handled. Non-zero, the
+/// merge writes the Nyquist bin out to `buf[N]` with `buf[N+1] = 0`, giving
+/// `N/2 + 1` bins, so `buf` must be at least `N + 2` words long. Zero, the
+/// merge leaves the Nyquist value in `buf[1]` and it is then cleared here, so
+/// only bins `0..N/2` are produced and the Nyquist bin is dropped. Either way
+/// `buf[1]`, the imaginary part of DC, ends up zero.
 ///
-/// Both call results are **zero-extended from 16 bits** (`movzx eax,ax`) before
-/// use, so the running block-exponent credit that [`fft`] returns is truncated
-/// to `u16` on the way in — see SPEC §4.3, this counter is not a small signed
-/// exponent.
+/// The return value is the block exponent of the result. Both intermediate
+/// exponents are **truncated to 16 bits and zero-extended** before use, as in
+/// the reference, so it is a 16-bit pattern in an `i32` rather than a small
+/// signed exponent (see [`fft`] for why the low 16 bits are the meaningful
+/// part).
 ///
 /// Domain: `4 <= log2n <= 8` — the inner complex FFT wants `log2n - 1` in
-/// `[2, 7]`.
+/// `[3, 7]`.
 ///
 /// Reference routine: `0x1031a2f0`.
 pub(crate) fn rfft_forward(buf: &mut [i16], exp_in: i32, log2n: i16, stage_flag: i16) -> i32 {
@@ -272,14 +285,16 @@ pub(crate) fn rfft_forward(buf: &mut [i16], exp_in: i32, log2n: i16, stage_flag:
 
 /// The inverse FFT of a real, conjugate-symmetric spectrum.
 ///
-/// One un-merge stage [`fft_merge_stage`] (variant 1) folds the
-/// `2^log2n`-point half-spectrum into a `2^(log2n−1)`-point complex sequence,
-/// which [`fft`] then transforms in place. On the first call of a
-/// frame (`first == 0`) the Nyquist word `buf[1]` is cleared.
+/// One un-merge stage ([`fft_merge_stage`], variant 1) folds the half-spectrum
+/// of a `2^log2n`-point real signal into a `2^(log2n−1)`-point complex
+/// sequence, which [`fft`] then transforms in place. `first` is passed to the
+/// merge stage as its `stage_flag`: zero means the spectrum carries no
+/// separate Nyquist bin at `buf[2^log2n]`, and `buf[1]` is cleared before the
+/// merge; non-zero means that bin is present and is folded in.
 ///
 /// The exponent handed from the merge stage to the transform is **truncated to
-/// 16 bits and zero-extended** (`movzx ecx, ax`), not sign-extended; the return
-/// value is the transform's block exponent re-based by `log2n − 1`.
+/// 16 bits and zero-extended**, not sign-extended; the return value is the
+/// transform's block exponent less `log2n − 1`.
 ///
 /// Reference routine: `0x1031a330`.
 pub(crate) fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16) -> i32 {
@@ -294,18 +309,31 @@ pub(crate) fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16
 
 /// One merge stage of the real-input FFT, in place.
 ///
-/// Handles the DC/Nyquist pair specially (three variants, selected by
-/// `stage_flag` and `variant`), runs the appropriate half-sum/half-difference
-/// butterfly over the interior via [`butterfly_a`]/[`butterfly_b`], applies the
-/// twiddled conjugate-symmetric merge [`fft_butterfly_pass`] with stride
-/// `0x200 >> log2n`, and finally halves the centre bin and negates-and-halves
-/// its imaginary partner. Returns `count + 1` — the stage counter the caller
-/// threads through.
+/// This is the step that converts between an `N/2`-point complex transform
+/// and the spectrum of an `N = 2^log2n`-point real signal; `variant` 0 is the
+/// forward direction and anything else the inverse. It:
 ///
-/// `buf` must hold at least `2^log2n + 2` words. The forward and backward
-/// halves of the butterfly are provably disjoint (the forward run ends below
-/// `2^log2n / 2` and the backward run starts above it), which is why the buffer
-/// can be split for the borrow checker without changing behaviour.
+/// 1. handles the DC/Nyquist pair. With `stage_flag == 0`, `buf[0]` and
+///    `buf[1]` become their half-sum and half-difference. Otherwise the
+///    forward variant writes the half-sum to `buf[0]` and the half-difference
+///    out to `buf[N]`, clearing `buf[1]` and `buf[N+1]`, and the inverse
+///    variant combines `buf[0]` and `buf[N]`, each quartered, into `buf[0]`
+///    and `buf[1]`;
+/// 2. runs the half-sum/half-difference butterfly over the interior with
+///    [`butterfly_a`] (forward) or [`butterfly_b`] (inverse);
+/// 3. applies the twiddled conjugate-symmetric merge [`fft_butterfly_pass`]
+///    with stride `0x200 >> log2n`;
+/// 4. halves the centre bin `buf[N/2]` and negates-and-halves its imaginary
+///    partner, the negation saturating.
+///
+/// Returns `count + 1`: `count` is the running block exponent and the stage
+/// halves the data once.
+///
+/// `buf` must hold at least `N` words, or `N + 2` when the Nyquist bin at
+/// `buf[N]` is read or written. The forward and backward halves of the
+/// butterfly are disjoint (the forward run ends below `N/2` and the backward
+/// run starts above it), which is why the buffer can be split in two without
+/// changing behaviour.
 ///
 /// Reference routine: `0x1031a1b0`.
 fn fft_merge_stage(buf: &mut [i16], count: i32, log2n: i16, variant: i16, stage_flag: i16) -> i32 {
@@ -358,16 +386,20 @@ fn fft_merge_stage(buf: &mut [i16], count: i32, log2n: i16, variant: i16, stage_
 /// One complex butterfly pass over a Hermitian-symmetric
 /// spectrum.
 ///
-/// `a` walks forwards and `b` walks backwards through the same buffer, two
-/// words (one complex value) at a time, with the twiddle index advancing by
-/// `stride` per butterfly. The real part combines as `(x/2 ± rot)` and the
-/// imaginary part as `(rot ± y/2)` — note the reversed sign on `b`'s imaginary
-/// output, which is what makes this the conjugate-symmetric merge stage of a
-/// real FFT rather than a plain radix-2 butterfly.
+/// Point `a` walks forwards from word `a_off` and point `b` walks backwards
+/// from word `b_off` through the same buffer, two words (one complex value)
+/// at a time for `n` butterflies, with the twiddle index advancing by
+/// `stride` per butterfly. `b` is rotated by the twiddle and combined with
+/// half of `a`: the real parts become `a.re/2 ± rot.re`, and the imaginary
+/// parts `rot.im + a.im/2` for `a` but `rot.im - a.im/2` for `b` — note the
+/// reversed sign on `b`'s imaginary output, which is what makes this the
+/// conjugate-symmetric merge stage of a real FFT rather than a plain radix-2
+/// butterfly. Each result keeps bits 16..=31 of the 32-bit sum.
 ///
-/// Twiddles come from the 512-entry cosine table; the sine pointer is that
-/// table offset by 128 words. Indices used are `k*stride` for `k = 1..=n`, so
-/// `n * stride` must stay below 384.
+/// Twiddles come from [`tables::COS512`], the sine being read 128 entries
+/// further on. Indices used are `k*stride` for `k = 1..=n`, so `n * stride`
+/// must stay below 384. `n` is read as signed; a non-positive count does
+/// nothing.
 ///
 /// Reference routine: `0x1031a060`.
 fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, stride: i16, n: u16) {
@@ -400,21 +432,32 @@ fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, stride: i16, 
     }
 }
 
-/// Radix-2 butterfly, variant A.
+/// Half-sum/half-difference butterfly between mirrored points, forward
+/// variant.
 ///
-/// Reads a forward pair `fwd[i1], fwd[i1+1]` and a backward pair
-/// `back[i2], back[i2+1]` (i2 stepping down by 2 each iteration) and writes their
-/// half-sum/half-difference combinations back. `n <= 0` is a no-op.
+/// For each of `n` steps a forward point `(f.re, f.im)` — taken from `fwd` in
+/// ascending order — is paired with a backward point `(b.re, b.im)`, taken
+/// from `back` in descending order starting at word `back_start`. Both are
+/// overwritten:
+///
+/// ```text
+/// f.re = (b.re + f.re) / 2        f.im = (f.im - b.im) / 2
+/// b.re = (f.im + b.im) / 2        b.im = (b.re - f.re) / 2
+/// ```
+///
+/// Sums and differences are formed in 32 bits and halved with an arithmetic
+/// shift. `n` is read as signed; `n <= 0` is a no-op.
 ///
 /// Reference routine: `0x1031a140`.
 fn butterfly_a(fwd: &mut [i16], back: &mut [i16], back_start: usize, n: u16) {
     butterfly(fwd, back, back_start, n, false);
 }
 
-/// Radix-2 butterfly, variant B.
+/// Half-sum/half-difference butterfly between mirrored points, inverse
+/// variant.
 ///
-/// As [`butterfly_a`] but with a different sign pattern on the imaginary
-/// outputs (`fwd[i1+1] = (s2-s4)/2`, `back[i2+1] = (s3-s1)/2`).
+/// As [`butterfly_a`] but with the two differences taken the other way round:
+/// `f.im = (b.im - f.im) / 2` and `b.im = (f.re - b.re) / 2`.
 ///
 /// Reference routine: `0x10319ff0`.
 fn butterfly_b(fwd: &mut [i16], back: &mut [i16], back_start: usize, n: u16) {

@@ -37,7 +37,7 @@ pub(crate) const S_HOLD_PARAMS: usize = 0x470 / 2;
 /// `+0x4f8` — the **give-up** parameter block. The frame decoder falls back
 /// to it when the payload decoder raised bit 3, when three consecutive frames
 /// have failed (`history & 0xe == 0xe`), or when the caller forces a mute
-/// with flag 8; the synthesiser also saves tone-frame parameters here.
+/// with flag 8. The synthesiser saves each class-2 parameter block here.
 pub(crate) const S_GIVEUP_PARAMS: usize = 0x4f8 / 2;
 
 /// `+0x580` — the previous frame's decoded parameter block, 0x43 words,
@@ -78,7 +78,8 @@ pub(crate) const S_HISTORY: usize = 0x7ba / 2;
 /// `+0x7bc` — a counter cleared on every successfully dispositioned frame.
 pub(crate) const S_CLEARED: usize = 0x7bc / 2;
 
-/// `+0x7be` — the tracked spectral level: the noise / voiced gain.
+/// `+0x7be` — the tracked fundamental: a smoothed `w0` the synthesiser
+/// weights harmonics against.
 pub(crate) const S_LEVEL: usize = 0x7be / 2;
 
 /// `+0x7c0` — mantissa of the running level estimate the frame decoders and

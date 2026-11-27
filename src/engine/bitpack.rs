@@ -5,14 +5,12 @@ use crate::engine::fixed::write_i32;
 use crate::engine::params::triads_capped;
 use crate::engine::vector::{copy16, copy16_dir, fill16};
 
-/// Fold `n` one-bit-per-word values into a single word, MSB
-/// first.
+/// Fold `n` one-bit-per-word values into a single word, most significant first.
 ///
-/// This is the inverse of the wrapper's bit unpacking: the channel bits arrive
-/// as an array of 0/1 `i16`, and quantiser indices are reassembled from them
-/// here. The reference ORs the whole word rather than masking bit 0, so a
-/// non-boolean input contaminates the result; that is reproduced.
-/// `n` is tested as signed, so a non-positive count yields 0.
+/// Payload bits are held one per `i16`; quantiser indices are reassembled from
+/// them here. The reference ORs the whole word rather than masking bit 0, so a
+/// non-boolean input contaminates the result; that is reproduced. `n` is tested
+/// as signed, so a non-positive count yields 0.
 ///
 /// Reference routine: `0x10310250`.
 pub(crate) fn pack_bits_i16(bits: &[i16], n: i16) -> u16 {
@@ -25,13 +23,13 @@ pub(crate) fn pack_bits_i16(bits: &[i16], n: i16) -> u16 {
     acc
 }
 
-/// Unpack the low `n` bits of `word` into one bit per output
-/// element, most significant first.
+/// Unpack the low `n` bits of `word` into one bit per element of `dst`, most
+/// significant first.
 ///
-/// `dst[n-1]` receives bit 0, `dst[n-2]` bit 1 and so on. The source is
-/// shifted *arithmetically* as a 16-bit value, so asking for more than 16 bits
-/// replicates the sign. Returns the number of words written (the reference
-/// returns a pointer one past the end).
+/// `dst[n-1]` receives bit 0, `dst[n-2]` bit 1 and so on. The source is shifted
+/// *arithmetically* as a 16-bit value, so asking for more than 16 bits
+/// replicates the sign. A non-positive `n` writes nothing. Returns `n`
+/// unchanged: the number of words written when it is positive.
 ///
 /// Reference routine: `0x10310280`.
 fn unpack_bits(word: i16, dst: &mut [i16], n: i16) -> i16 {
@@ -45,12 +43,11 @@ fn unpack_bits(word: i16, dst: &mut [i16], n: i16) -> i16 {
     n
 }
 
-/// Unpack `n` bits of `word` at a moving cursor.
+/// Write an `n`-bit field at a moving cursor.
 ///
-/// A one-line wrapper over [`unpack_bits`] that keeps the write
-/// cursor in memory: the destination pointer is read from `*cursor`, `n` bits
-/// are written there most significant first, and the advanced pointer is stored
-/// back. This is how the frame packer walks a bit array field by field.
+/// The low `n` bits of `word` are written to `dst[*cursor..]`, one per word and
+/// most significant first ([`unpack_bits`]), and `*cursor` is advanced past
+/// them. This is how the frame packers lay a payload down field by field.
 ///
 /// Reference routine: `0x10310310`.
 pub(crate) fn emit_bits(cursor: &mut usize, dst: &mut [i16], n: i16, word: i16) {
@@ -59,16 +56,19 @@ pub(crate) fn emit_bits(cursor: &mut usize, dst: &mut [i16], n: i16, word: i16) 
     *cursor = at.wrapping_add(written as usize);
 }
 
-/// [`emit_bits`] over an `i16` bit array with a word cursor.
+/// [`emit_bits`] with the cursor held as an `i32` word index, the form the
+/// frame coders keep it in.
 pub(crate) fn emit_bits_i16(bits: &mut [i16], pos: &mut i32, n: i16, word: i16) {
     let mut c = *pos as usize;
     emit_bits(&mut c, bits, n, word);
     *pos = c as i32;
 }
 
-/// Read an `n`-bit field: fold `n` one-bit-per-word values
-/// into a word, most significant first, and advance the cursor past them.
-/// Only the `n` words the field occupies are touched.
+/// Read an `n`-bit field at a moving cursor.
+///
+/// The `n` one-bit words at `payload[*pos..]` are folded into a value, most
+/// significant first ([`pack_bits_i16`]), and `*pos` is advanced by `n`. Only
+/// the `n` words the field occupies are touched.
 ///
 /// Reference routine: `0x103102e0`.
 pub(crate) fn read_field(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
@@ -78,14 +78,16 @@ pub(crate) fn read_field(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
     v
 }
 
-/// Unpack `n-1` nibbles from the packed table at `0x10381428`.
+/// Read the IMBE field widths for a frame of `n` harmonics from the packed
+/// allocation table at `0x10381428`.
 ///
-/// A triangular index `((n-9)*(n+6))/2` selects a starting 16-bit word and
-/// nibble within it; the routine then streams 4-bit values low-to-high,
-/// reloading successive table words. This is a bit-allocation / quantiser
-/// table read. `table` = the `i16` at `0x10381428`; `out` receives `n-1`
-/// nibble values. Valid for `n` in the range the codec actually uses (≥ ~9,
-/// so the index and output length are non-negative).
+/// For each harmonic count from 9 up the table holds a row of `n-1` four-bit
+/// widths — the five block-mean coefficients first, then the `n-6` block
+/// coefficients — packed four to a word, low nibble first. Rows are contiguous,
+/// so the row for `n` starts at nibble `(n-9)(n+6)/2`. `out` receives the `n-1`
+/// widths; `table` must be the `i16` table at `0x10381428`.
+///
+/// Domain: `n >= 9`, so that the row index is non-negative.
 ///
 /// Reference routine: `0x10311b00`.
 pub(crate) fn unpack_nibbles(out: &mut [u16], n: i16, table: &[i16]) {
@@ -115,10 +117,19 @@ pub(crate) fn unpack_nibbles(out: &mut [u16], n: i16, table: &[i16]) {
 
 /// Fill the IMBE frame's bit-allocation descriptor.
 ///
-/// The 13-word block is laid out as
-/// `[0]=0, [1]=1, [2]=total, [3]=0, [4]=12, [5]=8, [6..13]=per-vector counts`;
-/// word 2 is filled in by summing words 4, 5 and 6..12, giving **88** — the
-/// IMBE payload size. Ghidra's `undefined4` writes are pairs of `i16`.
+/// The 13-word descriptor is
+///
+/// | word | meaning |
+/// |---|---|
+/// | 0 | codec: 0 = IMBE, 1 = AMBE |
+/// | 1 | always 1 |
+/// | 2 | total payload bits |
+/// | 3 | AMBE sub-mode (0 for IMBE) |
+/// | 4..13 | nine field widths |
+///
+/// For IMBE the widths are 12 (the most the voicing field can take), 8 (pitch),
+/// 6 (gain) and 62 (the remainder), then five zeros. Word 2 is their sum,
+/// **88**, the IMBE payload size.
 ///
 /// Reference routine: `0x1030c300`.
 #[inline(never)]
@@ -144,12 +155,12 @@ pub(crate) fn imbe_bit_alloc(t: &mut [i16; 13]) {
     }
 }
 
-/// Fill the AMBE frame's bit-allocation descriptor for `mode`.
+/// Fill the AMBE frame's bit-allocation descriptor for sub-mode `mode`.
 ///
-/// Same 13-word layout as [`imbe_bit_alloc`]. `mode` is clamped to 0..=4 and
-/// stored in word 3; it progressively strips bits off the last vectors, giving
-/// totals 49, 48, 47, 46 and 45 — mode 0 being AMBE half rate's 49 payload
-/// bits.
+/// Same 13-word layout as [`imbe_bit_alloc`], with word 0 set to 1. The field
+/// widths `b0..b8` are 5, 7, 5, 9, 7, 5, 4, 4, 3 for sub-mode 0, the 49 payload
+/// bits of AMBE half rate. `mode` is clamped to `0..=4` and stored in word 3;
+/// sub-modes 1 to 4 trim the last fields, giving totals of 48, 47, 46 and 45.
 ///
 /// Reference routine: `0x1030bc70`.
 pub(crate) fn ambe_bit_alloc(t: &mut [i16; 13], mode: i16) {
@@ -189,18 +200,19 @@ pub(crate) fn ambe_bit_alloc(t: &mut [i16; 13], mode: i16) {
     }
 }
 
-/// Install the frame's bit-allocation descriptor and the
-/// default AGC configuration.
+/// Install a stream's bit-allocation descriptor and reset the block in `agc`.
 ///
-/// Called from both `dec_init` and `enc_init`.
-/// `mode == 0` selects IMBE (four fields, 88 payload bits,
-/// [`imbe_bit_alloc`]); any other value selects AMBE half-rate
-/// with sub-mode 0 (nine fields, 49 payload bits,
-/// [`ambe_bit_alloc`]) — note the AMBE sub-mode is hard-wired to
-/// 0 here, so the reduced 48/47/46/45-bit variants are not reachable through
-/// `init`. The AGC block is written unconditionally, before the branch.
+/// Called from both `dec_init` and `enc_init`. `mode == 0` selects IMBE
+/// ([`imbe_bit_alloc`], 88 payload bits); any other value selects AMBE half
+/// rate ([`ambe_bit_alloc`], 49 bits). The AMBE sub-mode is hard-wired to 0
+/// here, so the reduced 48- to 45-bit variants are not reachable through
+/// `init`.
 ///
-/// Returns 0 always (`xor eax,eax`).
+/// `agc` is reset by [`init_agc_config`] unconditionally, before the branch.
+/// Despite the parameter's name, in the decoder it is the previous-frame
+/// parameter block.
+///
+/// Always returns 0.
 ///
 /// Reference routine: `0x1030b8e0`.
 pub(crate) fn init_bit_alloc_and_agc(mode: i16, alloc: &mut [i16; 13], agc: &mut [i16]) -> i32 {
@@ -213,13 +225,14 @@ pub(crate) fn init_bit_alloc_and_agc(mode: i16, alloc: &mut [i16; 13], agc: &mut
     0
 }
 
-/// Write the default contents of the 146-byte gain/AGC control
-/// block.
+/// Write the power-on contents of the 146-byte block that
+/// [`init_bit_alloc_and_agc`] resets.
 ///
-/// Four 32-bit fields, then 56 zero words, then `0x38003333`, two zero dwords
-/// and three zero words. `st` is the block viewed as `i16`; it must be at least
-/// 73 words long. The interesting immediates are `0x00ff0001` (a pair of byte
-/// flags plus a 16-bit limit), `0x0000000f`, `0x00004027` and `0x38003333`.
+/// Read as a parameter block it is a speech frame with no history: class 1, tag
+/// `0xff`, `L = 15`, cleared voicing, `w0 = 0x4027`, word 7 zero and 56 zero
+/// magnitudes. Words 0x40 and 0x41 are `0x3333` and `0x3800`, and the seven
+/// words after them — word 0x42 and the trackers that trail the block — are
+/// zero. `st` is the block viewed as `i16` and must be at least 73 words long.
 ///
 /// Reference routine: `0x1030bd40`.
 fn init_agc_config(st: &mut [i16]) {
@@ -234,27 +247,27 @@ fn init_agc_config(st: &mut [i16]) {
     fill16(&mut st[70..], 0, 3);
 }
 
-/// Interleave (or de-interleave) a frame's quantiser fields.
+/// Interleave or de-interleave an AMBE frame's fields, in place.
 ///
-/// The channel bits are held one per `i16`. In the transmit direction
-/// (`store != 0`) the fields are gathered from `buf` into a local frame image
-/// and written back; in the receive direction (`store == 0`) `buf` is copied
-/// into the image first and the fields are scattered out of it. The image
-/// orders the nine fields as `b1, b0, b2, b3, b4, b5, b6, b7, b8` — note `b1`
-/// leads, not `b0`.
+/// `buf` holds the frame one bit per `i16`. In *field order* the nine fields
+/// are concatenated as `b1, b0, b2, b3, b4, b5, b6, b7, b8` — note `b1` leads,
+/// not `b0` — each most significant bit first. *Channel order* is two passes
+/// over that image: first the leading 4 bits of `b1`, `b0`, `b2`, `b4` and `b5`
+/// (8 of `b3`), the leading 3 of `b6` and `b7` and the first of `b8`, in image
+/// order, 35 bits in all; then the remainders, in the order `b0, b2, b1, b4,
+/// b3, b5, b6, b7, b8`. Every field's most significant bits therefore sit at
+/// the front of the channel stream, where the transport's stronger FEC is.
 ///
-/// The permutation is two-pass and MSB-first: the leading 4 bits of `b0..b5`
-/// (8 of `b3`) and the leading 3 of `b6`, `b7` and 1 of `b8` are moved first, in
-/// field order, and only then the remainders. That places every field's most
-/// significant bits at the front of the channel stream, where the transport's
-/// stronger FEC sits.
+/// `store == 0` turns field order into channel order, the encoder's direction;
+/// `store != 0` turns channel order back into field order, the decoder's.
 ///
-/// `cfg` is the allocation vector the codec builds at `init` (`state+0x7a0`):
-/// `cfg[2]` is the total bit count and `cfg[4..13]` are `b0..b8`.
+/// `cfg` is the allocation descriptor ([`ambe_bit_alloc`]; `state+0x7a0` in
+/// the decoder): `cfg[2]` is the total bit count and `cfg[4..13]` the widths of
+/// `b0..b8`.
 ///
-/// Domain: the AMBE allocations (49, 48, 47, 46, 45 bits). The IMBE vector
-/// (`12, 8, 6, 62` with five trailing zeros) makes the fixed 35-bit first pass
-/// exceed the 88-bit payload and reads uninitialised stack.
+/// Domain: the AMBE allocations (49, 48, 47, 46, 45 bits). The IMBE descriptor
+/// (`12, 8, 6, 62` and five zeros) does not fit the fixed 35-bit first pass,
+/// and the reference reads uninitialised stack on it.
 ///
 /// Reference routine: `0x10312cb0`.
 pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
@@ -268,10 +281,8 @@ pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
     let (b4, b5, b6, b7, b8) = (cfg[8], cfg[9], cfg[10], cfg[11], cfg[12]);
 
     // The eighteen moves as `(image offset, word count)`. Pass 1 is the leading
-    // bits of every field in image order; pass 2 the remainders, in a
-    // deliberately different order. Building the schedule and running it
-    // through one loop is the same eighteen moves in the same order, and saves
-    // the eighteen inlined copies of the call setup.
+    // bits of every field in image order; pass 2 the remainders, in the
+    // reference's own, different, order.
     let off1 = b1;
     let off2 = off1.wrapping_add(b0);
     let off3 = off2.wrapping_add(b2);
@@ -318,46 +329,48 @@ pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
     }
 }
 
-/// Interleave (or de-interleave) an **IMBE** 88-bit frame
-/// between natural info-vector order and channel order.
+/// Interleave or de-interleave an **IMBE** 88-bit frame between field order
+/// and channel order, in place.
 ///
-/// Reached through the two one-line wrappers [`pack_imbe_frame`] (`store = true`, the
-/// encoder's pack) and [`imbe_frame_deinterleave`] (`store = false`, the decoder's unpack).
-/// `chan` is the channel-order bit array, one payload bit per `i16`;
-/// `hbits[k]` is the number of bits harmonic `k` was allocated (the output of
-/// [`unpack_nibbles`]); `alloc` is the frame's
-/// bit-allocation descriptor, of which word 2 (the payload total, 88), word 5
-/// (8) and word 6 (6) are used.
+/// Reached through two wrappers, [`pack_imbe_frame`] (`store = true`) and
+/// [`imbe_frame_deinterleave`] (`store = false`). `chan` is the frame, one bit
+/// per `i16`; `nharm` is the harmonic count `L`; `hbits[k]` is the width of the
+/// `k`-th variable-width coefficient field (the output of [`unpack_nibbles`]);
+/// `alloc` is the frame's bit-allocation descriptor, of which word 2 (the
+/// payload total, 88), word 5 (the pitch width, 8) and word 6 (the gain width,
+/// 6) are used.
 ///
-/// The routine works through a 192-word stack scratch holding the frame in
-/// natural order. Unpacking snapshots `chan` into it first; packing writes it
-/// back at the end. The channel image is then laid out as
+/// Field order is: pitch, the voicing field of `t = triads_capped(nharm)` bits
+/// ([`triads_capped`]), the coefficient fields back to back, the gain, and one
+/// final bit. A 192-word scratch holds the frame in that order. With `store`
+/// false the frame arrives in field order: it is snapshotted into the scratch
+/// and every channel word is read from its scratch source. With `store` true
+/// the frame arrives in channel order: every channel word is written to its
+/// scratch position, and the scratch is copied back at the end. The
+/// correspondence is
 ///
-/// | channel words | source |
+/// | channel words | field-order (scratch) words |
 /// |---|---|
-/// | `0 ..6` | scratch `0..6` |
-/// | `6 ..9` | scratch `81..84` |
-/// | `9 ..48` | harmonic bit planes, MSB first |
-/// | `48 ..48+t` | scratch `8..8+t` |
-/// | `48+t..50+t` | scratch `84..86` |
-/// | `50+t..84` | more harmonic bit planes |
-/// | `84 ..85` | scratch `86` |
-/// | `85 ..87` | scratch `6..8` |
-/// | `87 ..88` | scratch `87` |
+/// | `0 ..6` | `0..6`, the top six pitch bits |
+/// | `6 ..9` | `81..84`, the top three gain bits |
+/// | `9 ..48` | coefficient bit planes, most significant first |
+/// | `48 ..48+t` | `8..8+t`, the voicing field |
+/// | `48+t..50+t` | `84..86`, the next two gain bits |
+/// | `50+t..84` | the remaining coefficient bit planes |
+/// | `84 ..85` | `86`, the last gain bit |
+/// | `85 ..87` | `6..8`, the low two pitch bits |
+/// | `87 ..88` | `87`, the final bit |
 ///
-/// where `t = triads_capped(nharm)` ([`triads_capped`]). The harmonic planes are
-/// emitted by [`interleave_walk`], which sweeps a threshold
-/// `off` down from the largest allocation: on each pass it visits harmonics
-/// `0 ..nharm-1` and emits the bit at position `hbits[k] - off` of harmonic
-/// `k`'s field whenever that is non-negative. The two walks share one cursor
-/// set, so the second resumes exactly where the first stopped — which is how
-/// the most significant harmonic bits end up before the gain/PRBA words and the
-/// rest after them.
+/// The bit planes are produced by [`interleave_walk`], which sweeps a threshold
+/// `off` down from the largest allocation: each sweep visits fields
+/// `0..nharm-1` and takes the bit at offset `hbits[k] - off` into field `k`
+/// whenever that is non-negative, so bits of equal weight travel together. The
+/// two walks share one set of cursors, so the second resumes exactly where the
+/// first stopped.
 ///
-/// **This is IMBE-only.** The fixed `0x30`-word first-walk boundary and the
-/// `total - 4` second only balance for an 88-bit payload; applied to the 49-bit
-/// AMBE vector the layout runs past the end of the frame, exactly as SPEC §3.1
-/// records for the mirror-image AMBE-only packer.
+/// **This is IMBE-only.** The fixed 48-word boundary of the first walk and the
+/// `total - 4` of the second only balance for an 88-bit payload; on a 49-bit
+/// AMBE descriptor the layout runs past the end of the frame.
 ///
 /// Reference routine: `0x10312fe0`.
 fn interleave_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16], store: bool) {
@@ -371,7 +384,7 @@ fn interleave_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i
     }
 
     let mut o = copy_seg(chan, 0, &mut scratch, 0, 6, store);
-    let tail = (total.wrapping_sub(f6).wrapping_sub(1)) as i32; // scratch word of the b2 field
+    let tail = (total.wrapping_sub(f6).wrapping_sub(1)) as i32; // first scratch word of the gain field
     o = copy_seg(chan, o, &mut scratch, tail, 3, store);
 
     // The threshold sweep starts at the largest per-harmonic allocation.
@@ -448,18 +461,21 @@ fn interleave_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i
     }
 }
 
-/// One pass of the bit de/interleaver.
+/// One run of the bit-plane walk that [`interleave_imbe_frame`] performs twice.
 ///
-/// Walks a table of signed steps, advancing a cursor through `data` by each
-/// step; whenever `steps[k] - off` is non-negative that position is exchanged
-/// with the next word of `out` (read when `store` is false, written when it is
-/// true). After `limit` steps the walk restarts from `base` with `off`
-/// decremented, which is what sweeps the diagonal of the interleaving matrix.
-/// Runs until the `out` cursor reaches `out_end`.
+/// `steps[k]` is the width of field `k`; the fields lie back to back in `data`
+/// from `base_pos`. A sweep visits the `limit` fields in turn, and for each one
+/// whose `steps[k] - off` is non-negative, the bit at that offset into the
+/// field is exchanged with the next word of `out`: read from `data` when
+/// `store` is false, written to it when true. After `limit` fields the sweep
+/// restarts at `base_pos` with `off` one lower, so successive sweeps take
+/// successively less significant bits. The run ends when `*out_pos` reaches
+/// `out_end`.
 ///
-/// The reference passes the three cursors by pointer and updates them in place;
-/// they are `&mut` here, and word indices replace the raw addresses.
-/// The returned value is the updated `off`.
+/// The reference passes the cursors by pointer and updates them in place:
+/// `out_pos`, `data_pos`, `step_pos` and `count` (the 1-based position within
+/// the sweep) persist across calls, so a later call resumes mid-sweep. They are
+/// word indices here. Returns the updated `off`.
 ///
 /// Reference routine: `0x103131f0`.
 fn interleave_walk(
@@ -520,26 +536,22 @@ fn copy_seg(chan: &mut [i16], o: i32, scratch: &mut [i16], s: i32, n: i16, store
     }
 }
 
-/// The encoder's IMBE frame packer.
+/// [`interleave_imbe_frame`] with `store = true`: channel order in, field order
+/// out.
 ///
-/// A one-line wrapper that calls [`interleave_imbe_frame`] with
-/// its store flag set, i.e. natural info-vector order in, channel order out.
-/// The matching de-interleaver is [`imbe_frame_deinterleave`].
+/// Note the name: this is the direction the IMBE *decoder* applies to a
+/// received frame. The opposite direction is [`imbe_frame_deinterleave`].
 ///
 /// Reference routine: `0x10312fa0`.
 pub(crate) fn pack_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
     interleave_imbe_frame(chan, nharm, hbits, alloc, true);
 }
 
-/// De-interleave an 88-bit IMBE channel frame into parameter
-/// order.
+/// [`interleave_imbe_frame`] with `store = false`: field order in, channel
+/// order out.
 ///
-/// A three-instruction wrapper: `interleave_imbe_frame(chan, nharm, hbits,
-/// alloc, store = false)` ([`interleave_imbe_frame`]). The `store` flag is the
-/// direction switch inside [`copy16_dir`]; hard-wiring it to `false`
-/// makes this the **unpack** direction — the frame image is read into the
-/// routine's scratch and the parameter fields are written back out over `chan`.
-/// The encoder's packing side calls [`interleave_imbe_frame`] directly with `store = true`.
+/// Note the name: this is the direction the IMBE *encoder* applies to a
+/// finished frame. The opposite direction is [`pack_imbe_frame`].
 ///
 /// Reference routine: `0x10312fc0`.
 pub(crate) fn imbe_frame_deinterleave(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {

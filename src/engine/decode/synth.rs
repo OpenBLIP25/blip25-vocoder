@@ -17,71 +17,62 @@ use crate::engine::fixed::{mul_q15, read_i32, write_i32};
 use crate::engine::params::{copy_params_reset_phase, TAG_WORDS};
 use crate::engine::vector::{fill16, round_block_i32};
 
-/// Synthesise one 10 ms half-frame of PCM from a decoded
-/// parameter block.
+/// Synthesise one half-frame of PCM from a decoded parameter block.
 ///
 /// This is the decoder's inner sequencer: it conditions the parameter block,
-/// builds the two harmonic banks, filters and rescales the result. In order:
+/// runs the unvoiced and voiced synthesisers into one accumulator, then
+/// filters and rescales the result. In order:
 ///
-/// 1. **Conditioning** (skipped entirely when the bypass bit `state[0x7ba].0`
-///    is set — the "parameters were already conditioned" path used when a
-///    frame is repeated):
-///    * mode 1 writes the spectral slope of the harmonic vector into the
-///      voiced state's phase-residual window ([`spectral_slope`],
-///      [`spectral_slope`]); every other mode zeroes those 0x38 words. The slope
-///      shares storage with the residual, so a mode-1 frame deliberately
-///      re-seeds it;
-///    * [`expand_log_mags`] turns the coded log magnitudes into
-///      linear amplitudes with a common block exponent in word `0x42`;
-///    * mode 1 additionally runs [`shape_spectrum_by_voicing`],
-///      which folds the voicing decision into the amplitudes and updates the
-///      shaper's leaky level at `state[0x7c0]`;
-///    * mode 2 (a signalling tone) snapshots the block into the tone slot at
-///      byte `0x4f8`.
-/// 2. **Voicing tags.** Each block's word-`0x40` pointer is aimed at a 0x38-word
-///    stack vector and [`voicing_setup`] fills it — once for the
-///    current block, once for the previous. Those vectors are locals here.
+/// 1. **Conditioning**, skipped entirely when bit 0 of [`S_HISTORY`] is set
+///    (the frame was not decoded, so the block is a repeat that has already
+///    been through this step):
+///    * frame class 1 writes the spectral slope of the log magnitudes into
+///      the voiced state's phase-residual window at [`S_SLOPE`]
+///      ([`spectral_slope`]); every other class zeroes those 0x38 words;
+///    * [`expand_log_mags`] turns the coded log magnitudes into linear
+///      amplitudes with a common block exponent in word `0x42`;
+///    * class 1 additionally runs [`shape_spectrum_by_voicing`], which
+///      enhances the amplitudes and updates the running level estimate at
+///      [`S_SHAPE_MANT`] / [`S_SHAPE_EXP`];
+///    * a class-2 block is saved into [`S_GIVEUP_PARAMS`].
+/// 2. **Voicing tags.** [`voicing_setup`] expands the block's voicing into a
+///    0x38-word per-harmonic tag vector, a local here.
 /// 3. **Parameter fixups**, three mutually exclusive cases:
 ///    * `params[1] == 0xff` is ordinary speech: on `half == 0` the tracked
-///      level is advanced by [`smooth_level_if_voiced`], then
-///      [`weight_harmonics_by_freq_sq`] applies the `f²` tilt
-///      and [`refine_mags`] renormalises the vector;
-///    * otherwise word 1 is a signalling code. With `state[0x7a0] == 1` the
-///      previous block is treated as a pitch message
-///      ([`retune_from_pitch_msg`]); otherwise the block is
-///      forced to a pure tone ([`tone_frame_fixup`]).
+///      fundamental at [`S_LEVEL`] is advanced by [`smooth_level_if_voiced`],
+///      then [`weight_harmonics_by_freq_sq`] rolls off the harmonics below it
+///      and [`refine_mags`] attenuates the top of the band and renormalises
+///      the vector;
+///    * otherwise word 1 is a tone code. When word 0 of the bit-allocation
+///      descriptor ([`S_ALLOC`]) is 1, the hold block at [`S_HOLD_PARAMS`] is
+///      treated as a pitch message ([`retune_from_pitch_msg`]); otherwise the
+///      block is forced to a pure tone ([`tone_frame_fixup`]).
 /// 4. **Synthesis** into an `n`-sample Q31 accumulator: the unvoiced bands via
-///    [`synthesise_noise_subframe`], then the voiced harmonics
-///    cross-faded in by [`synthesise_voiced_subframe`]. Both are
-///    driven by the same tracked level.
-/// 5. **Output**: the DC blocker / resonator cascade [`resonator3`]
-///    (`0x1030fca0`) runs *in place* over the accumulator, and
-///    [`round_block_i32`] rounds Q31 exponent `0x11` down to
-///    `i16` exponent `0xf` — the fixed 1/16384 conversion of SPEC §7.2.
-/// 6. The current block is promoted to "previous frame"
-///    ([`copy_params_reset_phase`]) after its own tag pointer is
-///    cleared.
+///    [`synthesise_noise_subframe`], then the voiced harmonics cross-faded in
+///    by [`synthesise_voiced_subframe`]. Both are given the tracked
+///    fundamental.
+/// 5. **Output**: the high-pass cascade [`resonator3`] runs over the
+///    accumulator with its state at [`S_RESON`], and [`round_block_i32`]
+///    rounds Q31 at exponent `0x11` down to `i16` at exponent `0xf`.
+/// 6. The block becomes the hold block ([`copy_params_reset_phase`] into
+///    [`S_HOLD_PARAMS`]), which the next call treats as the previous frame.
 ///
-/// **The previous block's voicing tags are dead.** The second `voicing_setup`
-/// in step 2 fills a stack vector that nothing in this call — or anywhere
-/// downstream of it — ever reads: the voiced synthesiser takes the *current*
-/// block's tags, and the vector's storage dies with the frame. Deleting the
-/// call is bit-exactly indistinguishable (confirmed by mutation). It is kept
-/// here because the reference does it.
+/// **Tag pointers.** The reference keeps a pointer to the tag vector in words
+/// `0x40/0x41` of each block and reaches the tags through it; here the vector
+/// is passed explicitly and those words are not used, except that the current
+/// block's pair is zeroed before the copy in step 6, as the reference does.
+/// The reference also expands the hold block's voicing into a second vector
+/// that nothing reads; that call is omitted. It does, however, leave that
+/// vector's stale address in the hold block's pair (`+0x4f0/+0x4f2`), so those
+/// two words must be excluded when the state is compared with the
+/// reference's.
 ///
-/// **The previous block's tag pointer is left dangling.** Step 2 stores a stack
-/// address into `state[0x4f0/0x4f2]` and nothing ever clears it, so after the
-/// call those two words hold a pointer into a dead frame. Only the *current*
-/// block's pair is zeroed. The port cannot reproduce a stack address and
-/// therefore leaves those two words untouched; they are the one part of the
-/// state block a differential test must exclude.
+/// `out` receives `n` PCM samples. `params` is the 0x44-word parameter block;
+/// `half` is 0 for the first half-frame of a frame. `hilbert`, `cos_tbl` and
+/// `sqrt_tbl` are the slope-filter taps, the shared cosine table and the noise
+/// window table.
 ///
-/// `out` receives `n` PCM samples. `state` must be at least
-/// [`DEC_STATE_WORDS`] long; `params` is the 0x44-word block.
-///
-/// Domain: `1 <= n <= 84` — the reference's accumulator is a 336-byte stack
-/// buffer, and a longer half-frame overruns it. SPEC §6 clamps the request to
-/// `[76, 84]`.
+/// Domain: `1 <= n <= 84` — the accumulator holds 84 samples.
 ///
 /// Reference routine: `0x1030c520`.
 pub(crate) fn dec_synth_subframe(
@@ -128,13 +119,10 @@ pub(crate) fn dec_synth_subframe(
         }
     }
 
-    // Each block's word 0x40/0x41 is aimed at one of these; the pointer itself
-    // is not modelled (see the note above).
     let mut tags = [0i16; TAG_WORDS];
     voicing_setup(params, &mut tags);
-    // The reference also runs `voicing_setup` over the *previous* block into a
-    // second stack vector. Nothing — here or downstream — ever reads it (see
-    // the note above), so the call and its 0x38-word buffer are dropped.
+    // The reference also expands the hold block's voicing here; nothing reads
+    // the result, so that call is omitted.
 
     if params[1] == 0xff {
         if half == 0 {
@@ -151,8 +139,7 @@ pub(crate) fn dec_synth_subframe(
         tone_frame_fixup(params, cos_tbl);
     }
 
-    // The reference clears `2·n` words of a 336-byte stack buffer; a fresh
-    // zeroed array is the same thing.
+    // The accumulator starts at zero.
     let mut acc = [0i32; 84];
     let level = state[S_LEVEL];
 
@@ -180,8 +167,8 @@ pub(crate) fn dec_synth_subframe(
         );
     }
 
-    // `resonator3` is called with `dst == src`; it consumes `src[i]` before
-    // writing `dst[i]`, so a snapshot is equivalent.
+    // The reference filters in place; `resonator3` consumes `src[i]` before
+    // writing `dst[i]`, so filtering from a snapshot is equivalent.
     let mut reson = [0i32; 6];
     for (k, r) in reson.iter_mut().enumerate() {
         *r = read_i32(state, S_RESON + 2 * k);
@@ -199,6 +186,21 @@ pub(crate) fn dec_synth_subframe(
     copy_params_reset_phase(&mut state[S_HOLD_PARAMS..], params);
 }
 
+/// The output high-pass: a DC blocker followed by a second-order section,
+/// over `n` Q31 samples.
+///
+/// The first stage is `y1 = x - x' + 0x78ab·y1'` (a zero at DC, a pole at
+/// about 0.943); the second adds a double zero at DC and the pole pair
+/// `2·0x7c20·z⁻¹ − 0x78af·z⁻²` (Q15 coefficients, applied with [`mul_q15`]).
+/// Both stages accumulate in 64 bits. Each stage's stored output saturates to
+/// 32 bits, but the second stage continues from the first stage's
+/// *unsaturated* sum.
+///
+/// `state` is six words: `[0]` the previous input, `[1]` and `[2]` the
+/// previous first-stage output, `[4]` the one before it, `[3]` and `[5]` the
+/// last two outputs.
+///
+/// Reference routine: `0x1030fca0`.
 fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
     if n <= 0 {
         return;
@@ -206,8 +208,7 @@ fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
     for i in 0..n as usize {
         let x = src[i];
 
-        // The compiler inlines a 64-bit accumulator with two saturating
-        // stores; reproduced here with i64 directly.
+        // A 64-bit accumulator with two saturating stores.
         let acc1 = (mul_q15(state[1], 0x78ab) as i64) - (state[0] as i64) + (x as i64);
         let sat1 = acc1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 

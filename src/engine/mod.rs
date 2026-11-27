@@ -25,6 +25,17 @@
 //! e.encode(&pcm, &mut bits);      // one frame of encoder delay
 //! ```
 //!
+//! # Layout
+//!
+//! Shared kernels sit beside this file: [`fixed`] (scalar fixed-point
+//! primitives), [`bfp`] (block-floating-point arithmetic), [`math`] (log,
+//! exponential, arctangent, cosine), [`vector`], [`fft`], [`bitpack`] (payload
+//! fields, bit allocation, interleaving), [`params`] (the frame parameter
+//! block both directions agree on), [`quant`] and [`amplitudes`] (the
+//! quantisers, each of which runs in either direction), and [`tables`].
+//! [`decode`] and [`encode`] hold the two pipelines, each with a `state`
+//! module naming the offsets into its state block.
+//!
 //! # `no_std` and the standalone build
 //!
 //! Nothing here touches `std`, and `conformance/no-std-guard` compiles this
@@ -71,7 +82,7 @@ use encode::{enc_frame, enc_init};
 /// Binary-point position of the log-magnitudes [`SpectrumProbe`] reports.
 pub use encode::slot::LOG_MAG_Q_SHIFT;
 
-/// Words of decoder state (`0x800` bytes). The highest field the closure
+/// Words of decoder state (`0x800` bytes). The highest field the decoder
 /// touches is the signalling tracker at `+0x7c4..+0x7e8`.
 const DEC_STATE_WORDS: usize = 0x400;
 
