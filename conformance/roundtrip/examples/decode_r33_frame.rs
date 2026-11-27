@@ -3,22 +3,14 @@
 //! equivalent no-FEC (7-byte, natural / AMBE_d order) serialization. Useful
 //! for inspecting a real capture frame by frame.
 //!
-//! Run: cargo run --release --example decode_r33_frame -- cea8 fe83 acc4 5820 0a
+//! ```sh
+//! cargo run --release -p blip25-conformance-roundtrip \
+//!     --example decode_r33_frame -- cea8 fe83 acc4 5820 0a
+//! ```
 
+use blip25_conformance_roundtrip::dibits;
 use blip25_vocoder::halfrate::dequantize::{decode_to_params, Decoded, DecoderState};
-use blip25_vocoder::halfrate::frame::{
-    decode_frame, pack_natural, unpack_natural, DIBITS_PER_FRAME, INFO_WIDTHS,
-};
-
-fn bytes_to_dibits(bytes: &[u8]) -> [u8; DIBITS_PER_FRAME] {
-    let mut out = [0u8; DIBITS_PER_FRAME];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = (bytes[(2 * i) / 8] >> (7 - ((2 * i) % 8))) & 1;
-        let lo = (bytes[(2 * i + 1) / 8] >> (7 - ((2 * i + 1) % 8))) & 1;
-        *slot = (hi << 1) | lo;
-    }
-    out
-}
+use blip25_vocoder::halfrate::frame::{decode_frame, pack_natural, unpack_natural, INFO_WIDTHS};
 
 fn main() {
     // Collect all hex on argv, strip spaces, parse to bytes.
@@ -34,8 +26,7 @@ fn main() {
         .collect();
     println!("r33 input (9 bytes): {bytes:02x?}");
 
-    let dibits = bytes_to_dibits(&bytes);
-    let frame = decode_frame(&dibits);
+    let frame = decode_frame(&dibits::unpack(&bytes));
     println!("Golay/Hamming errors: {:?}", frame.errors);
     println!(
         "49 info bits  û₀..û₃ = [{:#05x}, {:#05x}, {:#05x}, {:#05x}]  (widths {:?})",

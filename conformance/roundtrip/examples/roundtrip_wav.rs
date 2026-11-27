@@ -4,20 +4,14 @@
 //! Usage:
 //!   roundtrip_wav <in.pcm> <out.wav>
 //!
-//! This is the end-to-end ear check: whatever the field-match scoreboards say,
-//! this is what the codec actually sounds like. Set `BLIP25_NO_ENHANCEMENT`
-//! to bypass the outbound conditioning chain and hear the bare codec.
-//!
-//! Field-match percentages and perceptual quality are **not** the same axis:
-//! driving a field's agreement up can cost audible quality. This tool is how a
-//! change is checked on the second axis, and no bit-level score substitutes for
-//! it.
+//! Field-match percentages do not measure perceptual quality, and raising a
+//! field's agreement can cost audible quality. This tool is how a change is
+//! checked by ear. Set `BLIP25_NO_ENHANCEMENT` to bypass the output
+//! conditioning chain and hear the bare codec.
 
-use blip25_vocoder::vocoder::{Rate, Vocoder};
+use blip25_conformance_roundtrip::io::{read_pcm, write_wav};
+use blip25_vocoder::vocoder::{Rate, Vocoder, FRAME_SAMPLES};
 use std::env;
-use std::fs;
-
-const FRAME_SAMPLES: usize = 160;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = env::args().collect();
@@ -25,12 +19,7 @@ fn main() -> anyhow::Result<()> {
         eprintln!("usage: roundtrip_wav <in.pcm> <out.wav>");
         std::process::exit(2);
     }
-    let raw = fs::read(&args[1])?;
-    anyhow::ensure!(raw.len() % 2 == 0, "input not 16-bit aligned");
-    let pcm: Vec<i16> = raw
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    let pcm = read_pcm(&args[1])?;
     let n_frames = pcm.len() / FRAME_SAMPLES;
 
     let mut enc = Vocoder::new(Rate::HalfRate3600x2450);
@@ -48,17 +37,7 @@ fn main() -> anyhow::Result<()> {
         out.extend_from_slice(&dec.decode_bits(&bits)?);
     }
 
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 8000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut w = hound::WavWriter::create(&args[2], spec)?;
-    for s in &out {
-        w.write_sample(*s)?;
-    }
-    w.finalize()?;
+    write_wav(&args[2], &out)?;
 
     let rms =
         |v: &[i16]| (v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / v.len() as f64).sqrt();

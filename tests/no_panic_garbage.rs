@@ -8,79 +8,13 @@
 //! No env vars, no wall-clock, no reference: fully deterministic. Iteration
 //! counts are sized so the whole file stays under ~20 s in the dev profile.
 
+mod common;
+
 use blip25_vocoder::vocoder::{LiveDecoder, LiveEncoder, Rate, Transcoder, Vocoder};
 use blip25_vocoder::{fec, fullrate, halfrate, rate_conversion};
-
-const ALL_RATES: [Rate; 4] = [
-    Rate::FullRate7200x4400,
-    Rate::FullRate4400x4400,
-    Rate::HalfRate3600x2450,
-    Rate::HalfRate2450x2450,
-];
+use common::{pack_dibits, Lcg, RATES as ALL_RATES};
 
 const FEC_RATES: [Rate; 2] = [Rate::FullRate7200x4400, Rate::HalfRate3600x2450];
-
-// ---------------------------------------------------------------------------
-// Seeded LCG (PCG-style multiplier; state-only, no external deps).
-// ---------------------------------------------------------------------------
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn new(seed: u64) -> Self {
-        Lcg(seed)
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        // xorshift the state for output so low bits aren't weak
-        let x = self.0;
-        (x ^ (x >> 31)).wrapping_mul(0x9E3779B97F4A7C15)
-    }
-    fn next_u8(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    fn next_u16(&mut self) -> u16 {
-        (self.next_u64() >> 48) as u16
-    }
-    fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
-    }
-    fn next_i16(&mut self) -> i16 {
-        self.next_u16() as i16
-    }
-    /// Full-range i8 INCLUDING i8::MIN (-128) — the classic negation-overflow
-    /// hazard for soft-decision code.
-    fn next_i8(&mut self) -> i8 {
-        self.next_u8() as i8
-    }
-    fn bytes(&mut self, n: usize) -> Vec<u8> {
-        (0..n).map(|_| self.next_u8()).collect()
-    }
-    fn i8s(&mut self, n: usize) -> Vec<i8> {
-        (0..n).map(|_| self.next_i8()).collect()
-    }
-    fn dibits<const N: usize>(&mut self) -> [u8; N] {
-        let mut out = [0u8; N];
-        for d in out.iter_mut() {
-            *d = self.next_u8() & 0x03;
-        }
-        out
-    }
-}
-
-/// Pack 36 dibits into the 9-byte AMBE+2 r33 wire frame (MSB-first).
-fn pack_dibits36(dibits: &[u8; 36]) -> [u8; 9] {
-    let mut out = [0u8; 9];
-    for (i, &d) in dibits.iter().enumerate() {
-        let (hi, lo) = ((d >> 1) & 1, d & 1);
-        out[(2 * i) / 8] |= hi << (7 - ((2 * i) % 8));
-        out[(2 * i + 1) / 8] |= lo << (7 - ((2 * i + 1) % 8));
-    }
-    out
-}
 
 /// A random but field-width-valid AMBE+2 `b` vector, derived by wire-decoding
 /// random FEC bytes (whatever survives Golay correction is by construction
@@ -97,7 +31,7 @@ fn random_valid_b(lcg: &mut Lcg) -> [u16; 9] {
 #[test]
 fn decode_hard_garbage_all_rates() {
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
-        let mut lcg = Lcg::new(0x00DE_C0DE_0001 + ri as u64);
+        let mut lcg = Lcg(0x00DE_C0DE_0001 + ri as u64);
         let mut rx = Vocoder::new(rate);
         let n = rate.fec_frame_bytes();
 
@@ -131,14 +65,14 @@ fn decode_hard_erasure_range_and_tone_ids() {
     // b0 sweep 0..=127 (7-bit pitch field): covers the valid pitch range,
     // the erasure range [120,123], and the reserved tail — through both
     // AMBE+2 wire formats, one stateful decoder each.
-    let mut lcg = Lcg::new(0xE7A5_0002);
+    let mut lcg = Lcg(0xE7A5_0002);
     let mut rx33 = Vocoder::new(Rate::HalfRate3600x2450);
     let mut rx_nofec = Vocoder::new(Rate::HalfRate2450x2450);
     for b0 in 0u16..=127 {
         let mut b = random_valid_b(&mut lcg);
         b[0] = b0;
         let info = halfrate::priority::prioritize(&b);
-        let f33 = pack_dibits36(&halfrate::frame::encode_frame(&info));
+        let f33 = pack_dibits(&halfrate::frame::encode_frame(&info));
         let f_nofec = halfrate::frame::pack_natural(&info);
         let p33 = rx33.decode_bits(&f33).expect("FEC decode");
         let p_nofec = rx_nofec.decode_bits(&f_nofec).expect("no-FEC decode");
@@ -153,7 +87,7 @@ fn decode_hard_erasure_range_and_tone_ids() {
         let amp = amps[(id as usize) % amps.len()];
         let info = halfrate::dequantize::encode_tone_frame_info(id as u8, amp);
         let dibits = halfrate::frame::encode_frame(&info);
-        let frame = pack_dibits36(&dibits);
+        let frame = pack_dibits(&dibits);
         let pcm = rx33.decode_bits(&frame).expect("tone-frame decode");
         assert_eq!(pcm.len(), 160, "tone id={id} amp={amp}");
     }
@@ -167,7 +101,7 @@ fn decode_hard_erasure_range_and_tone_ids() {
 fn decode_soft_garbage() {
     for (ri, &rate) in FEC_RATES.iter().enumerate() {
         let n = rate.soft_frame_bits().expect("FEC rate has soft bits");
-        let mut lcg = Lcg::new(0x50F7_0003 + ri as u64);
+        let mut lcg = Lcg(0x50F7_0003 + ri as u64);
         let mut rx = Vocoder::new(rate);
 
         // Extremes: saturated both ways, all-zero (pure erasure), i8::MIN
@@ -213,7 +147,7 @@ fn decode_soft_garbage() {
 #[test]
 fn streaming_iterators_garbage() {
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
-        let mut lcg = Lcg::new(0x57ea_0004 + ri as u64);
+        let mut lcg = Lcg(0x57ea_0004 + ri as u64);
         let n = rate.fec_frame_bytes();
 
         // decode_stream over random bytes with a trailing partial frame.
@@ -261,7 +195,7 @@ fn streaming_iterators_garbage() {
 fn live_streams_odd_chunks() {
     // LiveDecoder: random bytes pushed in odd-sized chunks, all rates.
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
-        let mut lcg = Lcg::new(0x11FE_0005 + ri as u64);
+        let mut lcg = Lcg(0x11FE_0005 + ri as u64);
         let mut ld = LiveDecoder::new(rate);
         let chunks = [1usize, 3, 7, 2, 19, 31, 64, 5, 128, 11];
         for &c in &chunks {
@@ -283,7 +217,7 @@ fn live_streams_odd_chunks() {
         .into_iter()
         .enumerate()
     {
-        let mut lcg = Lcg::new(0x11FE_1005 + ri as u64);
+        let mut lcg = Lcg(0x11FE_1005 + ri as u64);
         let mut le = LiveEncoder::new(rate);
         let n = rate.fec_frame_bytes();
         // ~4 frames total, in deliberately awkward chunk sizes.
@@ -314,7 +248,7 @@ fn live_streams_odd_chunks() {
 
 #[test]
 fn imbe7200_wire_garbage() {
-    let mut lcg = Lcg::new(0x1BBE_0006);
+    let mut lcg = Lcg(0x1BBE_0006);
 
     for _ in 0..64 {
         // decode_frame with proper dibits (0..=3)...
@@ -386,7 +320,7 @@ fn imbe7200_wire_garbage() {
 
 #[test]
 fn rate33_wire_garbage() {
-    let mut lcg = Lcg::new(0x0A33_0007);
+    let mut lcg = Lcg(0x0A33_0007);
 
     for _ in 0..64 {
         let dibits: [u8; 36] = lcg.dibits();
@@ -460,7 +394,7 @@ fn rate33_wire_garbage() {
 #[test]
 fn dequantize_garbage() {
     // -- halfrate (AMBE+2 half-rate) ------------------------------------------
-    let mut lcg = Lcg::new(0xDE0A_0008);
+    let mut lcg = Lcg(0xDE0A_0008);
     let mut st = halfrate::dequantize::DecoderState::new();
     for _ in 0..256 {
         let mut u = [0u16; 4];
@@ -492,7 +426,7 @@ fn dequantize_garbage() {
     }
 
     // -- fullrate (full-rate) ------------------------------------------------
-    let mut lcg = Lcg::new(0xDE01_0008);
+    let mut lcg = Lcg(0xDE01_0008);
     let mut st = fullrate::dequantize::FullrateDecoderState::new();
     for _ in 0..256 {
         let mut u = [0u16; 8];
@@ -518,7 +452,7 @@ fn dequantize_garbage() {
 
 #[test]
 fn fec_codeword_garbage() {
-    let mut lcg = Lcg::new(0xFEC0_0009);
+    let mut lcg = Lcg(0xFEC0_0009);
 
     for _ in 0..2000 {
         let w = lcg.next_u32();
@@ -575,7 +509,7 @@ fn transcoder_garbage() {
         (Rate::HalfRate2450x2450, Rate::HalfRate3600x2450),
     ];
     for (pi, &(from, to)) in pairs.iter().enumerate() {
-        let mut lcg = Lcg::new(0x7C0D_000A + pi as u64);
+        let mut lcg = Lcg(0x7C0D_000A + pi as u64);
         let mut tc = Transcoder::new(from, to).expect("supported pair");
         let in_n = tc.direction().input_frame_bytes();
         let out_n = tc.direction().output_frame_bytes();
@@ -597,7 +531,7 @@ fn transcoder_garbage() {
 
     // Direct converter drive with random dibits (both proper 0..=3 dibits
     // and hostile raw bytes).
-    let mut lcg = Lcg::new(0x7C0D_100A);
+    let mut lcg = Lcg(0x7C0D_100A);
     let mut f2h = rate_conversion::FullToHalfConverter::new();
     let mut h2f = rate_conversion::HalfToFullConverter::new();
     for _ in 0..12 {
@@ -657,7 +591,7 @@ fn encode_hostile_pcm_per_frame() {
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
         let n = rate.fec_frame_bytes();
         for kind in 0..4 {
-            let mut lcg = Lcg::new(0xE4C0_000B + (ri * 4 + kind) as u64);
+            let mut lcg = Lcg(0xE4C0_000B + (ri * 4 + kind) as u64);
             let mut tx = Vocoder::new(rate);
             let pcm = hostile_pcm(kind, 160 * 3, &mut lcg);
             for f in pcm.chunks_exact(160) {
@@ -690,7 +624,7 @@ fn encode_hostile_pcm_whole_buffer() {
         (Rate::FullRate4400x4400, 2),
     ];
     for (ci, &(rate, kind)) in cases.iter().enumerate() {
-        let mut lcg = Lcg::new(0xE4C0_100B + ci as u64);
+        let mut lcg = Lcg(0xE4C0_100B + ci as u64);
         let tx = Vocoder::new(rate);
         let pcm = hostile_pcm(kind, 160 * 3 + 40, &mut lcg); // trailing partial too
         let frames = tx.encode(&pcm);

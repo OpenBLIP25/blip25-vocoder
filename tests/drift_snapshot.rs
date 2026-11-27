@@ -24,7 +24,7 @@ mod common;
 
 use blip25_vocoder::halfrate;
 use blip25_vocoder::vocoder::{FrameStatus, Rate, Transcoder, Vocoder, FRAME_SAMPLES};
-use common::{fnv1a, load, Lcg, Source, RATES};
+use common::{fnv1a, load, pack_dibits, Lcg, Source, RATES};
 
 /// Scenario name and the hash of its output, as produced by the code at the
 /// time the snapshot was taken.
@@ -206,13 +206,6 @@ fn garbage_frames() -> Vec<(String, u64)> {
             }
             (format!("garbage/{rate:?}"), fnv1a(pcm_bytes(&out)))
         })
-        .collect()
-}
-
-fn pack_dibits(dibits: &[u8]) -> Vec<u8> {
-    dibits
-        .chunks(4)
-        .map(|c| c.iter().fold(0u8, |byte, d| (byte << 2) | d))
         .collect()
 }
 

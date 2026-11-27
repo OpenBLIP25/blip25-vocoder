@@ -22,14 +22,17 @@
 //! included precisely because a drop there means something broke in the wire
 //! layer, not in the conversion maths.
 //!
-//! The corpus is not redistributable and is gitignored; without it this prints
-//! what is missing and exits 0.
+//! The corpus is not redistributable. `--vectors <dir>` or `BLIP25_VECTORS`
+//! names the directory that contains `tv-rc/`; the default is
+//! `reference-material/Vectors` in the repository.
 //!
 //! ```sh
 //! cargo run --release -p blip25-conformance-roundtrip \
-//!     --example cross_rate_compare -- [tv-rc-dir] [--csv out.csv]
+//!     --example cross_rate_compare -- [--vectors <dir>] [--csv out.csv]
 //! ```
 
+use blip25_conformance_roundtrip::corpus::{rate_conversion_vectors, Args};
+use blip25_conformance_roundtrip::io::write_csv;
 use blip25_vocoder::halfrate::fields_from_fec;
 use blip25_vocoder::vocoder::{Rate, Transcoder};
 use std::fs;
@@ -167,26 +170,10 @@ struct Row {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut root = PathBuf::from("reference-material/Vectors/tv-rc");
-    let mut csv: Option<PathBuf> = None;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--csv" => csv = args.next().map(PathBuf::from),
-            other => root = PathBuf::from(other),
-        }
-    }
-
-    if !root.join("cmprc.txt").exists() {
-        println!(
-            "SKIP: no reference rate-conversion corpus at {}.\n\
-             It is not ours to redistribute; point this at a local copy:\n  \
-             cargo run --release -p blip25-conformance-roundtrip \\\n    \
-             --example cross_rate_compare -- <tv-rc-dir>",
-            root.display()
-        );
-        return;
-    }
+    let mut args = Args::from_env();
+    let root = rate_conversion_vectors(&mut args, "cmprc.txt");
+    let csv = args.value("--csv").map(PathBuf::from);
+    args.finish();
 
     let jobs = jobs_from_cmprc(&root);
     if jobs.is_empty() {
@@ -224,7 +211,18 @@ fn main() {
     }
     report(&rows);
     if let Some(path) = csv {
-        write_csv(&path, &rows);
+        let lines = rows.iter().map(|r| {
+            format!(
+                "{},{},{},{},{},{},{}",
+                r.src, r.dst, r.stem, r.frames, r.frames_exact, r.bytes, r.bytes_exact
+            )
+        });
+        write_csv(
+            &path,
+            "src,dst,stem,frames,frames_exact,bytes,bytes_exact",
+            lines,
+        )
+        .expect("write csv");
         println!("\nwrote {}", path.display());
     }
 }
@@ -355,15 +353,4 @@ fn report(rows: &[Row]) {
             );
         }
     }
-}
-
-fn write_csv(path: &Path, rows: &[Row]) {
-    let mut s = String::from("src,dst,stem,frames,frames_exact,bytes,bytes_exact\n");
-    for r in rows {
-        s.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
-            r.src, r.dst, r.stem, r.frames, r.frames_exact, r.bytes, r.bytes_exact
-        ));
-    }
-    fs::write(path, s).expect("write csv");
 }
