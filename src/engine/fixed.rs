@@ -69,3 +69,24 @@ pub fn write_i32(words: &mut [i16], at: usize, v: i32) {
     words[at] = v as i16;
     words[at + 1] = (v >> 16) as i16;
 }
+
+/// 16-bit left shift with an x86 count: the count is taken modulo 32, so
+/// 16..=31 shift the whole word out and give zero.
+#[inline]
+pub fn shl16(v: u16, count: u32) -> u16 {
+    ((v as u32).wrapping_shl(count)) as u16
+}
+
+/// Scale a 32-bit accumulator by a Q15 factor without a 64-bit product.
+///
+/// The accumulator is split into halves, as the reference does: the low half
+/// contributes `(lo * c) >> 15` and the high half `hi * c * 2`. For a factor
+/// that fits 16 bits this is the 64-bit product shifted down by 15, less the
+/// rounding the split loses; the split is kept because that loss is part of the
+/// codec's arithmetic.
+#[inline]
+pub fn mul_q15(v: i32, c: i32) -> i32 {
+    let low = (v as u16 as i32).wrapping_mul(c) >> 15;
+    let high = (high16(v) as i32).wrapping_mul(c).wrapping_mul(2);
+    low.wrapping_add(high)
+}

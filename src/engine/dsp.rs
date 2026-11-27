@@ -510,14 +510,6 @@ pub fn bit_reverse(buf: &mut [i16], size: i16) {
 
 // ======================= from batch2 =======================
 
-/// Shift a 32-bit accumulator by a signed amount, TI-C5x style: a positive
-/// count shifts left (modulo 32), a negative count shifts arithmetic-right,
-/// and a count below -30 collapses to a full sign fill (`>> 31`). Used by the
-/// block-exponent alignment routines below.
-pub fn shr_or_shl(x: i32, sh: i16) -> u32 {
-    shift32(x, sh) as u32
-}
-
 /// `0x10317060` — gather eight dibits from a word, reversing their order.
 ///
 /// Takes bits `[1:0]`, `[5:4]`, `[9:8]`, … (every fourth bit-pair, low to
@@ -647,7 +639,7 @@ mod norm64_tests {
 /// with `0x80000000` saturating to `0x7fffffff`.
 pub fn shift_round16_batch2(x: i32, sh: i16) -> u32 {
     let s = sh - 0xf;
-    let mut u = shr_or_shl(x, s);
+    let mut u = shift32(x, s) as u32;
     if (u as i32) < 0 {
         if u == 0x8000_0000 {
             u = 0x7fff_ffff;
@@ -1186,16 +1178,6 @@ pub fn scale_vec_shift(dst: &mut [i16], src: &[i16], n: i16, coef: i16, exp_in: 
     }
 }
 
-/// Multiply a 32-bit accumulator by a Q15 coefficient, keeping 32 bits.
-///
-/// The reference open-codes this as `high16(v) * (2c) + ((low16(v) * c) >> 15)`,
-/// which is the exact 32×16 fractional product truncated back to 32 bits.
-pub fn q15mul32(v: i32, c: i32) -> i32 {
-    (high16(v) as i32)
-        .wrapping_mul(c.wrapping_mul(2))
-        .wrapping_add((((v as u32) & 0xffff).wrapping_mul(c as u32) as i32) >> 15)
-}
-
 /// `0x1030b2d0` — square root of a block-floating-point value, in place on the
 /// exponent.
 ///
@@ -1461,7 +1443,7 @@ pub fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
 
         // The compiler inlines a 64-bit accumulator with two saturating
         // stores; reproduced here with i64 directly.
-        let acc1 = (q15mul32(state[1], 0x78ab) as i64) - (state[0] as i64) + (x as i64);
+        let acc1 = (mul_q15(state[1], 0x78ab) as i64) - (state[0] as i64) + (x as i64);
         let sat1 = acc1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
         state[1] = sat1;
@@ -1472,11 +1454,11 @@ pub fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
         state[2] = sat1;
         state[4] = s2;
 
-        let acc2 = acc1 + (s4 as i64) - 2 * (s2 as i64) + 2 * (q15mul32(s3, 0x7c20) as i64);
+        let acc2 = acc1 + (s4 as i64) - 2 * (s2 as i64) + 2 * (mul_q15(s3, 0x7c20) as i64);
 
         let s5 = state[5];
         state[5] = s3;
-        let acc3 = acc2 - (q15mul32(s5, 0x78af) as i64);
+        let acc3 = acc2 - (mul_q15(s5, 0x78af) as i64);
         let out = acc3.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
         state[3] = out;
@@ -1485,12 +1467,6 @@ pub fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
 }
 
 // ======================= from batch4 =======================
-
-/// Variable left shift with the x86 5-bit count mask.
-#[inline]
-pub fn shl_var(x: i32, n: i16) -> i32 {
-    x.wrapping_shl(n as u32 & 0x1f)
-}
 
 /// Variable arithmetic right shift with the x86 5-bit count mask, given a
 /// *negative* nominal shift `n`; counts past -30 collapse to a sign fill.
@@ -1530,7 +1506,11 @@ pub fn norm_shift_batch4(x: i32) -> i16 {
 /// `exp`".
 pub fn hi16_at_exp(x: i32, exp: i16) -> i32 {
     let s = exp.wrapping_sub(0xf);
-    let v = if s < 0 { shr_neg(x, s) } else { shl_var(x, s) };
+    let v = if s < 0 {
+        shr_neg(x, s)
+    } else {
+        x.wrapping_shl(s as u32)
+    };
     (v as u32 & 0xffff_0000) as i32
 }
 
@@ -1551,7 +1531,7 @@ pub fn frac_at_exp(x: i32, exp: i16) -> i32 {
             ((x >> (s.wrapping_neg() as u32 & 0x1f)) >> 16) as i16
         }
     } else {
-        (shl_var(x, s) >> 16) as i16
+        (x.wrapping_shl(s as u32) >> 16) as i16
     };
 
     let mut v = (hi as i32) << 16;
@@ -1562,14 +1542,14 @@ pub fn frac_at_exp(x: i32, exp: i16) -> i32 {
     v = if back < 0 {
         shr_neg(v, back)
     } else {
-        shl_var(v, back)
+        v.wrapping_shl(back as u32)
     };
 
     let rem = x.wrapping_sub(v);
     if exp < 0 {
         shr_neg(rem, exp)
     } else {
-        shl_var(rem, exp)
+        rem.wrapping_shl(exp as u32)
     }
 }
 
@@ -1589,7 +1569,10 @@ pub fn log2_q(x: i16, exp: i16) -> i32 {
     let acc = (x as i32) << 16;
     let n = if acc == 0 { 0 } else { norm_shift_batch4(acc) };
 
-    let d = ((shl_var(acc, n).wrapping_sub((LOG2_C[0] as i32) << 16)) >> 16) as i16 as i32;
+    let d = ((acc
+        .wrapping_shl(n as u32)
+        .wrapping_sub((LOG2_C[0] as i32) << 16))
+        >> 16) as i16 as i32;
 
     let mut t = (LOG2_C[1] as i32).wrapping_mul(d);
     t = (t.wrapping_mul(2).wrapping_add(0x8000) & 0xffff_0000u32 as i32)
@@ -2018,7 +2001,7 @@ pub fn refine_mags(state: &mut [i16]) {
 
         let next = (v << 16).wrapping_sub(((f0 as i32) << 16) >> 3);
         exps[u7 as i16 as usize] = e0.wrapping_sub(sh).wrapping_add(1);
-        mags[u7 as i16 as usize] = (shl_var(prod, sh) >> 16) as i16;
+        mags[u7 as i16 as usize] = (prod.wrapping_shl(sh as u32) >> 16) as i16;
         hi = (next >> 16) as i16;
     }
 
@@ -2045,7 +2028,7 @@ pub fn refine_mags(state: &mut [i16]) {
                     ((v >> (d.wrapping_neg() as u32 & 0x1f)) >> 16) as i16
                 }
             } else {
-                (shl_var(v, d) >> 16) as i16
+                (v.wrapping_shl(d as u32) >> 16) as i16
             };
             state[8 + i as usize] = r;
             i += 1;

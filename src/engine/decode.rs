@@ -556,23 +556,6 @@ pub fn shift32_wide(v: i32, s: i32) -> i32 {
     }
 }
 
-/// x86 `shl ax, cl`: the count is masked to five bits and a 16-bit operand
-/// shifted by 16 or more becomes zero. Rust's `wrapping_shl` masks to four bits
-/// for `u16` and is not a substitute.
-///
-/// Counts of exactly 16 are unreachable from the in-domain call sites (they
-/// would need `bits >= 16`, which faults the divide inside `harmonic_index`
-/// anyway), so only the `>= 17` half of the guard is exercised.
-#[inline]
-pub fn shl16_al2b2(v: u16, count: u32) -> u16 {
-    let c = count & 0x1f;
-    if c >= 16 {
-        0
-    } else {
-        v << c
-    }
-}
-
 /// The inlined hardware bit-scan normalisation (SPEC §4.1). `bsr` leaves its
 /// destination unchanged for a zero source, and the destination holds the
 /// magnitude, so `x == -1` (magnitude `~x == 0`) yields **30**, not 31. A zero
@@ -975,7 +958,7 @@ pub fn quantize_coeff_blocks(
                     let prod = (loading[bits as usize] as i32)
                         .wrapping_mul(weight[j] as i32)
                         .wrapping_mul(2);
-                    let cells = shl16_al2b2(1, bits as u32);
+                    let cells = shl16(1, bits as u32);
                     let step = (prod >> 0x11) as i16;
 
                     let idx: u16 = if encode == 0 {
@@ -1094,7 +1077,7 @@ pub fn split_voiced_freq_code(
     }
 
     let cap: i16 = if on {
-        (shl16_al2b2(0x3c, bits.wrapping_sub(6)) as i16).wrapping_sub(1)
+        (shl16(0x3c, bits.wrapping_sub(6)) as i16).wrapping_sub(1)
     } else {
         0
     };
@@ -1103,19 +1086,19 @@ pub fn split_voiced_freq_code(
         // only b carries voiced energy
         if b_voiced {
             a[7] = 0;
-            let n = shl16_al2b2(1, bits) as i16;
+            let n = shl16(1, bits) as i16;
             b[7] = harmonic_index(code, n, freq_b, cap, enable as i16) as i16;
         }
         return 1;
     }
     if !b_voiced {
         b[7] = 0;
-        let n = shl16_al2b2(1, bits) as i16;
+        let n = shl16(1, bits) as i16;
         a[7] = harmonic_index(code, n, freq_a, cap, enable as i16) as i16;
         return 1;
     }
 
-    let mut n = shl16_al2b2(1, (bits as i32 >> 1) as u32);
+    let mut n = shl16(1, (bits as i32 >> 1) as u32);
     if bits & 1 != 0 {
         n = high16((n as i16 as i32).wrapping_mul(0x16a08)) as u16;
     }
@@ -1517,18 +1500,7 @@ pub fn bsr(v: u32) -> i32 {
 /// overflow test, leaving `(r ^ x) & ~r`; that is reproduced literally.
 #[inline]
 pub fn minus_1p25(x: i16) -> i16 {
-    let a = up16(x);
-    let r = a.wrapping_add(0xb000_0000u32 as i32);
-    let r = if ((r ^ a) & !r) < 0 {
-        if a < 0 {
-            i32::MIN
-        } else {
-            i32::MAX
-        }
-    } else {
-        r
-    };
-    high16(r)
+    high16(up16(x).saturating_add(-0x5000_0000))
 }
 
 /// Word offsets, from the base of the constant blob at `0x1037f978`, of the two
@@ -2024,13 +1996,7 @@ pub fn prba_transform(
 /// Symmetric Q15 clamp — `-0x8000` is not representable here (SPEC §4).
 #[inline]
 pub fn sat15(v: i32) -> i16 {
-    if v > 0x7fff {
-        0x7fff
-    } else if v < -0x7fff {
-        -0x7fff
-    } else {
-        v as i16
-    }
+    v.clamp(-0x7fff, 0x7fff) as i16
 }
 
 /// `0x103175d0` — renormalise a 16-bit vector into `dst` and credit the shift
@@ -2337,22 +2303,6 @@ pub fn synth_harmonic_span(
 }
 
 // ======================= from aL3b1 =======================
-
-/// The open-coded variable shift, followed by the `sar 16` every call site in
-/// this batch applies: a non-negative count shifts left (wrapping, the count
-/// masked to five bits as x86 does), a count in `-30..0` shifts right
-/// arithmetically, and anything at or below −31 is a full sign fill.
-#[inline]
-pub fn shifted_hi(v: i32, sh: i16) -> i16 {
-    let t = if sh >= 0 {
-        ((v as u32) << (sh as u32 & 0x1f)) as i32
-    } else if sh < -0x1e {
-        v >> 31
-    } else {
-        v >> ((-(sh as i32)) as u32 & 0x1f)
-    };
-    (t >> 16) as i16
-}
 
 /// `0x10309cd0` — `dec_init(state, mode)`: the decoder's power-on reset.
 ///
@@ -2685,12 +2635,12 @@ pub fn build_voiced_spectrum(
 
                 let m = mags[idx] as i32;
                 let p = (cos_tbl[ci] as i32).wrapping_mul(m).wrapping_mul(2);
-                spec[k as usize * 2] = shifted_hi(p, sh);
+                spec[k as usize * 2] = high16(shift32(p, sh));
 
                 let ci2 = ((((ci as i32) << 16).wrapping_sub(0x7f_0001)) >> 16) as usize & 0x1ff;
                 let p2 = (cos_tbl[ci2] as i32).wrapping_mul(m).wrapping_mul(2);
                 cnt = cnt.wrapping_add(1);
-                spec[k as usize * 2 + 1] = shifted_hi(p2, sh);
+                spec[k as usize * 2 + 1] = high16(shift32(p2, sh));
             }
             kp1 = kp1.wrapping_add(1);
             idx += 1;
@@ -3399,12 +3349,6 @@ pub fn norm_shift_al4b1(x: i32) -> u16 {
     (0x1eu32.wrapping_sub(msb)) as u16
 }
 
-/// x86 `shl` with the count masked to five bits, then `sar 16`.
-#[inline]
-pub fn shl_hi16(x: i32, sh: u16) -> i16 {
-    (((x as u32) << (sh as u32 & 0x1f)) as i32 >> 16) as i16
-}
-
 /// `0x10314980` — decide which parameters a frame should be synthesised from
 /// when the payload said "repeat".
 ///
@@ -3984,8 +3928,13 @@ pub fn synthesise_voiced_subframe(
     let nq = nsig << 16;
     let sh = norm_shift_al4b1(nq);
     let mut fade_exp = (0x0fu16.wrapping_sub(sh)) as i16;
-    let fade_step =
-        div_norm(0x4000_0000, 1, shl_hi16(nq, sh), fade_exp, &mut fade_exp) as u16 as i16;
+    let fade_step = div_norm(
+        0x4000_0000,
+        1,
+        high16(nq.wrapping_shl(sh as u32)),
+        fade_exp,
+        &mut fade_exp,
+    ) as u16 as i16;
 
     let mut pitch = read_i32(state, 0xa8);
     let mut pitch_a = pitch;
@@ -4063,7 +4012,7 @@ pub fn synthesise_voiced_subframe(
         let exp = state[0xe5] as u16 as i32;
         synth_harmonic_span(
             &mut buf,
-            shl_hi16(v, sh2),
+            high16(v.wrapping_shl(sh2 as u32)),
             (0x0fu16.wrapping_sub(sh2)) as i16,
             cur[6],
             &state[0xe6..],
@@ -4150,7 +4099,7 @@ pub fn synthesise_voiced_subframe(
     }
     let sh3 = norm_shift_al4b1(nq);
     let m = sub_norm(
-        shl_hi16(nq, sh3),
+        high16(nq.wrapping_shl(sh3 as u32)),
         (0x0fu16.wrapping_sub(sh3)) as i16,
         last_pos,
         last_exp,
@@ -4562,13 +4511,6 @@ pub const C_SUBMODE: usize = 0x12;
 /// Talkspurt frame count, also the peak-suppression frame kind (byte `0x30`).
 pub const C_FRAMES: usize = 0x18;
 
-/// `shl ax, cl`: a **16-bit** left shift whose count is masked to five bits by
-/// the hardware, so any count of 16 or more clears the word (SPEC §4.2).
-#[inline]
-pub fn shl16_al6b1(v: u16, count: i32) -> u16 {
-    ((v as u32) << (count as u32 & 0x1f)) as u16
-}
-
 /// `0x1030ba70` — decode one AMBE half-rate frame's payload into a parameter
 /// block.
 ///
@@ -4860,7 +4802,7 @@ pub fn decode_frame_imbe(
     cur[P_TAG] = 0xff;
 
     let widen = (alloc[5] as i32).wrapping_sub(6);
-    set_pitch_params(cur, shl16_al6b1(coarse, widen) as i16);
+    set_pitch_params(cur, shl16(coarse, widen as u32) as i16);
 
     // The original's 112-byte stack local: the per-harmonic bit allocation.
     let mut hbits = [0u16; 56];
