@@ -701,6 +701,7 @@ impl Vocoder {
         let previous_was_decoded = self
             .last_stats
             .decode
+            .as_ref()
             .is_none_or(|previous| previous.disposition.is_decoded());
         self.enhancer.process(pcm, previous_was_decoded);
 

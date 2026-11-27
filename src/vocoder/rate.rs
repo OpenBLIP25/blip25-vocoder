@@ -194,9 +194,10 @@ impl Rate {
 
 impl fmt::Display for Rate {
     /// A short label: the codec, the gross bit rate, and whether the frame
-    /// carries FEC — `full rate 7200 bps (FEC)`.
+    /// carries FEC — `full rate 7200 bps (FEC)`. Width and alignment flags
+    /// are honoured.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.pad(match self {
             Rate::FullRate7200x4400 => "full rate 7200 bps (FEC)",
             Rate::FullRate4400x4400 => "full rate 4400 bps (no FEC)",
             Rate::HalfRate3600x2450 => "half rate 3600 bps (FEC)",

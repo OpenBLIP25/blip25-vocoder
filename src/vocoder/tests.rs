@@ -436,7 +436,7 @@ fn round_trip_returns_audio_at_about_the_input_level() {
             level > 0.5 * input_level && level < 2.0 * input_level,
             "{rate}: decoded RMS {level:.0} against an input of {input_level:.0}"
         );
-        let stats = rx.last_stats().decode.expect("decoded a frame");
+        let stats = rx.last_stats().decode.as_ref().expect("decoded a frame");
         assert_eq!((stats.epsilon_0, stats.epsilon_t), (0, 0), "{rate}");
     }
 }
@@ -471,11 +471,11 @@ fn erasure_frames_are_concealed_not_decoded() {
         // Prime with real audio so there is something to hold on to.
         for f in Vocoder::new(rate).encode(&program(5)) {
             rx.decode_bits(&f).expect("decode");
-            let d = rx.last_stats().decode.expect("decode stats");
+            let d = rx.last_stats().decode.as_ref().expect("decode stats");
             assert!(d.disposition.is_decoded(), "{rate}: {:?}", d.disposition);
         }
         rx.decode_bits(&rate.erasure_frame()).expect("decode");
-        let d = rx.last_stats().decode.expect("decode stats");
+        let d = rx.last_stats().decode.as_ref().expect("decode stats");
         assert!(d.disposition.is_concealed(), "{rate}: {:?}", d.disposition);
     }
 }
@@ -616,7 +616,7 @@ fn soft_decode_reports_a_repaired_frame_as_clean() {
             clean.decode_bits(f).expect("hard"),
             soft.decode_soft(&llrs).expect("soft")
         );
-        let stats = soft.last_stats().decode.expect("stats");
+        let stats = soft.last_stats().decode.as_ref().expect("stats");
         assert_eq!((stats.epsilon_0, stats.epsilon_t), (0, 0));
     }
 }
@@ -647,7 +647,7 @@ fn repaired_frames_conceal_where_clean_ones_do_not() {
             hurt[bit / 8] ^= 1 << (7 - (bit % 8));
         }
         let a = repaired.decode_bits(&hurt).expect("decode");
-        let stats = repaired.last_stats().decode.expect("stats");
+        let stats = repaired.last_stats().decode.as_ref().expect("stats");
         severity_seen = severity_seen.max(stats.epsilon_t);
         // The same recovered info, carried on a wire with no FEC to report.
         let b = clean
@@ -690,7 +690,7 @@ fn supplied_status_reaches_the_engine_on_no_fec_rates() {
         );
         // The status is the caller's, not this crate's FEC, so the local
         // counts stay at zero.
-        let stats = told.last_stats().decode.expect("stats");
+        let stats = told.last_stats().decode.as_ref().expect("stats");
         assert_eq!((stats.epsilon_0, stats.epsilon_t), (0, 0), "{rate}");
 
         // LOST must hold and fade instead of synthesising the payload, so a
@@ -779,7 +779,7 @@ fn unrecoverable_half_rate_frames_are_reported_lost() {
         wrecked[bit / 8] ^= 1 << (7 - (bit % 8));
     }
     rx.decode_bits(&wrecked).expect("decode");
-    let d = rx.last_stats().decode.expect("stats");
+    let d = rx.last_stats().decode.as_ref().expect("stats");
     assert_eq!(d.epsilon_0, u8::MAX, "c0 should be uncorrectable");
     assert!(
         d.disposition.is_concealed(),
@@ -913,6 +913,7 @@ fn enhancement_is_the_chain_applied_to_the_plain_decode() {
             previous_was_decoded = plain
                 .last_stats()
                 .decode
+                .as_ref()
                 .expect("stats")
                 .disposition
                 .is_decoded();
@@ -1061,5 +1062,9 @@ fn rate_displays_as_a_short_label() {
             "half rate 3600 bps (FEC)",
             "half rate 2450 bps (no FEC)",
         ]
+    );
+    assert_eq!(
+        format!("[{:>26}]", Rate::FullRate7200x4400),
+        "[  full rate 7200 bps (FEC)]"
     );
 }

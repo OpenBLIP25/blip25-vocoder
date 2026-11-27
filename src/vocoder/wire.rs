@@ -63,10 +63,9 @@ pub(super) enum Info {
 impl Info {
     /// Gather the engine's payload bits into info vectors.
     pub(super) fn from_payload(codec: Codec, payload: &Payload) -> Self {
-        let bits = payload.iter().map(|&bit| bit & 1 != 0);
         match codec {
-            Codec::Imbe => Info::Imbe(fields_from_bits(bits, &IMBE_WIDTHS)),
-            Codec::AmbePlus2 => Info::AmbePlus2(fields_from_bits(bits, &AMBE_WIDTHS)),
+            Codec::Imbe => Info::Imbe(read_fields(&payload[..], &IMBE_WIDTHS)),
+            Codec::AmbePlus2 => Info::AmbePlus2(read_fields(&payload[..], &AMBE_WIDTHS)),
         }
     }
 
@@ -90,16 +89,10 @@ impl Info {
     /// Spread the vectors into engine payload bits, returning how many the
     /// codec uses.
     pub(super) fn write_payload(&self, payload: &mut Payload) -> usize {
-        let (vectors, widths): (&[u16], &[u8]) = match self {
-            Info::Imbe(u) => (u, &IMBE_WIDTHS),
-            Info::AmbePlus2(u) => (u, &AMBE_WIDTHS),
-        };
-        let mut used = 0;
-        for (slot, bit) in payload.iter_mut().zip(field_bits(vectors, widths)) {
-            *slot = i16::from(bit);
-            used += 1;
+        match self {
+            Info::Imbe(u) => write_fields(u, &IMBE_WIDTHS, &mut payload[..]),
+            Info::AmbePlus2(u) => write_fields(u, &AMBE_WIDTHS, &mut payload[..]),
         }
-        used
     }
 }
 
@@ -135,7 +128,7 @@ pub(super) fn unpack(rate: Rate, frame: &[u8]) -> Unpacked {
             }
         }
         Rate::FullRate4400x4400 => Unpacked {
-            info: Info::Imbe(fields_from_bits(byte_bits(frame), &IMBE_WIDTHS)),
+            info: Info::Imbe(read_fields(frame, &IMBE_WIDTHS)),
             epsilon_0: 0,
             epsilon_t: 0,
         },
@@ -185,7 +178,10 @@ pub(super) fn unpack_soft(rate: Rate, llrs: &[i8]) -> Result<Info, VocoderError>
 pub(super) fn pack(info: &Info, fec: bool, out: &mut [u8]) {
     match (info, fec) {
         (Info::Imbe(u), true) => pack_dibits(&fullrate::frame::encode_frame(u), out),
-        (Info::Imbe(u), false) => pack_bits(field_bits(u, &IMBE_WIDTHS), out),
+        (Info::Imbe(u), false) => {
+            out.fill(0);
+            write_fields(u, &IMBE_WIDTHS, out);
+        }
         (Info::AmbePlus2(u), true) => pack_dibits(&halfrate::frame::encode_frame(u), out),
         (Info::AmbePlus2(u), false) => out.copy_from_slice(&halfrate::frame::pack_natural(u)),
     }
@@ -220,61 +216,95 @@ fn saturate(total: u16) -> u8 {
 // Bit plumbing
 //
 // Every regrouping in this module — payload bits, packed info vectors, packed
-// dibits — is one of these four functions applied to another. `crate::bits` is
-// the natural home for them, and the wire layers carry private copies of the
-// same loops (`halfrate::frame::pack_natural`, for one); they stay here until
-// those can be folded together.
+// dibits — is `read_fields` or `write_fields` over one of the two bit stores.
+// `crate::bits` is the natural home for them, and the wire layers carry
+// private copies of the same loops (`halfrate::frame::pack_natural`, for
+// one); they stay here until those can be folded together.
 // ---------------------------------------------------------------------------
 
-/// The bits of `fields` in order, field `i` contributing its low `widths[i]`
-/// bits, most significant first.
-fn field_bits<'a, T>(fields: &'a [T], widths: &'a [u8]) -> impl Iterator<Item = bool> + 'a
+/// A run of bits in transmission order.
+trait BitStore {
+    fn bit(&self, index: usize) -> bool;
+
+    /// Write one bit. Bits are only ever written into a store that starts
+    /// out cleared, so an implementation need not clear a set bit.
+    fn put_bit(&mut self, index: usize, bit: bool);
+}
+
+/// Packed bytes, most significant bit of each byte first.
+impl BitStore for [u8] {
+    #[inline]
+    fn bit(&self, index: usize) -> bool {
+        (self[index / 8] >> (7 - index % 8)) & 1 != 0
+    }
+
+    #[inline]
+    fn put_bit(&mut self, index: usize, bit: bool) {
+        self[index / 8] |= u8::from(bit) << (7 - index % 8);
+    }
+}
+
+/// The engine's payload: one bit per word.
+impl BitStore for [i16] {
+    #[inline]
+    fn bit(&self, index: usize) -> bool {
+        self[index] & 1 != 0
+    }
+
+    #[inline]
+    fn put_bit(&mut self, index: usize, bit: bool) {
+        self[index] = i16::from(bit);
+    }
+}
+
+/// Lay `fields` end to end at the start of a cleared `store`, field `i`
+/// contributing its low `widths[i]` bits, most significant first. Returns the
+/// number of bits written.
+#[inline]
+fn write_fields<S, T>(fields: &[T], widths: &[u8], store: &mut S) -> usize
 where
+    S: BitStore + ?Sized,
     T: Copy + Into<u16>,
 {
-    fields.iter().zip(widths).flat_map(|(&field, &width)| {
+    let mut at = 0;
+    for (&field, &width) in fields.iter().zip(widths) {
         let field: u16 = field.into();
-        (0..width).rev().map(move |k| (field >> k) & 1 != 0)
-    })
-}
-
-/// Regroup a bit stream into fields of the given widths. Inverse of
-/// [`field_bits`]; a stream that runs out leaves the remaining bits zero.
-fn fields_from_bits<const N: usize>(
-    mut bits: impl Iterator<Item = bool>,
-    widths: &[u8; N],
-) -> [u16; N] {
-    widths.map(|width| {
-        (0..width).fold(0, |field, _| {
-            (field << 1) | u16::from(bits.next().unwrap_or(false))
-        })
-    })
-}
-
-/// The bits of `bytes`, most significant bit of each byte first.
-fn byte_bits(bytes: &[u8]) -> impl Iterator<Item = bool> + '_ {
-    bytes
-        .iter()
-        .flat_map(|&byte| (0..8).rev().map(move |k| (byte >> k) & 1 != 0))
-}
-
-/// Pack a bit stream into `out`, most significant bit of each byte first.
-/// Bits of `out` past the end of the stream are cleared.
-fn pack_bits(bits: impl Iterator<Item = bool>, out: &mut [u8]) {
-    out.fill(0);
-    for (i, bit) in bits.enumerate() {
-        out[i / 8] |= u8::from(bit) << (7 - i % 8);
+        for k in (0..width).rev() {
+            store.put_bit(at, (field >> k) & 1 != 0);
+            at += 1;
+        }
     }
+    at
+}
+
+/// Cut the start of `store` into fields of the given widths. Inverse of
+/// [`write_fields`].
+#[inline]
+fn read_fields<S, const N: usize>(store: &S, widths: &[u8; N]) -> [u16; N]
+where
+    S: BitStore + ?Sized,
+{
+    let mut at = 0;
+    widths.map(|width| {
+        let mut field = 0;
+        for _ in 0..width {
+            field = (field << 1) | u16::from(store.bit(at));
+            at += 1;
+        }
+        field
+    })
 }
 
 /// Unpack `N` dibit symbols from `N / 4` bytes, first symbol in the top two
 /// bits of the first byte.
 pub(super) fn unpack_dibits<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    // A dibit is two bits wide, so the narrowing below cannot lose anything.
-    fields_from_bits(byte_bits(bytes), &[2; N]).map(|dibit| dibit as u8)
+    // A dibit is two bits wide, so the narrowing cannot lose anything.
+    read_fields(bytes, &[2; N]).map(|dibit| dibit as u8)
 }
 
-/// Pack dibit symbols four to a byte. Inverse of [`unpack_dibits`].
+/// Pack dibit symbols four to a byte. Inverse of [`unpack_dibits`]. Every
+/// byte of `out` is overwritten.
 pub(super) fn pack_dibits<const N: usize>(dibits: &[u8; N], out: &mut [u8]) {
-    pack_bits(field_bits(dibits, &[2; N]), out);
+    out.fill(0);
+    write_fields(dibits, &[2; N], out);
 }

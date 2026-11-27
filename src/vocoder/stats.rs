@@ -32,7 +32,9 @@ pub struct AnalysisStats {
 }
 
 /// Decode-side per-frame stats.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Not `Copy`, though every field is: a type that gains `Copy` changes how
+// closures capture it, which cargo-semver-checks counts as a breaking change.
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct DecodeStats {
