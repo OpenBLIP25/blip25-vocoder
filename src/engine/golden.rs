@@ -46,12 +46,17 @@ use super::{Decoder, Encoder, Mode, FRAME_SAMPLES};
 
 /// The fixture is a capture of the reference vocoder's own behaviour and is
 /// **not tracked** — it is not ours to redistribute. Absent, every test here
-/// reports what is missing and passes, so a fresh checkout is not a red suite.
+/// reports what is missing and passes, so a fresh checkout is not a red suite
+/// — unless `BLIP25_REQUIRE_GOLD` is set, which makes its absence a failure.
 /// Present, this is the function-level proof that the port is exact.
 fn golden() -> Option<Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/engine_golden.bin");
     match std::fs::read(&path) {
         Ok(b) => Some(b),
+        Err(_) if std::env::var_os("BLIP25_REQUIRE_GOLD").is_some() => panic!(
+            "{} is absent and BLIP25_REQUIRE_GOLD is set",
+            path.display()
+        ),
         Err(_) => {
             eprintln!(
                 "SKIP: {} is absent. This is the reference-conformance check; it \

@@ -35,28 +35,9 @@
 //!     u8   payload[n_payload * payload_bytes]
 //! ```
 
-use blip25_vocoder::vocoder::{Rate, Vocoder, FRAME_SAMPLES};
+mod common;
 
-/// The fixture is a capture of the reference vocoder's own behaviour and is
-/// **not tracked** — see the module docs. Absent, this test reports what is
-/// missing and passes, so a checkout without the capture is not a red suite.
-/// Present, it is the strongest check in the repository.
-fn gold() -> Option<Vec<u8>> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dvsi_gold.bin");
-    match std::fs::read(&path) {
-        Ok(b) => Some(b),
-        Err(_) => {
-            eprintln!(
-                "SKIP: {} is absent. This is the reference-conformance check; it \
-                 needs a capture that is not ours to redistribute. Regenerate with \
-                 `cargo run --release -p blip25-vocoder --example build_dvsi_gold -- \
-                 <capture-dir>`.",
-                path.display()
-            );
-            None
-        }
-    }
-}
+use blip25_vocoder::vocoder::{Rate, Vocoder, FRAME_SAMPLES};
 
 /// Rates in the order the fixture stores them.
 const RATES: [Rate; 4] = [
@@ -101,7 +82,7 @@ impl Cursor {
 /// Walk to the start of the fixture body, returning the input PCM. `None` when
 /// the capture is not present in this checkout.
 fn open() -> Option<(Cursor, Vec<i16>)> {
-    let gold = gold()?;
+    let gold = common::untracked_fixture("dvsi_gold.bin")?;
     assert_eq!(&gold[..8], b"B25GOLD\x01", "bad magic in dvsi_gold.bin");
     let mut c = Cursor { gold, at: 8 };
     let n_frames = c.u32();

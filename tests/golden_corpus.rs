@@ -47,94 +47,10 @@
 //! u32    n_conceal ; i16 conceal[n_conceal] expected concealment ramp
 //! ```
 
+mod common;
+
 use blip25_vocoder::vocoder::{FrameStatus, Rate, Vocoder, FRAME_SAMPLES};
-
-const CORPUS: &[u8] = include_bytes!("golden_corpus.bin");
-
-const RATES: [Rate; 4] = [
-    Rate::FullRate7200x4400,
-    Rate::FullRate4400x4400,
-    Rate::HalfRate3600x2450,
-    Rate::HalfRate2450x2450,
-];
-
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn u16(&mut self) -> u16 {
-        let v = u16::from_le_bytes(self.b[self.at..self.at + 2].try_into().unwrap());
-        self.at += 2;
-        v
-    }
-    fn u32(&mut self) -> u32 {
-        let v = u32::from_le_bytes(self.b[self.at..self.at + 4].try_into().unwrap());
-        self.at += 4;
-        v
-    }
-    fn bytes(&mut self, n: usize) -> &'a [u8] {
-        let s = &self.b[self.at..self.at + n];
-        self.at += n;
-        s
-    }
-    fn pcm(&mut self, n: usize) -> Vec<i16> {
-        self.bytes(n * 2)
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect()
-    }
-    fn name(&mut self) -> String {
-        let n = self.u32() as usize;
-        String::from_utf8(self.bytes(n).to_vec()).expect("utf8 name")
-    }
-}
-
-struct Source {
-    name: String,
-    pcm: Vec<i16>,
-    wire: [Vec<u8>; 4],
-    decoded: [Vec<i16>; 2],
-}
-
-fn load() -> (Vec<Source>, Vec<i16>) {
-    assert_eq!(&CORPUS[0..8], b"B25CORP\x01", "fixture magic");
-    let mut r = Reader { b: CORPUS, at: 8 };
-    let credit_len = r.u32() as usize;
-    let credit = core::str::from_utf8(r.bytes(credit_len)).expect("utf8 credit");
-    assert!(
-        credit.contains("Open Speech Repository"),
-        "the fixture must carry its source credit, found {credit:?}"
-    );
-
-    let n = r.u32() as usize;
-    let mut sources = Vec::with_capacity(n);
-    for _ in 0..n {
-        let name = r.name();
-        let n_frames = r.u32() as usize;
-        let pcm = r.pcm(n_frames * FRAME_SAMPLES);
-        let wire = core::array::from_fn(|_| {
-            let _frame_bytes = r.u16();
-            let n_wire = r.u32() as usize;
-            r.bytes(n_wire).to_vec()
-        });
-        let decoded = core::array::from_fn(|_| {
-            let n_pcm = r.u32() as usize;
-            r.pcm(n_pcm)
-        });
-        sources.push(Source {
-            name,
-            pcm,
-            wire,
-            decoded,
-        });
-    }
-    let n_conceal = r.u32() as usize;
-    let conceal = r.pcm(n_conceal);
-    assert_eq!(r.at, CORPUS.len(), "fixture has trailing bytes");
-    (sources, conceal)
-}
+use common::{load, RATES};
 
 #[test]
 fn corpus_covers_speech_and_the_corners_speech_misses() {

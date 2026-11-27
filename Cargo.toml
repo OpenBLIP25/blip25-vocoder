@@ -28,6 +28,8 @@ include = [
     # Ships with its fixture: this is the conformance a consumer can run.
     "tests/golden_corpus.rs",
     "tests/golden_corpus.bin",
+    "tests/common/mod.rs",
+    "tests/drift_snapshot.rs",
     "examples/vocoder_demo.rs",
     "examples/vocoder_bench.rs",
     # The worked DMR / NXDN / IDAS integration; self-contained, no corpus.
@@ -58,7 +60,12 @@ serde = ["dep:serde"]
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
+criterion = { version = "0.7.0", default-features = false }
 serde_json = "1"
+
+[[bench]]
+name = "codec"
+harness = false
 
 [lints.rust]
 # `no_std_guard` is set by `conformance/no-std-guard`, which mounts
