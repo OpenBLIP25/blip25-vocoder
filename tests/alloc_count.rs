@@ -2,9 +2,10 @@
 //!
 //! The codec core allocates nothing; `conformance/no-std-guard` proves that by
 //! building it with no allocator. The `Vocoder` façade around it returns owned
-//! `Vec`s, and this test pins how many allocations that costs per frame so the
-//! number cannot rise unnoticed. It counts calls into the allocator on the test
-//! thread, over every frame of the speech corpus, at every rate.
+//! `Vec`s from its convenience methods and nothing from its caller-buffer
+//! (`_into`) methods. This test pins both so neither number can rise unnoticed.
+//! It counts calls into the allocator on the test thread, over every frame of
+//! the speech corpus, at every rate.
 //!
 //! `unsafe` is confined to the `GlobalAlloc` impl below, which only counts and
 //! forwards to the system allocator. Integration tests are separate crates, so
@@ -17,17 +18,15 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use blip25_vocoder::vocoder::{Vocoder, FRAME_SAMPLES};
+use blip25_vocoder::vocoder::{Vocoder, FRAME_SAMPLES, MAX_FRAME_BYTES};
 use common::{load, RATES};
 
-/// The most allocator calls one `encode_pcm` and one `decode_bits` call made
-/// when this was last measured, per rate in [`RATES`] order. Lower these when
-/// the façade improves; never raise them without knowing why. One allocation is
-/// the returned `Vec`; the rest of the encode count at the two FEC rates is made
-/// on the way to the wire frame and varies with the frame.
-const PINNED: [(usize, usize); 4] = [(11, 1), (1, 1), (18, 1), (1, 1)];
-// TODO: pin `Vocoder::encode_into` and `Vocoder::decode_into` at zero
-// allocations per frame once they land.
+/// Allocator calls per frame once the codec is warm. The owned-`Vec` methods
+/// make exactly one, for the buffer they return; the caller-buffer methods make
+/// none. The first frame after start-up is excluded: it builds the wire
+/// layer's lookup tables, once per process.
+const VEC_API: usize = 1;
+const INTO_API: usize = 0;
 
 thread_local! {
     /// Allocator calls made by this thread. Per-thread, so the test harness's
@@ -80,31 +79,44 @@ fn the_counter_counts() {
 }
 
 #[test]
-fn allocations_per_frame_do_not_exceed_the_pinned_count() {
+fn steady_state_allocations_per_frame_are_pinned() {
     let (sources, _) = load();
-    let mut measured = [(0, 0); 4];
     for (ri, rate) in RATES.into_iter().enumerate() {
         let mut tx = Vocoder::new(rate);
         let mut rx = Vocoder::new(rate);
-        let (encode, decode) = &mut measured[ri];
+        let mut tx_into = Vocoder::new(rate);
+        let mut rx_into = Vocoder::new(rate);
+        let mut wire = [0u8; MAX_FRAME_BYTES];
+        let mut pcm = [0i16; FRAME_SAMPLES];
+
+        // Warm-up: one frame through every path builds the one-time tables.
+        let first: &[i16; FRAME_SAMPLES] = sources[0].pcm[..FRAME_SAMPLES].try_into().unwrap();
+        let warm = tx.encode_pcm(first).expect("frame length");
+        rx.decode_bits(&warm).expect("frame length");
+        tx_into.encode_into(first, &mut wire).expect("buffer size");
+        rx_into.decode_into(&warm, &mut pcm).expect("frame length");
+
+        let mut worst = [0usize; 4];
         for source in &sources {
             for frame in source.pcm.chunks_exact(FRAME_SAMPLES) {
+                let frame: &[i16; FRAME_SAMPLES] = frame.try_into().unwrap();
                 let (_, n) = allocations(|| tx.encode_pcm(frame).expect("frame length"));
-                *encode = n.max(*encode);
+                worst[0] = worst[0].max(n);
+                let (_, n) = allocations(|| tx_into.encode_into(frame, &mut wire).expect("size"));
+                worst[2] = worst[2].max(n);
             }
-            for frame in source.wire[ri].chunks_exact(rate.fec_frame_bytes()) {
+            for frame in source.wire[ri].chunks_exact(rate.frame_bytes()) {
                 let (_, n) = allocations(|| rx.decode_bits(frame).expect("frame length"));
-                *decode = n.max(*decode);
+                worst[1] = worst[1].max(n);
+                let (_, n) = allocations(|| rx_into.decode_into(frame, &mut pcm).expect("length"));
+                worst[3] = worst[3].max(n);
             }
         }
-    }
-    println!("worst (encode, decode) allocations per frame: {measured:?}");
-    for (ri, rate) in RATES.into_iter().enumerate() {
-        assert!(
-            measured[ri].0 <= PINNED[ri].0 && measured[ri].1 <= PINNED[ri].1,
-            "{rate:?}: (encode, decode) allocations per frame rose from {:?} to {:?}",
-            PINNED[ri],
-            measured[ri]
+        assert_eq!(
+            worst,
+            [VEC_API, VEC_API, INTO_API, INTO_API],
+            "{rate:?}: worst allocations per frame for \
+             [encode_pcm, decode_bits, encode_into, decode_into]"
         );
     }
 }

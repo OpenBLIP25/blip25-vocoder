@@ -37,6 +37,8 @@ const EXPECTED: &[(&str, u64)] = &[
     ("status_ramp/HalfRate3600x2450", 0x11ee7efe769623ad),
     ("soft_decode/FullRate7200x4400", 0xdcc845926c78752a),
     ("soft_decode/HalfRate3600x2450", 0x483741db463c395d),
+    ("soft_decode_noisy/FullRate7200x4400", 0x9978678aa293bfdf),
+    ("soft_decode_noisy/HalfRate3600x2450", 0x4d8854d4f2a8127a),
     ("garbage/FullRate7200x4400", 0x96a29acc1af016ba),
     ("garbage/FullRate4400x4400", 0x2840da1532424a80),
     ("garbage/HalfRate3600x2450", 0xb64e39a0ca3becbd),
@@ -153,12 +155,11 @@ fn status_ramp(sources: &[Source]) -> Vec<(String, u64)> {
 /// Soft-decision decode from soft bits whose confidence varies and whose sign
 /// is sometimes flipped.
 ///
-/// The base sign here is negative for a 1, which is the opposite of what
-/// `decode_soft` expects, so most frames reach the decoder inverted and this
-/// scenario pins the decoder's response to badly damaged input. It stays as it
-/// is because the hashes are pinned; `golden_corpus` checks soft decode of
-/// clean frames.
-fn soft_decode(sources: &[Source]) -> Vec<(String, u64)> {
+/// `decode_soft` takes a positive LLR as a 1. With `one_is_positive` the frames
+/// arrive as sent, with noise the soft FEC mostly repairs. Without it most
+/// frames arrive inverted, which pins the decoder's response to badly damaged
+/// input.
+fn soft_decode(sources: &[Source], one_is_positive: bool) -> Vec<(String, u64)> {
     FEC_RATES
         .iter()
         .map(|&(ri, rate)| {
@@ -173,7 +174,11 @@ fn soft_decode(sources: &[Source]) -> Vec<(String, u64)> {
                     let llrs: Vec<i8> = (0..n_llr)
                         .map(|b| {
                             let bit = (f[b / 8] >> (7 - b % 8)) & 1;
-                            let mut llr = if bit == 1 { -1i8 } else { 1 };
+                            let mut llr = if (bit == 1) == one_is_positive {
+                                1i8
+                            } else {
+                                -1
+                            };
                             if rng.below(wrong_one_in) == 0 {
                                 llr = -llr * (1 + rng.below(30) as i8);
                             } else {
@@ -185,7 +190,12 @@ fn soft_decode(sources: &[Source]) -> Vec<(String, u64)> {
                     out.extend(rx.decode_soft(&llrs).expect("llr count"));
                 }
             }
-            (format!("soft_decode/{rate:?}"), fnv1a(pcm_bytes(&out)))
+            let name = if one_is_positive {
+                "soft_decode_noisy"
+            } else {
+                "soft_decode"
+            };
+            (format!("{name}/{rate:?}"), fnv1a(pcm_bytes(&out)))
         })
         .collect()
 }
@@ -342,7 +352,8 @@ fn output_off_the_clean_path_is_unchanged() {
     let mut got = Vec::new();
     got.extend(bit_errors(&sources));
     got.extend(status_ramp(&sources));
-    got.extend(soft_decode(&sources));
+    got.extend(soft_decode(&sources, false));
+    got.extend(soft_decode(&sources, true));
     got.extend(garbage_frames());
     got.extend(tones());
     got.extend(awkward_encode());
