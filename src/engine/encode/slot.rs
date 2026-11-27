@@ -232,7 +232,7 @@ fn slot_band_weights(
         );
     }
 
-    log_weight8(out, &acc, 0, &shifts);
+    log_weight8(out, &acc, &shifts);
 }
 
 /// `0x10310b10` — eight-band `min(max(prev, next), cur)`, promoted to Q31.
@@ -319,10 +319,7 @@ fn voiced_scale8(dst: &mut [i32], src: &[i16], aux: &[i16], vmask: i16, a: i16, 
 /// clamped to `[0, 0x7fff]`. So a large magnitude gives a small weight — this
 /// is an inverse-energy weighting, and the `0xa934` offset is the log of the
 /// magnitude at which the weight reaches zero.
-///
-/// The original's third argument is never read; it is kept in the signature so
-/// the call site still lines up.
-fn log_weight8(out: &mut [i16], src: &[i32], _unused: u32, shifts: &[i16]) {
+fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
     for i in 0..8 {
         let hi = high16(shl_sat(src[i], shifts[i]));
         out[i] = if hi == 0 {
@@ -596,48 +593,48 @@ pub(crate) fn harmonic_log_mags(
 
 /// `0x103107b0` — spectral-envelope peak smear with leaky decay.
 ///
-/// Spreads a scaled version of `p3` into up to three low bins of `arr`
+/// Spreads a scaled version of `step` into up to three low bins of `arr`
 /// (`arr[0..4]`), taking the running max, then updates the scalar `state` with
-/// a leaky-integrator blend of `p3` and its previous value. `p3 >= 0x3334`
+/// a leaky-integrator blend of `step` and its previous value. `step >= 0x3334`
 /// skips the spread. `arr` must be ≥4 words.
-fn smooth_peak(arr: &mut [i16], state: &mut i16, p3: i16) {
+fn smooth_peak(arr: &mut [i16], state: &mut i16, step: i16) {
     let s2 = *state;
-    if p3 < 0x3334 {
+    if step < 0x3334 {
         let mut s7: i16 = 0;
-        if p3 < 0x199b {
-            s7 = (p3 < 0x1112) as i16 + 1;
+        if step < 0x199b {
+            s7 = (step < 0x1112) as i16 + 1;
         }
-        let mut iv: i32 = ((s7 as i32 + 1)
-            .wrapping_mul(p3 as i32)
+        let mut excess: i32 = ((s7 as i32 + 1)
+            .wrapping_mul(step as i32)
             .wrapping_mul(0x10000))
         .wrapping_add((s2 as i32).wrapping_mul(-0xcccc));
         loop {
-            let s4 = ((iv as u32) >> 16) as i16;
+            let s4 = ((excess as u32) >> 16) as i16;
             if s4 < 1 {
                 break;
             }
             let nxt = (arr[s7 as usize + 1] as i32).wrapping_mul(0x10000) as u32;
-            let prod = (p3 as i32).wrapping_mul(-0x3c00) as u32;
-            let uv5 = prod.wrapping_add(nxt);
-            let sat = if (((uv5 ^ prod) & (uv5 ^ nxt)) as i32) < 0 {
+            let prod = (step as i32).wrapping_mul(-0x3c00) as u32;
+            let sum = prod.wrapping_add(nxt);
+            let sat = if (((sum ^ prod) & (sum ^ nxt)) as i32) < 0 {
                 (((nxt as i32) < 0) as u32).wrapping_add(0x7fff_ffff)
             } else {
-                uv5
+                sum
             };
             let s3 = (sat >> 16) as i16;
             if arr[s7 as usize] < s3 {
                 arr[s7 as usize] = s3;
             }
             s7 -= 1;
-            iv = (s4 as i32)
+            excess = (s4 as i32)
                 .wrapping_mul(0x10000)
-                .wrapping_add((p3 as i32).wrapping_mul(-0x10000));
+                .wrapping_add((step as i32).wrapping_mul(-0x10000));
             if s7 < 0 {
                 break;
             }
         }
     }
-    *state = ((((p3 as i32).wrapping_mul(0xcccc) >> 3)
+    *state = ((((step as i32).wrapping_mul(0xcccc) >> 3)
         .wrapping_add((s2 as i32).wrapping_mul(0xe666)) as u32)
         >> 16) as i16;
 }

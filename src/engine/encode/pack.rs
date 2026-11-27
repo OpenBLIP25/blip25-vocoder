@@ -185,17 +185,35 @@ pub(crate) fn pack_frame(
     blk1[7] = ctx.env[(bi + 1) as usize];
     blk0[7] = ctx.env[bi as usize];
 
-    // The original's six 16-byte stack slots, in ascending address order:
-    // local_60, local_50, local_40, local_30, local_20, local_10.
+    // Six eight-word vectors, contiguous because the packer below indexes
+    // across them: weights, levels and clamped magnitudes for each half.
     let mut locals = [0i16; 48];
     if class == 1 {
-        let (l60, rest) = locals.split_at_mut(8);
-        let (l50, rest) = rest.split_at_mut(8);
-        let (l40, rest) = rest.split_at_mut(8);
-        let (l30, rest) = rest.split_at_mut(8);
-        let (l20, l10) = rest.split_at_mut(8);
-        slot_analysis(blk1, l50, l10, l30, 1, base as i32, &ctx.slot, tbl.blob);
-        slot_analysis(blk0, l60, l20, l40, 0, base as i32, &ctx.slot, tbl.blob);
+        let (weights0, rest) = locals.split_at_mut(8);
+        let (weights1, rest) = rest.split_at_mut(8);
+        let (levels0, rest) = rest.split_at_mut(8);
+        let (levels1, rest) = rest.split_at_mut(8);
+        let (clamped0, clamped1) = rest.split_at_mut(8);
+        slot_analysis(
+            blk1,
+            weights1,
+            clamped1,
+            levels1,
+            1,
+            base as i32,
+            &ctx.slot,
+            tbl.blob,
+        );
+        slot_analysis(
+            blk0,
+            weights0,
+            clamped0,
+            levels0,
+            0,
+            base as i32,
+            &ctx.slot,
+            tbl.blob,
+        );
     }
 
     let mut cursor = 0usize;
@@ -224,7 +242,6 @@ pub(crate) fn pack_frame(
             rate,
             blk0,
             blk1,
-            0,
             unit,
             peaks,
             class,
@@ -657,7 +674,6 @@ fn pack_pitch_and_voicing(
     rate: i16,
     cur: &mut [i16],
     prev: &mut [i16],
-    _unused_p6: i32,
     tone: i16,
     tone_amp: &[i16],
     class: i16,

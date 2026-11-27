@@ -387,32 +387,32 @@ fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, stride: i16, 
 
 /// `0x1031a140` — radix-2 butterfly, variant A.
 ///
-/// Reads a forward pair `p1[i1], p1[i1+1]` and a backward pair
-/// `p2[i2], p2[i2+1]` (i2 stepping down by 2 each iteration) and writes their
+/// Reads a forward pair `fwd[i1], fwd[i1+1]` and a backward pair
+/// `back[i2], back[i2+1]` (i2 stepping down by 2 each iteration) and writes their
 /// half-sum/half-difference combinations back. `n <= 0` is a no-op.
-fn butterfly_a(p1: &mut [i16], p2: &mut [i16], p2_start: usize, n: u16) {
-    butterfly(p1, p2, p2_start, n, false);
+fn butterfly_a(fwd: &mut [i16], back: &mut [i16], back_start: usize, n: u16) {
+    butterfly(fwd, back, back_start, n, false);
 }
 
 /// `0x10319ff0` — radix-2 butterfly, variant B.
 ///
 /// As [`butterfly_a`] but with a different sign pattern on the imaginary
-/// outputs (`p1[i1+1] = (s2-s4)/2`, `p2[i2+1] = (s3-s1)/2`).
-fn butterfly_b(p1: &mut [i16], p2: &mut [i16], p2_start: usize, n: u16) {
-    butterfly(p1, p2, p2_start, n, true);
+/// outputs (`fwd[i1+1] = (s2-s4)/2`, `back[i2+1] = (s3-s1)/2`).
+fn butterfly_b(fwd: &mut [i16], back: &mut [i16], back_start: usize, n: u16) {
+    butterfly(fwd, back, back_start, n, true);
 }
 
 /// The body shared by [`butterfly_a`] and [`butterfly_b`]: `flip` swaps the
 /// operand order of the two imaginary outputs, which is the only difference
 /// between the variants. The subtraction is done before the `>> 1`, so the two
 /// orders are not interchangeable and the flag cannot be folded into a negate.
-fn butterfly(p1: &mut [i16], p2: &mut [i16], p2_start: usize, n: u16, flip: bool) {
+fn butterfly(fwd: &mut [i16], back: &mut [i16], back_start: usize, n: u16, flip: bool) {
     if (n as i16) <= 0 {
         return;
     }
     let n = n as usize;
-    let backward = &mut p2[p2_start + 2 - 2 * n..p2_start + 2];
-    for (a, b) in p1[..2 * n]
+    let backward = &mut back[back_start + 2 - 2 * n..back_start + 2];
+    for (a, b) in fwd[..2 * n]
         .chunks_exact_mut(2)
         .zip(backward.rchunks_exact_mut(2))
     {

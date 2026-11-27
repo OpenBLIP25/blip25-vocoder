@@ -86,7 +86,7 @@ pub(crate) fn pitch_voicing_frame(
 
     let v = {
         let (a, b) = st.split_at_mut(0x311);
-        pitch_track_frame(&mut a[0x30a..], b, corr, energy, 0, first, 0, flag)
+        pitch_track_frame(&mut a[0x30a..], b, corr, energy, first, flag)
     };
 
     st[0x48f] = st[0x48e];

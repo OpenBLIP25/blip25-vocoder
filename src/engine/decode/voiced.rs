@@ -37,7 +37,7 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 ///    result is faded **out** into `acc` by [`ramp_mix`].
 /// 4. The scratch is cleared and the current frame's spectrum built:
 ///    [`build_voiced_spectrum`] (`0x10319140`) with tag 2 (and a starting
-///    harmonic taken from the Q15 ratio `p6 / w0`) for the leading partial
+///    harmonic taken from the Q15 ratio `kmin_freq / w0`) for the leading partial
 ///    harmonic, then, if the current frame is voiced, again with tags `0..1`
 ///    for the full bank. The phase state is advanced either by halving it —
 ///    when `refine_pitch` reported the "pitch halved" flag — or by
@@ -67,7 +67,7 @@ pub(crate) fn synthesise_voiced_subframe(
     cur: &[i16],
     cur_tags: &[i16],
     prev: &[i16],
-    p6: i16,
+    kmin_freq: i16,
     cos_tbl: &[i16],
 ) {
     let mut last_pos = state[0xaa];
@@ -138,7 +138,7 @@ pub(crate) fn synthesise_voiced_subframe(
     // `-(w0 << 5)`: the decompiler's `& 0x7ffffff == 0x4000000` test is a
     // saturation guard for a `neg` that an `i16` operand can never trigger.
     let w_prev = ((cur[6] as i32) << 5).wrapping_neg();
-    let kmin = ratio_q15(p6, cur[6]) as u16 as i16;
+    let kmin = ratio_q15(kmin_freq, cur[6]) as u16 as i16;
     let voiced_cnt = {
         let (head, tail) = state.split_at_mut(0xe5);
         let (ex, spec) = tail.split_at_mut(1);
@@ -261,88 +261,88 @@ pub(crate) fn synthesise_voiced_subframe(
 
 /// `0x103193d0` — pitch/energy candidate refinement.
 ///
-/// Depending on the voicing flags `p8`/`p9`, picks between two pitch estimates
-/// `p6`/`p7` (or a doubled/halved variant, flagging the choice in the three
-/// output words), forms an energy term, adds the bias `param_1`, and returns it
-/// block-normalised. `out_r` receives the chosen pitch; `out_f3/4/5` the flags.
+/// Depending on the voicing flags `prev_voiced`/`cur_voiced`, picks between two pitch estimates
+/// `w0_prev`/`w0_cur` (or a doubled/halved variant, flagging the choice in the three
+/// output words), forms an energy term, adds the bias `phase`, and returns it
+/// block-normalised. `out_w0` receives the chosen pitch; `out_delta/4/5` the flags.
 #[inline(never)]
 fn refine_pitch(
-    param_1: i32,
-    out_r: &mut i16,
-    out_f3: &mut i16,
-    out_f4: &mut i16,
-    out_f5: &mut i16,
-    p6: i16,
-    p7: i16,
-    p8: i16,
-    p9: i16,
-    p10: i16,
+    phase: i32,
+    out_w0: &mut i16,
+    out_delta: &mut i16,
+    out_halved: &mut i16,
+    out_doubled: &mut i16,
+    w0_prev: i16,
+    w0_cur: i16,
+    prev_voiced: i16,
+    cur_voiced: i16,
+    n: i16,
 ) -> i32 {
-    *out_r = p6;
-    *out_f3 = 0;
-    *out_f4 = 0;
-    *out_f5 = 0;
+    *out_w0 = w0_prev;
+    *out_delta = 0;
+    *out_halved = 0;
+    *out_doubled = 0;
 
-    let mut param_6 = p6;
-    let mut iv5: i32;
-    let mut uv2: u32 = 0;
+    let mut w_from = w0_prev;
+    let mut adv: i32;
+    let mut acc: u32 = 0;
     let mut go_final = false;
 
-    if p8 == 0 {
-        if p9 == 0 {
-            iv5 = 0;
+    if prev_voiced == 0 {
+        if cur_voiced == 0 {
+            adv = 0;
             go_final = true;
         } else {
-            *out_r = p7;
-            param_6 = p7;
-            iv5 = param_6 as i32 * p10 as i32;
+            *out_w0 = w0_cur;
+            w_from = w0_cur;
+            adv = w_from as i32 * n as i32;
         }
-    } else if p9 == 0 {
-        iv5 = param_6 as i32 * p10 as i32;
+    } else if cur_voiced == 0 {
+        adv = w_from as i32 * n as i32;
     } else {
-        let mut param_7 = p7;
-        let ip7 = p7 as i32;
-        let ip6 = p6 as i32;
-        if param_6 < ((ip7.wrapping_mul(0x9998) as u32 >> 16) as i16)
-            && ((ip7.wrapping_mul(0x6666) as u32 >> 16) as i16) < param_6
-            && param_6 < 0x4000
+        let mut w_to = w0_cur;
+        let w_cur32 = w0_cur as i32;
+        let w_prev32 = w0_prev as i32;
+        if w_from < ((w_cur32.wrapping_mul(0x9998) as u32 >> 16) as i16)
+            && ((w_cur32.wrapping_mul(0x6666) as u32 >> 16) as i16) < w_from
+            && w_from < 0x4000
         {
-            param_7 = p7 >> 1;
-            *out_f4 = 1;
-        } else if ((ip6.wrapping_mul(0x6aaa) as u32 >> 16) as i16) < param_7
-            && param_7 < ((ip6.wrapping_mul(0xa000u32 as i32) as u32 >> 16) as i16)
-            && param_7 < 0x4000
+            w_to = w0_cur >> 1;
+            *out_halved = 1;
+        } else if ((w_prev32.wrapping_mul(0x6aaa) as u32 >> 16) as i16) < w_to
+            && w_to < ((w_prev32.wrapping_mul(0xa000u32 as i32) as u32 >> 16) as i16)
+            && w_to < 0x4000
         {
-            param_7 = (ip7.wrapping_shl(0x11) as u32 >> 16) as i16;
-            *out_f5 = 1;
+            w_to = (w_cur32.wrapping_shl(0x11) as u32 >> 16) as i16;
+            *out_doubled = 1;
         }
-        *out_f3 = ((param_7 as i32)
+        *out_delta = ((w_to as i32)
             .wrapping_mul(0x10000)
-            .wrapping_add(ip6.wrapping_mul(-0x10000)) as u32
+            .wrapping_add(w_prev32.wrapping_mul(-0x10000)) as u32
             >> 16) as i16;
-        iv5 = ((((((param_7 as i32) << 16) >> 1).wrapping_add(ip6.wrapping_mul(0x10000) >> 1))
+        adv = ((((((w_to as i32) << 16) >> 1).wrapping_add(w_prev32.wrapping_mul(0x10000) >> 1))
             as u32
             >> 16) as i16 as i32)
-            .wrapping_mul(p10 as i32);
+            .wrapping_mul(n as i32);
     }
 
     if !go_final {
-        uv2 = (iv5.wrapping_mul(2) >> 4).wrapping_add(param_1) as u32;
-        if uv2 == 0 {
-            iv5 = 0;
-            uv2 = 0xf;
+        acc = (adv.wrapping_mul(2) >> 4).wrapping_add(phase) as u32;
+        if acc == 0 {
+            adv = 0;
+            acc = 0xf;
         } else {
-            let nrm = (norm_scan(uv2 as i32) as u32) & 0xffff;
-            iv5 = uv2.wrapping_shl(nrm & 0x1f) as i32;
-            uv2 = 0xfu32.wrapping_sub(nrm) & 0xffff;
+            let nrm = (norm_scan(acc as i32) as u32) & 0xffff;
+            adv = acc.wrapping_shl(nrm & 0x1f) as i32;
+            acc = 0xfu32.wrapping_sub(nrm) & 0xffff;
         }
     }
 
-    let diff = uv2.wrapping_sub(0xf);
+    let diff = acc.wrapping_sub(0xf);
     let s4 = diff as i16;
     // The original masks the count out of `diff`'s low byte; that agrees with
     // `s4` modulo 32, so this is just the library's signed shift.
-    shift32(iv5, s4)
+    shift32(adv, s4)
 }
 
 /// `0x10319570` — advance the interpolated pitch state by one half-frame.

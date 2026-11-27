@@ -549,63 +549,63 @@ fn tone_detect(
 
 /// `0x10315cc0` — pick the band index maximising a (difference of) energy sum.
 ///
-/// For each of `p2` candidate bands described by `pairs` (a start index and a
+/// For each of `count` candidate bands described by `pairs` (a start index and a
 /// span), sums 64-bit energies from `energy`, optionally subtracting a second
-/// span when the band exceeds `p5`, and records the argmax. Writes the winning
+/// span when the band exceeds `split`, and records the argmax. Writes the winning
 /// band index to `out`. `energy` is 32-bit; indices come from `pairs` and
-/// `p5`, so callers keep them in range.
-fn pick_best_band(out: &mut i16, p2: i16, energy: &[i32], pairs: &[i16], p5: i16) {
-    let mut uv6: u32 = 0xffff_ffff;
-    let mut local_20: u32 = 0xffff_ffff;
-    let mut s9: i16 = 0;
-    let mut s4: i16 = 0;
-    let mut s2: i16 = 0;
-    if p2 > 0 {
-        let iv10 = p5 as i32;
+/// `split`, so callers keep them in range.
+fn pick_best_band(out: &mut i16, count: i16, energy: &[i32], pairs: &[i16], split: i16) {
+    let mut best: u32 = 0xffff_ffff;
+    let mut best_saved: u32 = 0xffff_ffff;
+    let mut best_idx: i16 = 0;
+    let mut idx: i16 = 0;
+    let mut span: i16 = 0;
+    if count > 0 {
+        let split32 = split as i32;
         let mut pi = 0usize;
         loop {
-            let iv5 = pairs[pi] as i32;
-            let mut local_8: u32 = 0;
-            s2 = (((pairs[pi + 1] as i32)
+            let start = pairs[pi] as i32;
+            let mut sum_lo: u32 = 0;
+            span = (((pairs[pi + 1] as i32)
                 .wrapping_mul(0x10000)
-                .wrapping_add(iv5.wrapping_mul(-0x10000)) as u32)
+                .wrapping_add(start.wrapping_mul(-0x10000)) as u32)
                 >> 16) as i16;
-            let mut iv8 = iv10 + s2 as i32;
-            let mut cnt = ((iv8.wrapping_mul(0x10000) >> 16) as u32) & 0xffff;
-            let mut istk: i32 = 0;
-            if (iv8 as i16) > 0 {
-                let mut k = iv5 as usize;
+            let mut len = split32 + span as i32;
+            let mut cnt = ((len.wrapping_mul(0x10000) >> 16) as u32) & 0xffff;
+            let mut sum_hi: i32 = 0;
+            if (len as i16) > 0 {
+                let mut k = start as usize;
                 loop {
                     let val = energy[k] as u32;
                     k += 1;
-                    let (s, carry) = local_8.overflowing_add(val);
-                    local_8 = s;
-                    istk = istk
+                    let (s, carry) = sum_lo.overflowing_add(val);
+                    sum_lo = s;
+                    sum_hi = sum_hi
                         .wrapping_add(val as i32 >> 0x1f)
                         .wrapping_add(carry as i32);
                     cnt -= 1;
-                    uv6 = local_20;
+                    best = best_saved;
                     if cnt == 0 {
                         break;
                     }
                 }
             }
-            let mut acc = (local_8 >> 3) | ((istk as u32) << 0x1d);
-            if p5 < s2 {
-                iv8 = (s2 as i32)
+            let mut acc = (sum_lo >> 3) | ((sum_hi as u32) << 0x1d);
+            if split < span {
+                len = (span as i32)
                     .wrapping_mul(0x10000)
-                    .wrapping_add(iv10.wrapping_mul(-0x10000));
-                let mut cnt2 = ((iv8 >> 16) as u32) & 0xffff;
-                local_8 = 0;
-                istk = 0;
-                if (((iv8 as u32) >> 16) as i16) > 0 {
-                    let mut k = (iv10 + iv5) as usize;
+                    .wrapping_add(split32.wrapping_mul(-0x10000));
+                let mut cnt2 = ((len >> 16) as u32) & 0xffff;
+                sum_lo = 0;
+                sum_hi = 0;
+                if (((len as u32) >> 16) as i16) > 0 {
+                    let mut k = (split32 + start) as usize;
                     loop {
                         let val = energy[k] as u32;
                         k += 1;
-                        let (s, carry) = local_8.overflowing_add(val);
-                        local_8 = s;
-                        istk = istk
+                        let (s, carry) = sum_lo.overflowing_add(val);
+                        sum_lo = s;
+                        sum_hi = sum_hi
                             .wrapping_add(val as i32 >> 0x1f)
                             .wrapping_add(carry as i32);
                         cnt2 -= 1;
@@ -614,23 +614,23 @@ fn pick_best_band(out: &mut i16, p2: i16, energy: &[i32], pairs: &[i16], p5: i16
                         }
                     }
                 }
-                acc = acc.wrapping_sub((local_8 >> 3) | ((istk as u32) << 0x1d));
-                uv6 = local_20;
+                acc = acc.wrapping_sub((sum_lo >> 3) | ((sum_hi as u32) << 0x1d));
+                best = best_saved;
             }
-            if (uv6 as i32) <= (acc as i32) {
-                uv6 = acc;
-                local_20 = acc;
-                s9 = s4;
+            if (best as i32) <= (acc as i32) {
+                best = acc;
+                best_saved = acc;
+                best_idx = idx;
             }
-            s4 += 1;
+            idx += 1;
             pi += 2;
-            s2 = s9;
-            if s4 >= p2 {
+            span = best_idx;
+            if idx >= count {
                 break;
             }
         }
     }
-    *out = s2;
+    *out = span;
 }
 
 /// `0x10315b00` — decide whether a weighted spectrum is concentrated enough.
@@ -923,19 +923,28 @@ fn dual_peak_gate(
     }
 }
 
-/// `0x10315970` — weighted-slope peak test over `a[1..p3]`.
+/// `0x10315970` — weighted-slope peak test over `a[1..n]`.
 ///
-/// Forms `2 * sum(k * a[k])`, block-shifts it by `p2 - p5`, adds linear terms
-/// in `p4`, and compares the magnitude against a `p8`-scaled threshold.
-/// Returns the boolean comparison (false when `p4 <= 0`).
-fn peak_test(a: &[i16], p2: i16, p3: i16, p4: i16, p5: i16, p6: i16, p7: i16, p8: i16) -> bool {
+/// Forms `2 * sum(k * a[k])`, block-shifts it by `exp - ref_exp`, adds linear terms
+/// in `gate`, and compares the magnitude against a `thresh`-scaled threshold.
+/// Returns the boolean comparison (false when `gate <= 0`).
+fn peak_test(
+    a: &[i16],
+    exp: i16,
+    n: i16,
+    gate: i16,
+    ref_exp: i16,
+    lin: i16,
+    centre: i16,
+    thresh: i16,
+) -> bool {
     let mut result = false;
-    if p4 > 0 {
+    if gate > 0 {
         let mut acc: i32 = 0;
-        if p3 > 1 {
+        if n > 1 {
             let mut mult: i32 = 1;
             let mut idx = 0usize;
-            let mut cnt = (p3 - 1) as u16;
+            let mut cnt = (n - 1) as u16;
             loop {
                 idx += 1;
                 acc = acc.wrapping_add((a[idx] as i32).wrapping_mul(mult).wrapping_mul(2));
@@ -946,7 +955,7 @@ fn peak_test(a: &[i16], p2: i16, p3: i16, p4: i16, p5: i16, p6: i16, p7: i16, p8
                 }
             }
         }
-        let shift = p2 - p5;
+        let shift = exp - ref_exp;
         if shift < 0 {
             if shift < -0x1e {
                 acc >>= 0x1f;
@@ -956,17 +965,17 @@ fn peak_test(a: &[i16], p2: i16, p3: i16, p4: i16, p5: i16, p6: i16, p7: i16, p8
         } else {
             acc = acc.wrapping_shl(shift as u32 & 0x1f);
         }
-        let iv2 = (p6 as i32).wrapping_mul(p4 as i32).wrapping_mul(2);
-        let uv5 = iv2 >> 9;
+        let lin_term = (lin as i32).wrapping_mul(gate as i32).wrapping_mul(2);
+        let lin_scaled = lin_term >> 9;
         acc = acc
-            .wrapping_add((p7 as i32).wrapping_mul(p4 as i32).wrapping_mul(2))
-            .wrapping_sub(uv5);
+            .wrapping_add((centre as i32).wrapping_mul(gate as i32).wrapping_mul(2))
+            .wrapping_sub(lin_scaled);
         if acc < 0 {
             acc = if acc == i32::MIN { 0x7fff_ffff } else { -acc };
         }
-        let t1 = (((uv5 as u32 & 0xffff) as i32).wrapping_mul(p8 as i32)) >> 0xf;
-        let t2 = ((iv2 >> 0x19) as i16 as i32)
-            .wrapping_mul(p8 as i32)
+        let t1 = (((lin_scaled as u32 & 0xffff) as i32).wrapping_mul(thresh as i32)) >> 0xf;
+        let t2 = ((lin_term >> 0x19) as i16 as i32)
+            .wrapping_mul(thresh as i32)
             .wrapping_mul(2);
         result = acc < (t1.wrapping_add(t2) >> 5);
     }

@@ -314,46 +314,46 @@ pub(crate) fn mant_exp_gt(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
     (m2 as i32) / 0x8001 + ((m2 as i32) >> 31) < a
 }
 
-/// `0x1030a4f0` — compare two block-floating values `p1·2^p2` and `p3·2^p4`.
+/// `0x1030a4f0` — compare two block-floating values `m1·2^e1` and `m2·2^e2`.
 ///
-/// Returns whether `p1·2^p2 < p3·2^p4`, aligning the two by their exponent
+/// Returns whether `m1·2^e1 < m2·2^e2`, aligning the two by their exponent
 /// difference (with the usual TI shift clamps and a `/0x8001` fallback for
 /// large gaps). Zero mantissas fold the exponent handling accordingly.
-pub(crate) fn compare_scaled(p1: i16, p2: i16, p3: i16, p4: i16) -> bool {
-    let iv1 = p1 as i32;
-    let iv2 = iv1.wrapping_mul(0x10000);
-    let mut s5 = p4;
-    if iv2 != 0 {
-        s5 = p2;
+pub(crate) fn compare_scaled(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
+    let a = m1 as i32;
+    let a_hi = a.wrapping_mul(0x10000);
+    let mut exp_a = e2;
+    if a_hi != 0 {
+        exp_a = e1;
     }
-    let iv3 = p3 as i32;
-    let iv4 = iv3.wrapping_mul(0x10000);
-    let mut d = p4;
-    if iv4 == 0 {
-        d = s5;
+    let b = m2 as i32;
+    let b_hi = b.wrapping_mul(0x10000);
+    let mut d = e2;
+    if b_hi == 0 {
+        d = exp_a;
     }
-    d = d.wrapping_sub(s5);
+    d = d.wrapping_sub(exp_a);
     if d > 0 {
         d = d.wrapping_neg();
         if d > -0x21 {
             if d > -1 {
-                return iv2.wrapping_shl(d as u32 & 0x1f) < iv4;
+                return a_hi.wrapping_shl(d as u32 & 0x1f) < b_hi;
             }
             if d > -0x1f {
-                return (iv2 >> ((-(d as i32)) as u32 & 0x1f)) < iv4;
+                return (a_hi >> ((-(d as i32)) as u32 & 0x1f)) < b_hi;
             }
         }
-        return (iv1 / 0x8001 + (iv1 >> 0x1f)) < iv4;
+        return (a / 0x8001 + (a >> 0x1f)) < b_hi;
     }
     if d > -0x21 {
         if d > -1 {
-            return iv2 < iv4.wrapping_shl(d as u32 & 0x1f);
+            return a_hi < b_hi.wrapping_shl(d as u32 & 0x1f);
         }
         if d > -0x1f {
-            return iv2 < (iv4 >> ((-(d as i32)) as u32 & 0x1f));
+            return a_hi < (b_hi >> ((-(d as i32)) as u32 & 0x1f));
         }
     }
-    iv2 < (iv3 / 0x8001 + (iv3 >> 0x1f))
+    a_hi < (b / 0x8001 + (b >> 0x1f))
 }
 
 /// `0x1030aec0` — scale `x` by `2^(exp - 15)` and round the result *up* to a

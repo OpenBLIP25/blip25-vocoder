@@ -372,20 +372,20 @@ fn band_voicing_tracker(
     peak: &mut i16,
     gain: i16,
 ) -> u16 {
-    let mut acc_m: i16 = 0; // local_54
-    let mut acc_e: i16 = 0; // local_80
-    let mut noise_m: i16 = 0; // local_5c
-    let mut noise_e: i16 = 0; // local_64
-    let mut cur_m: i16 = 0; // local_28
-    let mut cur_e: i16 = 0; // local_30
-    let mut peak_e: i16 = 0; // local_68
-    let mut dist_m: i16 = 0; // local_44
-    let mut dist_e: i16 = 0; // local_40
-    let mut wsum_m: i16 = 32000; // local_50
-    let mut wsum_e: i16 = 10; // local_4c
-    let mut prev_m: i16 = 0; // local_74
-    let mut prev_e: i16 = 0; // local_7c
-    let mut out_at: usize = 0x81; // local_58 = state + 0x102
+    let mut acc_m: i16 = 0;
+    let mut acc_e: i16 = 0;
+    let mut noise_m: i16 = 0;
+    let mut noise_e: i16 = 0;
+    let mut cur_m: i16 = 0;
+    let mut cur_e: i16 = 0;
+    let mut peak_e: i16 = 0;
+    let mut dist_m: i16 = 0;
+    let mut dist_e: i16 = 0;
+    let mut wsum_m: i16 = 32000;
+    let mut wsum_e: i16 = 10;
+    let mut prev_m: i16 = 0;
+    let mut prev_e: i16 = 0;
+    let mut out_at: usize = 0x81; // state + 0x102
 
     *peak = 0;
 
@@ -445,10 +445,10 @@ fn band_voicing_tracker(
         ) as u16;
         e_sum = e_sum.wrapping_sub(1);
 
-        let mut lac = state[0x29 + i] as u16; // retained level mantissa
-        let mut la0 = state[0x39 + i] as u16; // retained level exponent
-        let mut l94 = state[0x49 + i] as u16;
-        let mut la4 = state[0x59 + i] as u16;
+        let mut floor_m = state[0x29 + i] as u16; // retained level mantissa
+        let mut floor_e = state[0x39 + i] as u16; // retained level exponent
+        let mut min_m = state[0x49 + i] as u16;
+        let mut min_e = state[0x59 + i] as u16;
 
         let mut d_mant: i16 = 0;
         let mut d_exp: i16 = 0;
@@ -465,27 +465,27 @@ fn band_voicing_tracker(
         ) as u16 as i16;
 
         let mut thr_e: i16 = 0;
-        let thr = add_norm(lac as i16, la0 as i16, step as i16, 7, &mut thr_e) as u16;
+        let thr = add_norm(floor_m as i16, floor_e as i16, step as i16, 7, &mut thr_e) as u16;
 
         let hang = state[0x9c]; // state + 0x138
         let ret: u16;
         if hang < 8 {
-            let mut c = l94 as i16;
-            let mut ag = la4 as i16;
-            let mut v = lac as i16;
-            let mut e = la0;
+            let mut c = min_m as i16;
+            let mut ag = min_e as i16;
+            let mut v = floor_m as i16;
+            let mut e = floor_e;
             ret = update_pitch_track(
                 &mut v, &mut e, &mut c, &mut ag, log_m, log_e, passthru, hang,
             ) as u16;
-            lac = v as u16;
-            la0 = e;
-            l94 = c as u16;
-            la4 = ag as u16;
+            floor_m = v as u16;
+            floor_e = e;
+            min_m = c as u16;
+            min_e = ag as u16;
         } else if compare_scaled(log_m, log_e, thr as i16, thr_e) {
-            let mut oa = l94 as i16;
-            let mut ob = la4 as i16;
-            let mut v = lac as i16;
-            let mut e = la0;
+            let mut oa = min_m as i16;
+            let mut ob = min_e as i16;
+            let mut v = floor_m as i16;
+            let mut e = floor_e;
             ret = blend_toward(
                 &mut v,
                 &mut e,
@@ -495,32 +495,32 @@ fn band_voicing_tracker(
                 log_e as u16,
                 passthru as u16,
             );
-            lac = v as u16;
-            la0 = e;
-            l94 = oa as u16;
-            la4 = ob as u16;
+            floor_m = v as u16;
+            floor_e = e;
+            min_m = oa as u16;
+            min_e = ob as u16;
         } else {
             let age = state[0x69 + i]; // state + 0xd2
             if age > 0 {
-                let mut m = l94 as i16;
-                let mut e = la4 as i16;
+                let mut m = min_m as i16;
+                let mut e = min_e as i16;
                 ret = track_level_ar(&mut m, &mut e, log_m, log_e, age as i32, step as i16) as u16;
-                l94 = m as u16;
-                la4 = e as u16;
+                min_m = m as u16;
+                min_e = e as u16;
             } else {
-                lac = l94;
-                la0 = la4;
+                floor_m = min_m;
+                floor_e = min_e;
                 ret = passthru as u16;
-                l94 = 0x7fff;
-                la4 = 5;
+                min_m = 0x7fff;
+                min_e = 5;
             }
         }
 
         state[0x69 + i] = ret as i16;
-        state[0x49 + i] = l94 as i16;
-        state[0x59 + i] = la4 as i16;
-        state[0x29 + i] = lac as i16;
-        state[0x39 + i] = la0 as i16;
+        state[0x49 + i] = min_m as i16;
+        state[0x59 + i] = min_e as i16;
+        state[0x29 + i] = floor_m as i16;
+        state[0x39 + i] = floor_e as i16;
         write_i32(state, 2 * i, new[i]);
 
         let mut diff_m: i16 = 0;
@@ -532,8 +532,8 @@ fn band_voicing_tracker(
             &mut wsum_e,
             &mut diff_m,
             &mut diff_e,
-            lac as i16,
-            la0 as i16,
+            floor_m as i16,
+            floor_e as i16,
             log_m,
             log_e,
             m_sum as i16,
@@ -550,8 +550,8 @@ fn band_voicing_tracker(
             e_sum,
             log_m,
             log_e,
-            lac as i16,
-            la0 as i16,
+            floor_m as i16,
+            floor_e as i16,
             &mut cur_m,
             &mut cur_e,
             peak,
@@ -944,8 +944,8 @@ fn noise_track_update(
 
     let mut e8b = 0i16;
     let nm = add_norm(*cur_m, *cur_e, out_m, lc, &mut e8b);
-    let mut lc2 = 0i16;
-    let s = sub_norm(*max_m, *max_e, nm, e8b, &mut lc2);
+    let mut diff_e = 0i16;
+    let s = sub_norm(*max_m, *max_e, nm, e8b, &mut diff_e);
     if s > 0 {
         *max_m = nm;
         *max_e = e8b;

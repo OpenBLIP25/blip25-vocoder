@@ -568,21 +568,21 @@ pub(crate) fn align_block_exp(dst: &mut [i16], src: &[i16], exps: &[i16], n: i16
 
 /// `0x1030f820` — block-exponent aligned saturating add of two 32-bit vectors.
 ///
-/// `dst[i] = sat(a[i] << (p3-max) + b[i] << (p5-max))`, where `max = max(p3,p5)`
+/// `dst[i] = sat(a[i] << (exp_a-max) + b[i] << (exp_b-max))`, where `max = max(exp_a,exp_b)`
 /// (so both shifts are ≤ 0), with 32-bit signed-saturating add. Returns `max`,
 /// the common exponent. `n <= 0` returns `max` without touching `dst`.
 pub(crate) fn block_add_sat(
     dst: &mut [i32],
     a: &[i32],
     b: &[i32],
-    p3: i16,
-    p5: i16,
+    exp_a: i16,
+    exp_b: i16,
     n: u16,
 ) -> i16 {
-    let s1 = if p3 <= p5 { p5 } else { p3 };
+    let max_exp = if exp_a <= exp_b { exp_b } else { exp_a };
     if (n as i16) > 0 {
-        let sh_a = p3 - s1;
-        let sh_b = p5 - s1;
+        let sh_a = exp_a - max_exp;
+        let sh_b = exp_b - max_exp;
         for i in 0..n as usize {
             let ua = shift32(a[i], sh_a) as u32;
             let ub = shift32(b[i], sh_b) as u32;
@@ -595,7 +595,7 @@ pub(crate) fn block_add_sat(
             dst[i] = res as i32;
         }
     }
-    s1
+    max_exp
 }
 
 /// `0x1031b110` — accumulate one 32-bit vector into another after aligning

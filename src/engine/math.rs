@@ -80,52 +80,48 @@ pub(crate) fn log2_q11(x: i16) -> i32 {
 /// curve), renormalises the result, and folds the two exponents into `*exp`
 /// (scaled by 1/4). `tbl` must be the 4 `i16` at `0x1037f970` (indices 1..3
 /// are used). Returns the mantissa; `x == 0` returns 0 with `*exp = 0`.
-fn log2_transform(param_1: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
-    if param_1 == 0 {
+fn log2_transform(x: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
+    if x == 0 {
         *exp = 0;
         return 0;
     }
-    let uv = if (param_1 as i32) < 0 {
-        !param_1
-    } else {
-        param_1
-    };
-    // Top set bit of `uv`; the original's guarded scan leaves 31 for zero.
-    let i1: i32 = 31 - (uv.leading_zeros() & 31) as i32;
-    let iv3 = ((param_1 << ((0x1e - i1) as u32 & 0x1f)) >> 0x10) as i16 as i32;
+    let mag = if (x as i32) < 0 { !x } else { x };
+    // Top set bit of `mag`; the original's guarded scan leaves 31 for zero.
+    let top: i32 = 31 - (mag.leading_zeros() & 31) as i32;
+    let m = ((x << ((0x1e - top) as u32 & 0x1f)) >> 0x10) as i16 as i32;
 
-    let m1 = (iv3.wrapping_mul(-0x1f1a) as u32).wrapping_add(0x8000) & 0xffff_0000;
+    let m1 = (m.wrapping_mul(-0x1f1a) as u32).wrapping_add(0x8000) & 0xffff_0000;
     let h1 = ((m1.wrapping_add(0x3f26_0000) >> 16) as u16 as i16) as i32;
-    let m2 = (h1.wrapping_mul(iv3).wrapping_mul(2) as u32).wrapping_add(0x8000) & 0xffff_0000;
+    let m2 = (h1.wrapping_mul(m).wrapping_mul(2) as u32).wrapping_add(0x8000) & 0xffff_0000;
     let h2 = ((m2.wrapping_add(0x9292_0000) >> 16) as u16 as i16) as i32;
-    let m3 = (h2.wrapping_mul(iv3).wrapping_mul(2) as u32).wrapping_add(0x8000) & 0xffff_0000;
+    let m3 = (h2.wrapping_mul(m).wrapping_mul(2) as u32).wrapping_add(0x8000) & 0xffff_0000;
     let h3 = ((m3.wrapping_add(0x7b83_0000) >> 16) as u16 as i16) as i32;
-    let t = h3.wrapping_mul(iv3).wrapping_mul(2).wrapping_add(0x8000);
-    let mut uv2 = (((t >> 1) as u32) & 0xffff_8000).wrapping_add(0x2128_8000);
+    let t = h3.wrapping_mul(m).wrapping_mul(2).wrapping_add(0x8000);
+    let mut acc = (((t >> 1) as u32) & 0xffff_8000).wrapping_add(0x2128_8000);
 
-    let uv4_norm: u32 = if uv2 == 0 {
+    let norm: u32 = if acc == 0 {
         0
     } else {
-        let u = if (uv2 as i32) < 0 { !uv2 } else { uv2 };
-        let i3: i32 = 31 - (u.leading_zeros() & 31) as i32;
-        (0x1eu32.wrapping_sub(i3 as u32)) & 0xffff
+        let u = if (acc as i32) < 0 { !acc } else { acc };
+        let top2: i32 = 31 - (u.leading_zeros() & 31) as i32;
+        (0x1eu32.wrapping_sub(top2 as u32)) & 0xffff
     };
-    uv2 = uv2.wrapping_shl(uv4_norm & 0x1f);
+    acc = acc.wrapping_shl(norm & 0x1f);
 
-    let mut uv4 = (((*exp).wrapping_sub((0x1e - i1) as i16)) as u16 as u32)
-        .wrapping_add(1u32.wrapping_sub(uv4_norm));
-    let mut s5 = uv4 as i16;
-    uv4 &= 3;
-    if uv4 != 0 {
-        uv2 = ((tbl[uv4 as usize] as i32)
-            .wrapping_mul((uv2 >> 16) as i16 as i32)
+    let mut e = (((*exp).wrapping_sub((0x1e - top) as i16)) as u16 as u32)
+        .wrapping_add(1u32.wrapping_sub(norm));
+    let mut exp_sum = e as i16;
+    e &= 3;
+    if e != 0 {
+        acc = ((tbl[e as usize] as i32)
+            .wrapping_mul((acc >> 16) as i16 as i32)
             .wrapping_mul(2)
             .wrapping_add(0x8000) as u32)
             & 0xffff_0000;
-        s5 += 1;
+        exp_sum += 1;
     }
-    *exp = (s5 + 3) >> 2;
-    uv2
+    *exp = (exp_sum + 3) >> 2;
+    acc
 }
 
 /// The four `i16` at `0x1037f970` — the 2^(k/4) fixup factors

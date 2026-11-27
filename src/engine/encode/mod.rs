@@ -150,30 +150,30 @@ fn set_agc_defaults(st: &mut [i16], a: i16, b: i16, c: i16) {
 /// initialization path and has no other caller in scope.
 fn set_agc_params(
     st: &mut [i16],
-    p2: i16,
-    p3: i16,
-    p4: i16,
-    p5: i16,
-    p6: i16,
-    p7: i16,
-    p8: i16,
-    p9: i16,
-    p10: i16,
-    p11: i16,
+    level: i16,
+    q8_2: i16,
+    q8_3: i16,
+    q8_4: i16,
+    raw_5: i16,
+    raw_6: i16,
+    raw_7: i16,
+    raw_8: i16,
+    q8_9: i16,
+    q8_10: i16,
 ) {
     const W: usize = 0x16a2 / 2;
-    let v = p2.wrapping_add(4).wrapping_mul(0x100);
+    let v = level.wrapping_add(4).wrapping_mul(0x100);
     st[W] = v;
     st[W + 1] = v;
-    st[W + 2] = p3.wrapping_mul(0x100);
-    st[W + 3] = p4.wrapping_mul(0x100);
-    st[W + 4] = p5.wrapping_mul(0x100);
-    st[W + 5] = p6;
-    st[W + 6] = p7;
-    st[W + 7] = p8;
-    st[W + 8] = p9;
-    st[W + 9] = p10.wrapping_mul(0x100);
-    st[W + 10] = p11.wrapping_mul(0x100);
+    st[W + 2] = q8_2.wrapping_mul(0x100);
+    st[W + 3] = q8_3.wrapping_mul(0x100);
+    st[W + 4] = q8_4.wrapping_mul(0x100);
+    st[W + 5] = raw_5;
+    st[W + 6] = raw_6;
+    st[W + 7] = raw_7;
+    st[W + 8] = raw_8;
+    st[W + 9] = q8_9.wrapping_mul(0x100);
+    st[W + 10] = q8_10.wrapping_mul(0x100);
 }
 
 /// The half-frame length window `enc_frame` forces its `nsamp` argument into.

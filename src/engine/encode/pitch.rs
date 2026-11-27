@@ -66,9 +66,7 @@ pub(crate) fn pitch_track_frame(
     par: &mut [i16],
     corr: &[i16],
     spec: &[i32],
-    _unused_p5: i32,
     first: i16,
-    _unused_p7: i32,
     flag_out: &mut i16,
 ) -> u32 {
     // Both histories shift down together, oldest slot first.
@@ -534,7 +532,7 @@ fn pitch_halve_decision(
     let u3 = sh2.wrapping_neg();
     let m2 = ((v2 >> 16) as u16) as i16;
 
-    let iv8 = (u3 as i32) - (u2 as i32) - 1;
+    let exp_gap = (u3 as i32) - (u2 as i32) - 1;
     let half = ((m1 as i32) << 16) >> 1; // E_cand / 2
 
     // The result of the whole decision: `true` selects the halved pitch.
@@ -544,7 +542,7 @@ fn pitch_halve_decision(
         // the disassembly, and reading it as the zero-extended word makes this
         // branch unreachable.
         if ((u3 as i16) as i32) <= ((u2 as i16).wrapping_add(1) as i32)
-            && shl_sat((m2 as i32).wrapping_mul(0x8a60), iv8 as i16) > half
+            && shl_sat((m2 as i32).wrapping_mul(0x8a60), exp_gap as i16) > half
         {
             let mut fall_through = true;
             if voiced_run > 2 {
@@ -580,19 +578,19 @@ fn pitch_halve_decision(
 
         // Main test at 0.909. Every branch that does not accept falls through
         // to the final test below — none of them returns "keep" directly.
-        if shl_sat((m2 as i32).wrapping_mul(0xe8ba), iv8 as i16) > half {
+        if shl_sat((m2 as i32).wrapping_mul(0xe8ba), exp_gap as i16) > half {
             if (conf < score || conf < 0x199a) && enable != 0 {
                 if closer_halved(sv, prev_c) {
                     break 'decide true;
                 }
             } else if level < 0xccd {
                 // Low confidence: 0.714 is the easiest threshold to clear.
-                if shl_sat((m2 as i32).wrapping_mul(0xb6dc), iv8 as i16) > half {
+                if shl_sat((m2 as i32).wrapping_mul(0xb6dc), exp_gap as i16) > half {
                     break 'decide true;
                 }
             } else {
                 // Loud frame: a level-dependent threshold on the raw ratio.
-                let t = shl_sat((m2 as i32) << 16, iv8 as i16);
+                let t = shl_sat((m2 as i32) << 16, exp_gap as i16);
                 let thr = high16(0x599a_0000i32.wrapping_sub((level as i32).wrapping_mul(0x2666)))
                     as i32
                     * (m1 as i32)
@@ -607,7 +605,7 @@ fn pitch_halve_decision(
         if voiced_run < 3 {
             break 'decide false;
         }
-        if shl_sat((m2 as i32) << 16, iv8 as i16) < half {
+        if shl_sat((m2 as i32) << 16, exp_gap as i16) < half {
             break 'decide false;
         }
         closer_halved(sv, prev_c)
@@ -837,7 +835,7 @@ pub(crate) fn pick_pitch_by_band_ratio(
 ///
 /// Three selection rules are tried in order:
 ///
-/// 1. If `idx >= 1` and [`thresh5`] accepts the triple around `idx`, take
+/// 1. If `idx >= 1` and [`octave_pair_gate`] accepts the triple around `idx`, take
 ///    `cand[idx]` (doubled once here, and again by the common tail).
 /// 2. Otherwise, if the error `err[idx]` is above `0x3333` the candidate is not
 ///    trusted: fall back to `alt`, or — if that is no better — to the index of
@@ -847,15 +845,15 @@ pub(crate) fn pick_pitch_by_band_ratio(
 ///
 /// The tail is `sat_shl(x << 16, 1) >> 16`, i.e. a saturating doubling.
 ///
-/// Ghidra reports `param_4 = extraout_DX` after the [`thresh5`] call, implying
-/// the index is clobbered. It is not: `thresh5` never writes `edx`, so the
+/// Ghidra reports `param_4 = extraout_DX` after the [`octave_pair_gate`] call, implying
+/// the index is clobbered. It is not: `octave_pair_gate` never writes `edx`, so the
 /// index survives. Transcribing the artefact literally gives a garbage index.
 pub(crate) fn pitch_select(cand: &[i16], err: &[i16], target: i16, idx: i16, alt: i16) -> i32 {
     let chosen: i16;
     'done: {
         if idx >= 1 {
             let i = idx as usize;
-            if thresh5(err[i + 1], err[i], err[i - 1], cand[i], cand[i - 1]) != 0 {
+            if octave_pair_gate(err[i + 1], err[i], err[i - 1], cand[i], cand[i - 1]) != 0 {
                 chosen = (((cand[i] as i32) << 17) >> 16) as i16;
                 break 'done;
             }
@@ -895,17 +893,17 @@ pub(crate) fn pitch_select(cand: &[i16], err: &[i16], target: i16, idx: i16, alt
 
 /// `0x10310680` — a five-argument threshold test returning 0/1.
 ///
-/// True when `p3` is small (< 0x199a) and below half of both `p1` and `p2`
-/// (in Q16), and `|p4 - p5/2|` is under `p5/8` (all in Q16). A voicing/pitch
+/// True when `err_lo` is small (< 0x199a) and below half of both `err_hi` and `err_mid`
+/// (in Q16), and `|cand - cand_lo/2|` is under `cand_lo/8` (all in Q16). A voicing/pitch
 /// consistency gate.
-fn thresh5(p1: i16, p2: i16, p3: i16, p4: i16, p5: i16) -> u32 {
-    if p3 < 0x199a
-        && (p3 as i32).wrapping_mul(0x10000) < (((p2 as i32) << 16) >> 1)
-        && (p3 as i32).wrapping_mul(0x10000) < (((p1 as i32) << 16) >> 1)
+fn octave_pair_gate(err_hi: i16, err_mid: i16, err_lo: i16, cand: i16, cand_lo: i16) -> u32 {
+    if err_lo < 0x199a
+        && (err_lo as i32).wrapping_mul(0x10000) < (((err_mid as i32) << 16) >> 1)
+        && (err_lo as i32).wrapping_mul(0x10000) < (((err_hi as i32) << 16) >> 1)
     {
-        let mut v = (p4 as i32)
+        let mut v = (cand as i32)
             .wrapping_mul(0x10000)
-            .wrapping_sub(((p5 as i32) << 16) >> 1);
+            .wrapping_sub(((cand_lo as i32) << 16) >> 1);
         if v < 0 {
             v = if v == i32::MIN {
                 0x7fff_ffff
@@ -913,7 +911,7 @@ fn thresh5(p1: i16, p2: i16, p3: i16, p4: i16, p5: i16) -> u32 {
                 v.wrapping_neg()
             };
         }
-        if v < (((p5 as i32) << 16) >> 3) {
+        if v < (((cand_lo as i32) << 16) >> 3) {
             return 1;
         }
     }

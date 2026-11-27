@@ -38,9 +38,9 @@ pub(crate) const TAG_WORDS: usize = 0x38;
 ///
 /// When `src[0] == 1` the header words, harmonic count `src[2]`, the first
 /// `src[2]` harmonic amplitudes, and a tail padded up to 0x38 with the last
-/// amplitude are all copied; `p3` lands in `dst[0x45]`. Otherwise the block is
+/// amplitude are all copied; `mask` lands in `dst[0x45]`. Otherwise the block is
 /// cleared. `dst`/`src` must be ≥0x46 words.
-pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], p3: i16) {
+pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], mask: i16) {
     dst[0] = src[0];
     dst[1] = src[1];
     dst[3] = src[3];
@@ -49,17 +49,17 @@ pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], p3: i16) {
         dst[6] = src[6];
         dst[4] = src[4];
         dst[5] = src[5];
-        dst[0x45] = p3;
+        dst[0x45] = mask;
         dst[7] = src[7];
         let cnt = src[2];
         if cnt > 0 {
             dst[8..(cnt as usize + 8)].copy_from_slice(&src[8..(cnt as usize + 8)]);
         }
-        let uv1 = src[2] as u16;
-        if (uv1 as i16) < 0x38 {
+        let harmonics = src[2] as u16;
+        if (harmonics as i16) < 0x38 {
             let fillval = src[src[2] as usize + 7];
-            let count = 0x38u32.wrapping_sub(uv1 as u32) & 0xffff;
-            let mut j = uv1 as usize + 8;
+            let count = 0x38u32.wrapping_sub(harmonics as u32) & 0xffff;
+            let mut j = harmonics as usize + 8;
             for _ in 0..count {
                 dst[j] = fillval;
                 j += 1;

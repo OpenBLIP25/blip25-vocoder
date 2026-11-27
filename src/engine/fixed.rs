@@ -449,17 +449,17 @@ mod norm64_tests {
         if lo == 0 && hi == 0 {
             return 0;
         }
-        let mut p1 = lo;
-        let mut p2 = hi;
-        if (p2 as i32) < 0 {
-            p1 = !p1;
-            p2 = !p2;
+        let mut lo_m = lo;
+        let mut hi_m = hi;
+        if (hi_m as i32) < 0 {
+            lo_m = !lo_m;
+            hi_m = !hi_m;
         }
         let mut u2: u32 = 0;
         let mut u1: u32 = 0x80;
         let mut i: i32 = 0;
         loop {
-            if (u2 & p1) != 0 || (u1 & p2) != 0 {
+            if (u2 & lo_m) != 0 || (u1 & hi_m) != 0 {
                 break;
             }
             u2 = (u2 >> 1) | (u1 << 0x1f);

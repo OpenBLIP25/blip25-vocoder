@@ -292,42 +292,42 @@ fn minimum_phase_phasor(buf: &mut [i16], exp_in: i32, log2n: i32, n: i16, cos_tb
 
 /// `0x10314380` — generate interpolated cosine pairs from a source spectrum.
 ///
-/// For each of `p4` input words, block-shifts it (masking to a Q-window via
-/// `p3`), then produces two cosine-table samples 90° apart (`+0x1800000` in
+/// For each of `n` input words, block-shifts it (masking to a Q-window via
+/// `exp`), then produces two cosine-table samples 90° apart (`+0x1800000` in
 /// phase) written as consecutive output pairs. Uses the 512-entry table at
-/// `0x1037f978`. `src`/`out` must hold `2*p4` words each.
-fn cos_pairs(out: &mut [i16], src: &[i16], p3: i16, p4: u16, table: &[i16]) {
-    let (s6, mask): (i16, u32) = if p3 < 0 {
+/// `0x1037f978`. `src`/`out` must hold `2*n` words each.
+fn cos_pairs(out: &mut [i16], src: &[i16], exp: i16, n: u16, table: &[i16]) {
+    let (win, mask): (i16, u32) = if exp < 0 {
         (0, 0x7fff_ffff)
-    } else if p3 != 0 {
+    } else if exp != 0 {
         (
-            p3,
-            (1u32 << ((0x1f - (p3 as i8 as i32)) as u32 & 0x1f)).wrapping_sub(1),
+            exp,
+            (1u32 << ((0x1f - (exp as i8 as i32)) as u32 & 0x1f)).wrapping_sub(1),
         )
     } else {
         (0, 0x7fff_ffff)
     };
 
-    if (p4 as i16) > 0 {
-        let sh = p3 - s6;
+    if (n as i16) > 0 {
+        let sh = exp - win;
         let mut oi = 0usize;
         let mut si = 0usize;
-        for _ in 0..p4 {
-            let iv1 = (src[si] as i32) << 16;
-            let uv2 = (shift32(iv1, sh) as u32) & mask;
+        for _ in 0..n {
+            let x = (src[si] as i32) << 16;
+            let frac = (shift32(x, sh) as u32) & mask;
 
-            let s3: i16 = if s6 < 0 {
-                if s6 < -0x1e {
-                    ((uv2 as i32) >> 0x1f) as i16
+            let s3: i16 = if win < 0 {
+                if win < -0x1e {
+                    ((frac as i32) >> 0x1f) as i16
                 } else {
-                    (((uv2 as i32) >> ((-(s6 as i32)) as u32 & 0x1f)) as u32 >> 16) as i16
+                    (((frac as i32) >> ((-(win as i32)) as u32 & 0x1f)) as u32 >> 16) as i16
                 }
             } else {
-                (uv2.wrapping_shl(s6 as u32 & 0x1f) >> 16) as i16
+                (frac.wrapping_shl(win as u32 & 0x1f) >> 16) as i16
             };
 
             let mut u2 = ((s3 as i32) << 16) >> 6;
-            let uv5 = if u2 < 0 {
+            let mag0 = if u2 < 0 {
                 if (u2 as u32) == 0x8000_0000 {
                     0x7fff_ffff
                 } else {
@@ -336,14 +336,14 @@ fn cos_pairs(out: &mut [i16], src: &[i16], p3: i16, p4: u16, table: &[i16]) {
             } else {
                 u2 as u32
             };
-            let idx0 = (uv5 >> 16) as i16 as usize;
-            let idx1 = ((((uv5 as i32) >> 16) as u32 & 0xffff).wrapping_add(1) & 0x1ff) as usize;
-            out[oi] = ((table[idx0] as i32 * (0x10000 - (uv5 & 0xffff) as i32)
-                + table[idx1] as i32 * (uv5 & 0xffff) as i32)
+            let idx0 = (mag0 >> 16) as i16 as usize;
+            let idx1 = ((((mag0 as i32) >> 16) as u32 & 0xffff).wrapping_add(1) & 0x1ff) as usize;
+            out[oi] = ((table[idx0] as i32 * (0x10000 - (mag0 & 0xffff) as i32)
+                + table[idx1] as i32 * (mag0 & 0xffff) as i32)
                 >> 16) as i16;
 
             u2 = u2.wrapping_add(0x1800000);
-            let uv2b = if u2 < 0 {
+            let mag1 = if u2 < 0 {
                 if (u2 as u32) == 0x8000_0000 {
                     0x7fff_ffff
                 } else {
@@ -352,9 +352,9 @@ fn cos_pairs(out: &mut [i16], src: &[i16], p3: i16, p4: u16, table: &[i16]) {
             } else {
                 u2 as u32
             };
-            let idx2 = (((uv2b as i32) >> 16) as u32 & 0x1ff) as usize;
-            out[oi + 1] = ((table[idx2] as i32 * (0x10000 - (uv2b & 0xffff) as i32)
-                + table[(idx2 + 1) & 0x1ff] as i32 * (uv2b & 0xffff) as i32)
+            let idx2 = (((mag1 as i32) >> 16) as u32 & 0x1ff) as usize;
+            out[oi + 1] = ((table[idx2] as i32 * (0x10000 - (mag1 & 0xffff) as i32)
+                + table[(idx2 + 1) & 0x1ff] as i32 * (mag1 & 0xffff) as i32)
                 >> 16) as i16;
 
             oi += 2;

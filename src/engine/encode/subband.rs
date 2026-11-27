@@ -325,10 +325,10 @@ fn subband_analysis(
     let mut spec = [0i16; 32];
     let mut power = [0i32; 16];
 
-    let mut col: i32 = 0; // local_a0 — output column for interp_filter
+    let mut col: i32 = 0; // output column for interp_filter
     let mut wp: usize = 0x50; // running write cursor into `work`
-    let mut hop: i32 = 0; // local_94 — absolute hop index
-    let mut hop16: i32 = 0; // local_88 — the same, compared as i16
+    let mut hop: i32 = 0; // absolute hop index
+    let mut hop16: i32 = 0; // the same, compared as i16
     let mut in_off: usize = 0;
 
     loop {

@@ -69,35 +69,35 @@ pub(crate) fn read_field(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
     v
 }
 
-/// `0x10311b00` — unpack `p2-1` nibbles from the packed table at `0x10381428`.
+/// `0x10311b00` — unpack `n-1` nibbles from the packed table at `0x10381428`.
 ///
-/// A triangular index `((p2-9)*(p2+6))/2` selects a starting 16-bit word and
+/// A triangular index `((n-9)*(n+6))/2` selects a starting 16-bit word and
 /// nibble within it; the routine then streams 4-bit values low-to-high,
 /// reloading successive table words. This is a bit-allocation / quantiser
-/// table read. `table` = the `i16` at `0x10381428`; `out` receives `p2-1`
-/// nibble values. Valid for `p2` in the range the codec actually uses (≥ ~9,
+/// table read. `table` = the `i16` at `0x10381428`; `out` receives `n-1`
+/// nibble values. Valid for `n` in the range the codec actually uses (≥ ~9,
 /// so the index and output length are non-negative).
-pub(crate) fn unpack_nibbles(out: &mut [u16], p2: i16, table: &[i16]) {
-    let mut s8 = p2 - 2;
-    let uv5 = ((p2 as i32 - 9).wrapping_mul(p2 as i32 + 6) >> 1) as u32;
-    let uv3_init = (uv5 as u16 as i16) >> 2;
-    let mut iv2 = (uv5 & 0xffff).wrapping_add((uv3_init as u32).wrapping_mul(0xffff_fffc)) as i32;
-    let mut iv7 = uv3_init as i32 + 1;
-    let shift0 = (((iv2 as u8) & 7) as u32) << 2;
-    let mut uv3: u16 = ((table[uv3_init as usize] as i32) >> shift0) as u16;
+pub(crate) fn unpack_nibbles(out: &mut [u16], n: i16, table: &[i16]) {
+    let mut remaining = n - 2;
+    let tri = ((n as i32 - 9).wrapping_mul(n as i32 + 6) >> 1) as u32;
+    let word0 = (tri as u16 as i16) >> 2;
+    let mut nib = (tri & 0xffff).wrapping_add((word0 as u32).wrapping_mul(0xffff_fffc)) as i32;
+    let mut next_word = word0 as i32 + 1;
+    let shift0 = (((nib as u8) & 7) as u32) << 2;
+    let mut bits: u16 = ((table[word0 as usize] as i32) >> shift0) as u16;
     let mut oi = 0usize;
-    while s8 >= 0 {
-        let uv4 = uv3 & 0xf;
-        uv3 = ((uv3 as i16) >> 4) as u16;
-        iv2 += 1;
-        out[oi] = uv4;
+    while remaining >= 0 {
+        let nibble = bits & 0xf;
+        bits = ((bits as i16) >> 4) as u16;
+        nib += 1;
+        out[oi] = nibble;
         oi += 1;
-        s8 -= 1;
-        if (iv2 as i16) > 3 {
-            let s6 = iv7 as i16;
-            iv7 += 1;
-            uv3 = table[s6 as usize] as u16;
-            iv2 = 0;
+        remaining -= 1;
+        if (nib as i16) > 3 {
+            let w = next_word as i16;
+            next_word += 1;
+            bits = table[w as usize] as u16;
+            nib = 0;
         }
     }
 }
@@ -251,27 +251,27 @@ pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
     // deliberately different order. Building the schedule and running it
     // through one loop is the same eighteen moves in the same order, and saves
     // the eighteen inlined copies of the call setup.
-    let p1 = b1;
-    let p2 = p1.wrapping_add(b0);
-    let p3 = p2.wrapping_add(b2);
-    let p4 = p3.wrapping_add(b3);
-    let p5 = p4.wrapping_add(b4);
-    let p6 = p5.wrapping_add(b5);
-    let p7 = p6.wrapping_add(b6);
+    let off1 = b1;
+    let off2 = off1.wrapping_add(b0);
+    let off3 = off2.wrapping_add(b2);
+    let off4 = off3.wrapping_add(b3);
+    let off5 = off4.wrapping_add(b4);
+    let off6 = off5.wrapping_add(b5);
+    let off7 = off6.wrapping_add(b6);
     let q = b3.wrapping_add(b2).wrapping_add(b0).wrapping_add(b1);
     let q1 = q.wrapping_add(b4);
     let q2 = q1.wrapping_add(b5);
     let q3 = q2.wrapping_add(b6);
     let sched: [(i16, i16); 18] = [
         (0, 4),
-        (p1, 4),
-        (p2, 4),
-        (p3, 8),
-        (p4, 4),
-        (p5, 4),
-        (p6, 3),
-        (p7, 3),
-        (p7.wrapping_add(b7), 1),
+        (off1, 4),
+        (off2, 4),
+        (off3, 8),
+        (off4, 4),
+        (off5, 4),
+        (off6, 3),
+        (off7, 3),
+        (off7.wrapping_add(b7), 1),
         (b1.wrapping_add(4), b0 - 4),
         (b0.wrapping_add(b1).wrapping_add(4), b2 - 4),
         (4, b1 - 4),
