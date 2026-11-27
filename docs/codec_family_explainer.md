@@ -1,4 +1,4 @@
-# The MBE Codec Family: Generations, Wire Formats, and Implementation Latitude
+# The MBE codec family
 
 ## The MBE codec family: four codecs, one lineage
 
@@ -13,7 +13,7 @@ These are sold as silicon: the AMBE-1000 chip, AMBE-2000 chip, and AMBE-3000R ch
 
 All four codecs share the same underlying speech model: a periodic source at fundamental frequency `ω₀` with `L` harmonics, each having a magnitude `Mₗ` and a per-band voicing decision (voiced or unvoiced), plus an overall gain. This is the **multi-band excitation (MBE) model**, and it's the constant that makes them all "MBE codecs." From IMBE in 1991 to AMBE+2 today, this model never changed.
 
-What changed across generations is **how the parameter vector gets compressed into bits**. That's it. Same speech model, smarter compression.
+What changed across generations is how the parameter vector is compressed into bits.
 
 ## The progression: scalar to vector to predicted to multi-stage
 
@@ -45,9 +45,9 @@ An encoder that updates its predictor state with the original analysis magnitude
 
 For Generation 1 codecs (IMBE, AMBE) without inter-frame prediction, the encoder doesn't strictly need to dequantize, though closed-loop quantization still benefits perceptual quality. For Generation 2 and 3, it's mandatory — skipping it produces an internally-consistent encoder paired with a divergent decoder.
 
-## Wire format versus implementation: the central distinction
+## Wire format versus implementation
 
-This is where the OSS-versus-commercial-radio quality gap actually lives.
+This distinction explains the quality gap between open-source decoders and commercial radios.
 
 **The wire format is what's standardized.** TIA-102.BABA-A pins down the IMBE bitstream: 88 voice info bits per 20 ms frame, prioritized into 7 classes `u₀..u₆`, FEC-wrapped with specific Golay and Hamming codewords, totaling 144 bits or 18 bytes per frame. Any IMBE decoder, anywhere, must produce intelligible audio from any IMBE-conformant 18-byte frame. That contract is what makes radios from different manufacturers and different years interoperate.
 
@@ -66,7 +66,3 @@ A practical consequence of the shared speech model: all four codec generations u
 That structure is what makes rates, carriers, and wire formats cheap to add relative to writing the DSP again. The per-rate work is dequantizer wiring — which bit-allocation table to index — and the per-carrier work is the FEC layer that unwraps transport bytes down to a codec frame. Both are table-driven. The DSP that is expensive to get right lives in the analyzer, the predictor, and the synthesis kernel, and none of it is per-rate.
 
 This crate implements the two generations P25 uses: IMBE at full rate and AMBE+2 at half rate, each with encoder, decoder, and FEC.
-
-## The takeaway
-
-The MBE codec family rewards precision when you talk about it. Four distinct codec generations exist, each with different bit semantics. Within each generation, multiple rate-table entries vary the bit allocation while sharing the underlying codec. The wire format pins down interoperability; the implementation latitude pins down quality. Modern silicon delivers better audio than 1991 silicon at the same wire format because thirty years of encoder and decoder improvements have accumulated within that latitude.

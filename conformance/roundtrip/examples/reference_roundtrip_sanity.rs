@@ -29,9 +29,14 @@
 //!
 //! Usage:
 //!   cargo run -p blip25-conformance-roundtrip --example reference_roundtrip_sanity -- \
-//!     --vectors reference-material/Vectors --out roundtrip_check [--all-wavs] [names...]
+//!     [--vectors <dir>] [--out roundtrip_check] [--all-wavs] [names...]
+//!
+//! `--vectors` defaults to `BLIP25_VECTORS`, then `reference-material/Vectors`
+//! in the repository.
 
 use anyhow::{Context, Result};
+use blip25_conformance_roundtrip::corpus::{corpus_not_found, repo_root, VECTORS_ENV};
+use blip25_conformance_roundtrip::io;
 use blip25_vocoder::vocoder::{Rate, Vocoder};
 use clap::Parser;
 use std::collections::BTreeSet;
@@ -39,14 +44,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const FRAME: usize = 160;
-const SR: u32 = 8000;
 
 #[derive(Parser, Debug)]
 #[command(about = "Reference test-vector roundtrip sanity check (shipped blip25_vocoder codec)")]
 struct Args {
-    /// Reference vectors root (contains tv-rc/).
-    #[arg(long, default_value = "reference-material/Vectors")]
-    vectors: PathBuf,
+    /// Reference vectors root (contains tv-rc/). Defaults to BLIP25_VECTORS,
+    /// then reference-material/Vectors in the repository.
+    #[arg(long)]
+    vectors: Option<PathBuf>,
     /// Output directory for the CSV and rendered WAVs.
     #[arg(long, default_value = "roundtrip_check")]
     out: PathBuf,
@@ -83,30 +88,11 @@ const LISTEN: &[&str] = &[
 ];
 
 fn read_pcm(path: &Path) -> Result<Vec<i16>> {
-    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(raw
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect())
+    io::read_pcm(path).with_context(|| format!("read {}", path.display()))
 }
 
 fn write_wav(path: &Path, pcm: &[i16]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).ok();
-    }
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: SR,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut w = hound::WavWriter::create(path, spec)
-        .with_context(|| format!("create wav {}", path.display()))?;
-    for &s in pcm {
-        w.write_sample(s)?;
-    }
-    w.finalize()?;
-    Ok(())
+    io::write_wav(path, pcm).with_context(|| format!("write {}", path.display()))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -256,13 +242,14 @@ struct Row {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let tvrc = args.vectors.join(&args.base);
-    anyhow::ensure!(
-        tvrc.is_dir(),
-        "{} not found under {}",
-        args.base,
-        args.vectors.display()
-    );
+    let vectors = args
+        .vectors
+        .or_else(|| std::env::var_os(VECTORS_ENV).map(PathBuf::from))
+        .unwrap_or_else(|| repo_root().join("reference-material/Vectors"));
+    let tvrc = vectors.join(&args.base);
+    if !tvrc.is_dir() {
+        corpus_not_found(&tvrc);
+    }
     fs::create_dir_all(&args.out).ok();
 
     // Discover vector names: every top-level tv-rc/*.pcm that has a decoded

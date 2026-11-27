@@ -56,14 +56,17 @@
 //! counted separately: a tone frame's bits are not a quantizer's output at all,
 //! and an erasure carries no parameters.
 //!
-//! The corpus is not redistributable and is gitignored; without it this prints
-//! what is missing and exits 0.
+//! The corpus is not redistributable. `--vectors <dir>` or `BLIP25_VECTORS`
+//! names the directory that contains `tv-rc/`; the default is
+//! `reference-material/Vectors` in the repository.
 //!
 //! ```sh
 //! cargo run --release -p blip25-conformance-roundtrip \
-//!     --example requantize_gold -- [tv-rc-dir] [--limit N]
+//!     --example requantize_gold -- [--vectors <dir>] [--limit N]
 //! ```
 
+use blip25_conformance_roundtrip::corpus::{corpus_not_found, vectors_root, Args};
+use blip25_conformance_roundtrip::dibits::unpack as unpack_dibits;
 use blip25_vocoder::fullrate::dequantize::{
     dequantize as full_dequantize, quantize as full_quantize, DecoderState as FullState,
 };
@@ -289,21 +292,6 @@ const HALF_FIELDS: [&str; 9] = [
     "b0 pitch", "b1 vuv", "b2 gain", "b3 prba", "b4 prba", "b5 hoc", "b6 hoc", "b7 hoc", "b8 hoc",
 ];
 
-fn unpack_dibits<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut out = [0u8; N];
-    let mut bit = 0usize;
-    for slot in &mut out {
-        let mut d = 0u8;
-        for _ in 0..2 {
-            let b = (bytes[bit / 8] >> (7 - (bit % 8))) & 1;
-            d = (d << 1) | b;
-            bit += 1;
-        }
-        *slot = d;
-    }
-    out
-}
-
 /// Collapse a full-rate `b̂` vector into the fixed-width row the table scores:
 /// the eight named words, one HOC slot, and the sync bit.
 ///
@@ -481,34 +469,23 @@ fn bit_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut root = PathBuf::from("reference-material/Vectors/tv-rc");
-    let mut limit = usize::MAX;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--limit" => {
-                limit = args
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(usize::MAX)
-            }
-            other => root = PathBuf::from(other),
-        }
-    }
+    let mut args = Args::from_env();
+    let vectors = vectors_root(&mut args);
+    let limit = args.parsed("--limit").unwrap_or(usize::MAX);
+    args.finish();
 
+    // Accept either the vector root or the `tv-rc` directory itself.
+    let root = if vectors.join("tv-rc").is_dir() {
+        vectors.join("tv-rc")
+    } else {
+        vectors
+    };
     let full_dir = root.join("p25");
     let half_dir = root.join("r33");
     let full_files = bit_files(&full_dir);
     let half_files = bit_files(&half_dir);
     if full_files.is_empty() && half_files.is_empty() {
-        println!(
-            "SKIP: no native reference bitstreams under {} (looked in p25/ and r33/).\n\
-             The corpus is not ours to redistribute; point this at a local copy:\n  \
-             cargo run --release -p blip25-conformance-roundtrip \\\n    \
-             --example requantize_gold -- <tv-rc-dir>",
-            root.display()
-        );
-        return;
+        corpus_not_found(&full_dir.join("*.bit"));
     }
 
     println!(

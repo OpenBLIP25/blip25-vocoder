@@ -1,9 +1,10 @@
 [package]
 name = "blip25-conformance-roundtrip"
-description = "Codec vector/roundtrip conformance for blip25-vocoder: decode/encode/full-roundtrip vs the reference vocoder's ground truth through the shipped Vocoder API."
+description = "Conformance and measurement tools for blip25-vocoder, and the builders for its test fixtures."
 publish = false
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
@@ -11,12 +12,11 @@ license.workspace = true
 name = "blip25_conformance_roundtrip"
 path = "src/lib.rs"
 
-[[bin]]
-name = "conformance-roundtrip"
-path = "src/main.rs"
-
 [dependencies]
 blip25-vocoder.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hound.workspace = true
+
+[lints]
+workspace = true

@@ -46,3 +46,24 @@ path = "fuzz_targets/transcode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fullrate_frame"
+path = "fuzz_targets/fullrate_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "halfrate_frame"
+path = "fuzz_targets/halfrate_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fec"
+path = "fuzz_targets/fec.rs"
+test = false
+doc = false
+bench = false

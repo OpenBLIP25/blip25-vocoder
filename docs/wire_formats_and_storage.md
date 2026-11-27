@@ -1,11 +1,8 @@
-# Wire Formats and Storage — What Each Byte Layout Actually Means
+# Wire formats and storage
 
-This crate ships four `Rate` variants. To a casual reader they look like four
-symmetric options — "with or without FEC, full-rate or half-rate." That
-symmetry is misleading. Two of the four formats are normative P25 air-interface
-formats; two are *conventions* whose exact byte layout depends on whose
-implementation you're standing in. This article catalogues which is which and
-recommends a storage format that won't trip future maintainers.
+The crate has four `Rate` variants. Two are P25 air-interface formats defined
+by the standard. The other two are payload layouts without FEC, defined by
+convention. This page says which is which and recommends what to store.
 
 ## The four formats
 
@@ -16,7 +13,7 @@ recommends a storage format that won't trip future maintainers.
 | `HalfRate3600x2450` | 9 | 72 | **P25 Phase 2 half-rate AMBE+2 with Golay/Hamming/PN FEC.** Normative in BABA-A. Also the format DMR Tier II/III voice frames take at the vocoder layer (carrier-specific framing aside), and the reference vocoder's rate index 33. |
 | `HalfRate2450x2450` | 7 | 49 + 7 pad | **AMBE+2 info-only.** 49 info bits in 7 bytes, natural / AMBE_d order. The 7-octet payload P25 encrypts, and what mbelib / DSD / MMDVM / an IDAS-NXDN wire use — see the next section. |
 
-## Why the no-FEC half rate matters — the encryption boundary
+## The no-FEC formats and encryption
 
 The 7-byte half-rate frame is not just a compact archive format. It is where
 P25 encryption happens.
@@ -37,8 +34,7 @@ Encryption sits between the vocoder and the burst, which means FEC is applied
 P25 receiver handling encrypted voice therefore has to reach the info-bit
 representation — it cannot hand a FEC-bearing frame to a decryptor. That is
 what `FullRate4400x4400` (11 octets) and `HalfRate2450x2450` (7 octets) are
-for, and it makes both of them load-bearing for P25 rather than merely
-convenient.
+for.
 
 The byte layout is **natural / AMBE_d** order: `û₀(12)‖û₁(12)‖û₂(11)‖û₃(14)`
 laid down sequentially, MSB-first, bits 49..55 zero pad. Reach it with
@@ -46,14 +42,13 @@ laid down sequentially, MSB-first, bits 49..55 zero pad. Reach it with
 `Rate::HalfRate2450x2450`, which emits it directly. This agrees with mbelib,
 DSD, MMDVM (both its DMR and NXDN paths) and an IDAS/NXDN over-the-air wire.
 
-## What "without FEC" means in each codec — they're not symmetric
+## What "without FEC" means for each codec
 
 The IMBE no-FEC layout (`p25_nofec`, 11 bytes) **is** standardized by
 convention. JMBE, OP25, SDRTrunk, and the reference vocoder's own
 `tv-std/tv/p25_nofec/` vectors all use the same layout: 88 prioritized info
 bits, MSB-first, packed into 11 bytes with 8 bits of pad. This crate
-round-trips it bit-exactly against the reference vectors. Anyone storing IMBE
-info-only is using this layout, full stop.
+round-trips it bit-exactly against the reference vectors.
 
 The AMBE+2 no-FEC layout has no published-spec consensus the way IMBE does —
 JMBE doesn't decode AMBE+2 info-only (its AMBE module consumes 9-byte FEC
@@ -73,7 +68,7 @@ structural difference:
   bytes exactly, which is also the AAAD-B encryption payload and the
   mbelib/MMDVM order.
 
-## Recommended storage format (read this if you only read one section)
+## Recommended storage format
 
 **Store raw FEC-bearing frames as received.** That means:
 
@@ -129,7 +124,7 @@ not a valid codeword for arbitrary info bits, so the decoder either fails
 or miscorrects to garbage. The correct path is `Transcoder::new(no_fec,
 fec)` to re-apply Annex H FEC (IMBE) or Golay/Hamming/PN (AMBE+2) first.
 
-## Summary table for future maintainers
+## Summary
 
 | If you want to … | Use |
 |---|---|

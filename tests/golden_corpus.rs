@@ -1,35 +1,30 @@
-//! Regression corpus — does the codec still produce what it produced?
+//! Regression corpus: does the codec still produce what it produced?
 //!
-//! **This is not a correctness test.** Every byte of `golden_corpus.bin` was
-//! produced by this crate, so it can only ever detect *change*. If the codec
-//! were wrong, this fixture would faithfully preserve the wrongness. The
-//! correctness claim rests on `dvsi_gold.rs`, which replays a capture from the
-//! reference vocoder — data that is not ours to redistribute and therefore
-//! stays in the repository rather than in the published crate.
+//! Every byte of `golden_corpus.bin` was produced by this crate, so this test
+//! detects change and cannot show that the output is correct. Correctness rests
+//! on `dvsi_gold.rs`, which replays a capture of the reference vocoder that is
+//! not redistributable and is absent from a fresh checkout.
 //!
-//! What that leaves this test doing, which is worth doing:
+//! What this test does provide:
 //!
-//! * **Drift.** Any edit that changes a single output sample fails here,
-//!   naming the source and the rate.
-//! * **Cross-platform bit-exactness.** The fixture is frozen bytes, so it
-//!   cannot move with the host. A float divergence on aarch64 or Windows shows
-//!   up as a mismatch; a test that compared the façade against the engine would
-//!   not, because both sides would move together. This is what the CI matrix
-//!   runs.
-//! * **It ships.** A consumer, a distro packager or a CI runner can verify the
-//!   build they have without the reference corpus.
+//! * Drift detection. An edit that changes one output sample fails here, naming
+//!   the source and the rate.
+//! * A cross-platform check. The engine is integer arithmetic and should not
+//!   vary by target; the fixture is fixed bytes, so if it ever did, the CI
+//!   matrix (aarch64, macOS, Windows) would show it.
+//! * Something a consumer or packager can run without the reference corpus.
 //!
 //! Speech is from the Open Speech Repository (Harvard sentences, American
-//! English), credited per their request — see `ATTRIBUTION.md`. Synthetic
-//! sources (`syn-*`) cover what clean studio speech never reaches: tone
+//! English), credited per their request; see `ATTRIBUTION.md`. Synthetic
+//! sources (`syn-*`) cover what clean studio speech does not reach: tone
 //! synthesis, the silence descriptor, near-clipping and near-floor levels,
 //! transients and broadband noise.
 //!
-//! Regenerate with `examples/build_golden_corpus.rs`, and only when output is
-//! *meant* to change — run `dvsi_gold` first, because regenerating agrees with
-//! whatever the code does at that moment, mistakes included.
+//! Regenerate with the `build_golden_corpus` example in `conformance/roundtrip`,
+//! and only when output is meant to change. Run `dvsi_gold` first: a
+//! regenerated corpus agrees with whatever the code does at that moment.
 //!
-//! Format (little-endian), written by that example:
+//! Format (little-endian), written by that tool:
 //!
 //! ```text
 //! magic  "B25CORP\x01"
@@ -50,7 +45,7 @@
 mod common;
 
 use blip25_vocoder::vocoder::{FrameStatus, Rate, Vocoder, FRAME_SAMPLES};
-use common::{load, RATES};
+use common::{load, unpack_dibits, RATES};
 
 #[test]
 fn corpus_covers_speech_and_the_corners_speech_misses() {
@@ -150,6 +145,37 @@ fn decode_output_is_unchanged_for_both_codecs() {
     }
 }
 
+/// Soft-decision decode of an undamaged frame is the hard decode: confident
+/// soft bits with the right signs (positive is a 1) must give the same audio.
+#[test]
+fn soft_decode_of_clean_frames_matches_hard_decode() {
+    let (sources, _) = load();
+    for s in &sources {
+        for (ci, rate) in [Rate::FullRate7200x4400, Rate::HalfRate3600x2450]
+            .into_iter()
+            .enumerate()
+        {
+            let ri = RATES.iter().position(|&r| r == rate).unwrap();
+            let mut rx = Vocoder::new(rate);
+            let mut got: Vec<i16> = Vec::new();
+            for f in s.wire[ri].chunks_exact(rate.fec_frame_bytes()) {
+                let soft: Vec<i8> = (0..f.len() * 8)
+                    .map(|b| match (f[b / 8] >> (7 - b % 8)) & 1 {
+                        1 => 90,
+                        _ => -90,
+                    })
+                    .collect();
+                got.extend(rx.decode_soft(&soft).expect("soft bit count"));
+            }
+            assert!(
+                got == s.decoded[ci],
+                "{} @ {rate:?}: soft decode differs from hard decode",
+                s.name
+            );
+        }
+    }
+}
+
 /// The severity path has no wire representation, so nothing above would catch a
 /// regression in it. This replays a fixed severity ramp through `decode_info`.
 #[test]
@@ -162,13 +188,7 @@ fn concealment_response_to_severity_is_unchanged() {
     let mut got: Vec<i16> = Vec::new();
     for (i, frame) in probe.pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
         let bits = tx.encode_pcm(frame).expect("frame length");
-        let mut dibits = [0u8; 36];
-        for (j, slot) in dibits.iter_mut().enumerate() {
-            let hi = (bits[(2 * j) / 8] >> (7 - ((2 * j) % 8))) & 1;
-            let lo = (bits[(2 * j + 1) / 8] >> (7 - ((2 * j + 1) % 8))) & 1;
-            *slot = (hi << 1) | lo;
-        }
-        let info = blip25_vocoder::halfrate::frame::decode_frame(&dibits).info;
+        let info = blip25_vocoder::halfrate::frame::decode_frame(&unpack_dibits(&bits)).info;
         let status = if i % 17 == 16 {
             FrameStatus::LOST
         } else {

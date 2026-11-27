@@ -93,6 +93,9 @@
 //! Run: cargo run --release -p blip25-conformance-roundtrip \
 //!          --example cross_rate_stability -- [--frames N] [--per-frame]
 
+use blip25_conformance_roundtrip::corpus::Args;
+use blip25_conformance_roundtrip::dibits::{pack as pack_dibits, unpack as unpack_dibits};
+use blip25_conformance_roundtrip::metrics::{rms, DB_PER_LOG2};
 use blip25_vocoder::fullrate::dequantize::{
     dequantize as full_dequantize, DecoderState as FullDecoderState,
 };
@@ -133,9 +136,6 @@ const WARMUP_FRAMES: usize = 40;
 /// stays at 1, the §4.5 fast path takes every frame, and no blend mode can
 /// change anything.
 const ONSET_SECS: (f64, f64) = (0.2, 0.1);
-
-/// Decibels per unit of `log₂` magnitude: `20·log₁₀ 2`.
-const DB_PER_LOG2: f64 = 6.020_599_913_279_624;
 
 // ------------------------------------------------------------------- stimuli
 
@@ -262,19 +262,6 @@ fn stimuli(frames: usize) -> Vec<(String, Vec<i16>)> {
 }
 
 // --------------------------------------------------------------- wire plumbing
-
-/// Wire bytes → dibits, MSB-first, two bits per dibit. Same convention as the
-/// `Transcoder`'s internal unpacker; reproduced here because the harness drives
-/// the converters directly in order to reach their blend-mode setter.
-fn unpack_dibits<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = (bytes[i / 4] >> (7 - 2 * (i % 4))) & 1;
-        let lo = (bytes[i / 4] >> (6 - 2 * (i % 4))) & 1;
-        *slot = (hi << 1) | lo;
-    }
-    out
-}
 
 /// Native encode of `pcm` at `rate`. One wire frame per 20 ms; the engine's
 /// one-frame delay means frame `k` of the result describes frame `k − 1` of the
@@ -425,14 +412,6 @@ fn frames_effective(a: &[Option<Reading>], b: &[Option<Reading>]) -> usize {
         .count()
 }
 
-fn pack_dibits(dibits: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; dibits.len() / 4];
-    for (i, &d) in dibits.iter().enumerate() {
-        out[i / 4] |= (d & 3) << (6 - 2 * (i % 4));
-    }
-    out
-}
-
 // -------------------------------------------------------------------- metrics
 
 /// Width of the boxcar that separates slow wander from frame-to-frame jitter.
@@ -521,13 +500,6 @@ fn level_jitter_db(r: &[Option<Reading>]) -> f64 {
     }
 }
 
-fn rms(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt()
-}
-
 fn metrics(out: &[Option<Reading>], reference: &[Option<Reading>]) -> Metrics {
     let n = out.len().min(reference.len());
     let lo = WARMUP_FRAMES.min(n);
@@ -586,20 +558,16 @@ fn metrics(out: &[Option<Reading>], reference: &[Option<Reading>]) -> Metrics {
 
 // ----------------------------------------------------------------------- main
 
-fn arg_usize(name: &str, default: usize) -> usize {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 fn main() {
     // Clamped so at least 500 frames survive the warm-up drop, which is the
     // sustained-material requirement this harness exists to satisfy.
-    let frames = arg_usize("--frames", 640).max(500 + WARMUP_FRAMES);
-    let per_frame = std::env::args().any(|a| a == "--per-frame");
+    let mut args = Args::from_env();
+    let frames = args
+        .parsed("--frames")
+        .unwrap_or(640)
+        .max(500 + WARMUP_FRAMES);
+    let per_frame = args.flag("--per-frame");
+    args.finish();
 
     // The last row is a **sensitivity control**, not a candidate. At ρ = 0.99 the
     // blend is almost pure feedback: the frame is 99% the previous frame's own

@@ -6,16 +6,14 @@
 all-features = true
 
 [advisories]
-# Fail on any unresolved RUSTSEC advisory. With default features this crate has
-# no external runtime dependencies, so the surface here is small by design.
+# Fail on any unresolved RUSTSEC advisory. With default features the published
+# crate has no runtime dependencies; the tree below is dev and tooling.
 yanked = "deny"
 ignore = []
 
 [licenses]
-# Everything in the tree must be permissively licensed. The published crate is
-# MIT; the rest is dev/bin tooling (clap, hound, anyhow, serde) plus their
-# proc-macro deps. This list is deliberately only what the tree actually
-# uses — an unused allowance is an unreviewed licence waiting to slip in.
+# Everything in the tree must be permissively licensed. The list holds only the
+# licences the tree uses today, so a new one has to be added on purpose.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -26,8 +24,9 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# Nothing in this workspace should ever pull in another MBE/vocoder
-# implementation — the codec must stay first-party. See ATTRIBUTION.md.
+# No crate is banned by name. The codec must stay first-party (see
+# ATTRIBUTION.md), which is enforced by review: the published crate's only
+# dependency is optional `serde`.
 deny = []
 
 [sources]

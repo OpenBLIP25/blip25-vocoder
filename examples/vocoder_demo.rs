@@ -1,11 +1,10 @@
-//! End-to-end demo of the [`blip25_vocoder::vocoder`] API.
+//! A walk through the [`blip25_vocoder::vocoder`] API: per-frame encode and
+//! decode, iterating over a buffer, chunked live encoding, the builder, and
+//! transcoding between rates.
 //!
-//! Run:
-//!   `cargo run --release --example vocoder_demo`
-//!
-//! The example walks through every public surface of `Vocoder`:
-//! one-shot encode/decode, slice streaming, live chunk-driven
-//! encode/decode, transcoding, the builder, and encode-stats inspection.
+//! ```sh
+//! cargo run --release --example vocoder_demo
+//! ```
 
 use blip25_vocoder::vocoder::{LiveEncoder, Rate, Transcoder, Vocoder};
 
@@ -22,8 +21,6 @@ fn main() {
 
     println!("\n=== Live chunk-driven streaming ===");
     live_streaming(&pcm);
-
-    println!("\n=== Parameter-layer (extract → mutate → synthesize) ===");
 
     println!("\n=== Builder + opt-in knobs ===");
     builder_demo(&pcm);

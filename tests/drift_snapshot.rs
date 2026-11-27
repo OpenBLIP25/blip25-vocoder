@@ -24,7 +24,7 @@ mod common;
 
 use blip25_vocoder::halfrate;
 use blip25_vocoder::vocoder::{FrameStatus, Rate, Transcoder, Vocoder, FRAME_SAMPLES};
-use common::{fnv1a, load, Lcg, Source, RATES};
+use common::{fnv1a, load, pack_dibits, Lcg, Source, RATES};
 
 /// Scenario name and the hash of its output, as produced by the code at the
 /// time the snapshot was taken.
@@ -150,8 +150,14 @@ fn status_ramp(sources: &[Source]) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// Soft-decision decode from LLRs whose confidence varies and whose sign is
-/// sometimes wrong.
+/// Soft-decision decode from soft bits whose confidence varies and whose sign
+/// is sometimes flipped.
+///
+/// The base sign here is negative for a 1, which is the opposite of what
+/// `decode_soft` expects, so most frames reach the decoder inverted and this
+/// scenario pins the decoder's response to badly damaged input. It stays as it
+/// is because the hashes are pinned; `golden_corpus` checks soft decode of
+/// clean frames.
 fn soft_decode(sources: &[Source]) -> Vec<(String, u64)> {
     FEC_RATES
         .iter()
@@ -206,13 +212,6 @@ fn garbage_frames() -> Vec<(String, u64)> {
             }
             (format!("garbage/{rate:?}"), fnv1a(pcm_bytes(&out)))
         })
-        .collect()
-}
-
-fn pack_dibits(dibits: &[u8]) -> Vec<u8> {
-    dibits
-        .chunks(4)
-        .map(|c| c.iter().fold(0u8, |byte, d| (byte << 2) | d))
         .collect()
 }
 
