@@ -3349,21 +3349,6 @@ fn norm_shift_bL3b3(x: i32) -> u16 {
     (0x1e - top_bit_bL3b3(m)) as u16
 }
 
-/// `|x|` with the x86 `neg` behaviour the original guards explicitly:
-/// `0x80000000` saturates to `0x7fffffff`.
-#[inline]
-fn abs_sat(x: i32) -> i32 {
-    if x < 0 {
-        if x == i32::MIN {
-            i32::MAX
-        } else {
-            x.wrapping_neg()
-        }
-    } else {
-        x
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 0x1030c3f0 — one analysis slot: weights, levels and pitch
 // ---------------------------------------------------------------------------
@@ -3651,7 +3636,7 @@ pub fn tone_detect(
 
     let sh = (e_band as u16 as i32).wrapping_sub(ref_exp);
     let scaled = shift32((mant as i32) << 16, sh as i16);
-    let d = abs_sat(((ref_level as i32) << 16).wrapping_sub(scaled));
+    let d = (((ref_level as i32) << 16).wrapping_sub(scaled)).saturating_abs();
     let n = if d == 0 { 0u16 } else { norm_shift_bL3b3(d) };
     let mut m2 = log_amp_clamped(
         (((d as u32) << (n as u32 & 0x1f)) as i32 >> 16) as i16,
@@ -3899,8 +3884,8 @@ pub fn pitch_halve_decision(
 #[inline]
 fn closer_halved(sv: i16, prev: i16) -> bool {
     let p = (prev as i32) << 16;
-    let a = abs_sat((((sv as i32) << 16) >> 1).wrapping_sub(p));
-    let b = abs_sat(((sv as i32) << 16).wrapping_sub(p));
+    let a = ((((sv as i32) << 16) >> 1).wrapping_sub(p)).saturating_abs();
+    let b = (((sv as i32) << 16).wrapping_sub(p)).saturating_abs();
     a < b
 }
 
@@ -7739,8 +7724,8 @@ pub fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c:
         m.wrapping_mul(0xe666).wrapping_shl(exp as u32 & 0x1f)
     };
 
-    let acc = sat_add_batch1((pub_level as i32).wrapping_mul(0xe666), scaled);
-    let acc = sat_add_batch1((leak as i32).wrapping_mul(0xcccc) >> 3, acc);
+    let acc = ((pub_level as i32).wrapping_mul(0xe666)).saturating_add(scaled);
+    let acc = ((leak as i32).wrapping_mul(0xcccc) >> 3).saturating_add(acc);
 
     let mut out = (acc >> 16) as i16;
     if out < 0x3e01 {
@@ -7911,20 +7896,6 @@ pub(crate) mod tables_batch1 {
         3, -33, 1, -65, 1, 127, 3, -105, 3, 63, 3, -33, 3, 63, 3, -81, 3, 63, 3, -33, 3, 63, 7,
         -59, 3, -33, 3, 63, 7, -17, 3, -33, 3, 63, 7, -41, 7, 31, 7, -17, 7, 31, 15, -21, 15, 15,
     ];
-}
-
-/// Saturating 32-bit add, same shape as [`sat_sub_batch1`].
-fn sat_add_batch1(a: i32, b: i32) -> i32 {
-    let s = a.wrapping_add(b);
-    if ((s ^ a) & (s ^ b)) < 0 {
-        if a < 0 {
-            i32::MIN
-        } else {
-            i32::MAX
-        }
-    } else {
-        s
-    }
 }
 
 // ======= pulled in from batch2 (encoder-only) =======
@@ -8545,12 +8516,12 @@ pub fn interp_mid(w: &mut [i16], v: &mut [i16]) {
     v[1] = high16(half_next.wrapping_add(half_prev));
 
     if w[0] < 0xccc {
-        let d = abs_sat32(((v[0] as i32).wrapping_mul(0x10000)).wrapping_sub(half_next));
+        let d = (((v[0] as i32).wrapping_mul(0x10000)).wrapping_sub(half_next)).saturating_abs();
         if d.wrapping_add((v[0] as i32).wrapping_mul(-0x3332)) < 0 {
             v[1] = high16((next >> 2).wrapping_add(half_prev));
             return;
         }
-        let d2 = abs_sat32(next.wrapping_sub(half_prev));
+        let d2 = (next.wrapping_sub(half_prev)).saturating_abs();
         if d2.wrapping_add((v[0] as i32).wrapping_mul(-0x1998)) < 0 {
             v[1] = high16(next.wrapping_add(half_prev));
         }
@@ -8568,7 +8539,7 @@ pub fn bias_clamp(v: &mut [i16], n: i16) {
     if n > 0 {
         for x in &mut v[..n as usize] {
             let a = (*x as i32).wrapping_mul(0x10000);
-            let s = sat_add32(a, 0x00aa_0000);
+            let s = a.saturating_add(0x00aa_0000);
             let mut r = high16(s);
             if r > 0x77ff {
                 r = 0x77ff;
@@ -8667,19 +8638,6 @@ pub fn div32_sat15(num: i32, den: i16) -> i32 {
         -q
     } else {
         q
-    }
-}
-
-/// 32-bit absolute value with −2^31 clamped to 2^31−1.
-fn abs_sat32(x: i32) -> i32 {
-    if x < 0 {
-        if x == i32::MIN {
-            i32::MAX
-        } else {
-            -x
-        }
-    } else {
-        x
     }
 }
 
@@ -11682,19 +11640,4 @@ fn norm_sum64(sum: i64) -> (u32, i16) {
         ((sum as u64) << (sh as u32 & 0x3f)) as i64
     };
     (shifted as u32, sh)
-}
-
-/// Saturating 32-bit add in the original's overflow-detect form, saturating
-/// towards the sign of the operands.
-fn sat_add(a: i32, b: i32) -> i32 {
-    let s = a.wrapping_add(b);
-    if ((s ^ a) & (s ^ b)) < 0 {
-        if a < 0 {
-            i32::MIN
-        } else {
-            i32::MAX
-        }
-    } else {
-        s
-    }
 }

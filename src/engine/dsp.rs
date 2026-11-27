@@ -66,21 +66,6 @@ pub fn norm_shift_batch1(x: u32) -> i32 {
     0x1e - top_bit_batch3(mag)
 }
 
-/// Saturating 32-bit subtract, in the original's overflow-detect form
-/// (`(~b ^ d) & (d ^ a) < 0`), saturating towards the sign of the minuend.
-pub fn sat_sub_batch1(a: i32, b: i32) -> i32 {
-    let d = a.wrapping_sub(b);
-    if ((!b ^ d) & (d ^ a)) < 0 {
-        if a < 0 {
-            i32::MIN
-        } else {
-            i32::MAX
-        }
-    } else {
-        d
-    }
-}
-
 /// `0x1031ecc0` — population count over the low `n` bits of a word.
 ///
 /// The word is shifted arithmetically, so for a negative `x` and an `n` past
@@ -396,7 +381,7 @@ pub fn spread_peak(arr: &mut [i16], peak: i16, level: i16, dec: i16) {
     let start = if level < FLOOR { FLOOR } else { level };
 
     let decay = |cur: i16| -> i16 {
-        let d = sat_sub_batch1((cur as i32).wrapping_shl(16), (dec as i32).wrapping_shl(16));
+        let d = ((cur as i32).wrapping_shl(16)).saturating_sub((dec as i32).wrapping_shl(16));
         let next = (d >> 16) as i16;
         if next < FLOOR {
             FLOOR
@@ -923,18 +908,6 @@ pub fn norm_exp_batch3(x: u32) -> i32 {
     norm_shift_batch1(x)
 }
 
-/// 32-bit saturating add, exactly as the reference open-codes it: on overflow the
-/// result is `0x7fffffff` when the first operand was non-negative and
-/// `0x80000000` when it was negative.
-pub fn sat_add32(a: i32, b: i32) -> i32 {
-    let r = a.wrapping_add(b);
-    if ((r ^ a) & (r ^ b)) < 0 {
-        (0x7fffffffu32).wrapping_add((a < 0) as u32) as i32
-    } else {
-        r
-    }
-}
-
 /// `0x10381370` — 64-entry monotonically increasing scalar codebook searched by
 /// [`quantize_codebook64`]. The spacing (dense in the middle, coarse at the
 /// ends) is that of a log-domain quantiser.
@@ -1307,18 +1280,12 @@ pub fn track_level(val: &mut i16, exp: &mut i16, add: i16, add_exp: i16) {
 pub fn quantize_codebook64(x: &mut i16) -> i16 {
     let a = (*x as i32).wrapping_mul(0x10000);
 
-    let d0 = high16(sat_add32(
-        a,
-        (GAIN_CODEBOOK[0] as i32).wrapping_mul(-0x10000),
-    )) as i32;
+    let d0 = high16(a.saturating_add((GAIN_CODEBOOK[0] as i32).wrapping_mul(-0x10000))) as i32;
     let mut best = d0.wrapping_mul(d0).wrapping_mul(2);
     let mut best_i: i16 = 0;
 
     for i in 1..64usize {
-        let d = high16(sat_add32(
-            a,
-            (GAIN_CODEBOOK[i] as i32).wrapping_mul(-0x10000),
-        ));
+        let d = high16(a.saturating_add((GAIN_CODEBOOK[i] as i32).wrapping_mul(-0x10000)));
         let metric = if d == i16::MIN {
             i32::MAX
         } else {
@@ -1468,8 +1435,8 @@ pub fn ramp_mix(dst: &mut [i32], src: &[i32], step: i16, step_exp: i16, n: i16) 
             .wrapping_mul(-2)
             .wrapping_sub(((((x as u32) & 0xffff).wrapping_mul(g as u32)) as i32) >> 15)
             .wrapping_add(x);
-        dst[i] = sat_add32(y, dst[i]);
-        acc = sat_add32(acc, shift32(base, step_exp));
+        dst[i] = y.saturating_add(dst[i]);
+        acc = acc.saturating_add(shift32(base, step_exp));
     }
 }
 
@@ -1552,23 +1519,6 @@ pub fn norm_shift_batch4(x: i32) -> i16 {
     }
     let m = if x < 0 { !(x as u32) } else { x as u32 };
     (0x1e - msb(m)) as i16
-}
-
-/// ETSI `L_sub`, written the way the original does (negate then add, with the
-/// complement of the subtrahend standing in for its sign).
-#[inline]
-pub fn l_sub(a: i32, b: i32) -> i32 {
-    let neg = b.wrapping_neg();
-    let r = a.wrapping_add(neg);
-    if (!b ^ r) & (r ^ a) < 0 {
-        if a < 0 {
-            i32::MIN
-        } else {
-            i32::MAX
-        }
-    } else {
-        r
-    }
 }
 
 /// `0x1030af10` — take the 16-bit mantissa of `x` at exponent `exp`, left in
@@ -1701,7 +1651,7 @@ pub fn vq_search(target: &[i16], book: &[i16], n: i16, cand: i16, stride: i16) -
             for i in 0..n as isize {
                 let a = (target[i as usize] as i32) << 16;
                 let b = (book[(off + i) as usize] as i32) << 16;
-                let d = (l_sub(a, b) >> 16) as i16;
+                let d = (a.saturating_sub(b) >> 16) as i16;
                 let sq = if d == i16::MIN {
                     i32::MAX
                 } else {
@@ -3458,13 +3408,6 @@ pub fn shift_round16_l1_batch4(v: i32, sh: i16) -> i32 {
     shift32(v, sh).wrapping_add(0x8000) >> 16
 }
 
-#[allow(dead_code)]
-/// Saturating 32-bit add, ETSI `L_add` overflow rule, saturating by the sign of
-/// the *first* operand.
-pub fn sat_add_l1_batch4(a: i32, b: i32) -> i32 {
-    sat_add32(a, b)
-}
-
 /// `0x1030ce00` — clamp a level in dB to `[-60, +3]` and map it to a linear
 /// Q15-ish gain word: `(clamped * 0x1542c00 + 0x6bca01ff) >> 16`, i.e. about
 /// `340.17 * dB + 27594`.
@@ -3768,8 +3711,8 @@ pub fn correlate_and_shift(
             };
             let u3 = shl_sat(p2, exp_new.wrapping_sub(2));
 
-            let s = sat_add_l1_batch4(u2, u3);
-            acc[i] = sat_add_l1_batch4(s, acc[i]);
+            let s = u2.saturating_add(u3);
+            acc[i] = s.saturating_add(acc[i]);
         }
     }
     let n_us = n as u16 as usize;
@@ -3818,7 +3761,7 @@ pub fn nrm(x: u32) -> u16 {
 pub fn log2_at_q(x: i16, exp: i16, q: i32) -> i32 {
     let l = log2_q(x, exp);
     let s = shl_sat(l, (0xf - q) as i16);
-    sat_add_l1_batch4(s, 0x8000) >> 16
+    s.saturating_add(0x8000) >> 16
 }
 
 /// `0x10312480` — `(n + 2) / 3`, capped at 12.
@@ -3923,7 +3866,7 @@ pub fn weight_harmonics_by_freq_sq(state: &mut [i16], fmax: i16) {
 
         state[8 + i] = high16((g as i32).wrapping_mul(state[8 + i] as i32).wrapping_mul(2));
         i += 1;
-        f = high16(sat_add_l1_batch4(up16(state[6]), up16(f)));
+        f = high16((up16(state[6])).saturating_add(up16(f)));
     }
 }
 
@@ -4000,7 +3943,7 @@ pub fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
         let count = (0x41u32.wrapping_sub(n as u32 + 1) & 0xffff) as usize;
         let mut at = 0x13 + first as usize;
         for _ in 0..count {
-            acc = sat_add_l1_batch4(acc, 0xfa3b_0000u32 as i32);
+            acc = acc.saturating_add(0xfa3b_0000u32 as i32);
             state[at] = high16(acc);
             at += 1;
         }

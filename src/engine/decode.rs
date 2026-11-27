@@ -1212,19 +1212,6 @@ pub fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16) -> i3
 
 // ======================= from aL2b3 =======================
 
-/// The ETSI `L_sub` saturating 32-bit subtract, open-coded at `0x10316fe2`.
-/// Note the limit is chosen from the *minuend*'s sign, not the result's
-/// (SPEC §4.1).
-#[inline]
-pub fn sat_sub32(a: i32, b: i32) -> i32 {
-    let r = a.wrapping_sub(b);
-    if ((!b ^ r) & (r ^ a)) < 0 {
-        0x7fff_ffffi32.wrapping_add((a < 0) as i32)
-    } else {
-        r
-    }
-}
-
 /// Read the 32-bit voicing mask a harmonic record carries at byte `+8`, given
 /// the record viewed as `i16` words.
 #[inline]
@@ -1438,7 +1425,7 @@ pub fn attenuate_unvoiced_bands(
         while lo <= cur {
             let mut v = inp[cur as usize];
             if !voiced {
-                let r = sat_sub32((v as i32) << 16, (off as i32) << 16);
+                let r = ((v as i32) << 16).saturating_sub((off as i32) << 16);
                 v = high16(r);
                 if v > 0x77ff {
                     v = 0x77ff;
@@ -1546,23 +1533,6 @@ pub fn harmonic_energy_and_corr(
 #[inline]
 pub fn bsr(v: u32) -> i32 {
     31 - v.leading_zeros() as i32
-}
-
-/// ETSI `L_add` with the saturation limit taken from `sgn` rather than from the
-/// result — see §4.1: *which* operand supplies the sign is per-call-site, so
-/// every use below names it explicitly.
-#[inline]
-pub fn add_sat_sgn_al2b4(a: i32, b: i32, sgn: i32) -> i32 {
-    let r = a.wrapping_add(b);
-    if ((r ^ a) & (r ^ b)) < 0 {
-        if sgn < 0 {
-            i32::MIN
-        } else {
-            i32::MAX
-        }
-    } else {
-        r
-    }
 }
 
 /// `x + 0xb0000000` (i.e. `x - 0x50000000`) with saturation, the "drop the
@@ -1712,7 +1682,7 @@ pub fn pitch_config_init(
         // and this saturation is unreachable; it is kept for fidelity.
         let a = up16(hi) >> 1;
         let b = up16(lo) >> 1;
-        let mid = high16(add_sat_sgn_al2b4(a, b, b));
+        let mid = high16(a.saturating_add(b));
 
         let dev = up16(tbl[T_DEV + k]);
         let mv = up16(mid);
@@ -1730,7 +1700,7 @@ pub fn pitch_config_init(
             d
         };
         v_lo = high16(d);
-        v_hi = high16(add_sat_sgn_al2b4(dev, mv, mv));
+        v_hi = high16(dev.saturating_add(mv));
     }
 
     let p_lo = clamp_l(v_lo, 0x6fff);
@@ -1826,7 +1796,7 @@ pub fn interp_envelope(out: &mut [i16], num: i16, den: i16, src: &[i16], n: u16)
         // The two weights sum to exactly 0x7fff, which bounds
         // |lo + hi| by 2 * 0x8000 * 0x7fff = 0x7fff0000: this saturation is
         // also unreachable, and is kept only for fidelity.
-        *slot = high16(add_sat_sgn_al2b4(hi, lo, lo));
+        *slot = high16(hi.saturating_add(lo));
         acc = acc.wrapping_add(step);
     }
 }
@@ -1969,30 +1939,6 @@ pub fn norm_shift_al2b5(x: i32) -> u16 {
     }
     let m = if x < 0 { !(x as u32) } else { x as u32 };
     (0x1e - top_bit_al2b5(m)) as u16
-}
-
-/// ETSI `L_add` saturation, but with the clamp's sign taken from `lim` rather
-/// than from a fixed operand — SPEC §4.1 records that the choice is
-/// per-call-site, and both conventions occur inside `0x10314f30`.
-#[inline]
-pub fn sat_add_al2b5(a: i32, b: i32, lim: i32) -> i32 {
-    let s = a.wrapping_add(b);
-    if ((s ^ a) & (s ^ b)) < 0 {
-        0x7fff_ffffi32.wrapping_add((lim < 0) as i32)
-    } else {
-        s
-    }
-}
-
-/// ETSI `L_sub` saturation with an explicit clamp-sign source, as [`sat_add_al2b5`].
-#[inline]
-pub fn sat_sub_al2b5(a: i32, b: i32, lim: i32) -> i32 {
-    let d = a.wrapping_sub(b);
-    if ((a ^ b) & (d ^ a)) < 0 {
-        0x7fff_ffffi32.wrapping_add((lim < 0) as i32)
-    } else {
-        d
-    }
 }
 
 /// `0x10310e60` — turn a log-domain pitch into the fundamental `w0` and the
@@ -2180,8 +2126,8 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
     let rms = sqrt_to_exp((mean as i32) << 16, e, 4) as u16;
 
     let t = prev[0x41] as i32;
-    let s0 = sat_add_al2b5(t << 16, 0xf800_0000u32 as i32, t << 16);
-    let s1 = sat_sub_al2b5(s0, ((rms as i16) as i32) << 16, s0);
+    let s0 = (t << 16).saturating_add(0xf800_0000u32 as i32);
+    let s1 = s0.saturating_sub(((rms as i16) as i32) << 16);
     prev[0x41] = if s1 < 0 {
         ((t.wrapping_mul(0xfae0)).wrapping_add(((rms as i16 as i32).wrapping_mul(0xa3d6)) >> 5)
             >> 16) as i16
@@ -2199,7 +2145,7 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
 
     let tr = prev[0x41] as i32;
     let base = 0x2c00_0000i32.wrapping_sub(((sub_mode as i32) << 27) >> 1);
-    let floor0 = (sat_add_al2b5(tr << 16, base, base) >> 16) as u16;
+    let floor0 = ((tr << 16).saturating_add(base) >> 16) as u16;
 
     // w0_cur / w0_prev in block floating point
     let w1 = (cur[6] as i32) << 16;
@@ -2248,17 +2194,17 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
         let p = 8usize + (i as i16) as usize;
         let interp_q31 = interp << 16;
         let c = cur[p] as i32;
-        let d1 = sat_sub_al2b5(c << 16, interp_q31, c << 16);
-        if sat_add_al2b5(d1, -0x1000_0000, d1) > 0 {
+        let d1 = (c << 16).saturating_sub(interp_q31);
+        if d1.saturating_add(-0x1000_0000) > 0 {
             let c = cur[p] as i32;
-            let d3 = sat_sub_al2b5(c << 16, ((fl16 as i16) as i32) << 16, c << 16);
+            let d3 = (c << 16).saturating_sub(((fl16 as i16) as i32) << 16);
             if d3 > 0 {
                 let mut g = (d3 >> 16) as u16 as i16;
                 if g > 0x400 {
                     g = 0x400;
                 }
                 let c = cur[p] as i32;
-                let delta = (sat_sub_al2b5(interp_q31, c << 16, interp_q31) >> 16) as i16;
+                let delta = (interp_q31.saturating_sub(c << 16) >> 16) as i16;
                 let prod = if delta == -0x8000 && g == -0x8000 {
                     0x7fff_ffff
                 } else {
@@ -2266,7 +2212,7 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
                 };
                 let step = shl_sat(prod, 4);
                 let c = cur[p] as i32;
-                let ns = ((sat_add_al2b5(c << 16, step, step)) >> 16) as i16;
+                let ns = (((c << 16).saturating_add(step)) >> 16) as i16;
                 cur[p] = ns;
                 cur[p] = if ns > 0x77ff {
                     0x77ff
@@ -3077,29 +3023,6 @@ pub fn synth_harmonic_bank(
 
 // ======================= from aL3b3 =======================
 
-/// ETSI `L_add` with the saturation limit taken from `sgn` rather than from
-/// the result — which operand supplies it is per call site (SPEC §4.1).
-#[inline]
-pub fn add_sat_sgn_al3b3(a: i32, b: i32, sgn: i32) -> i32 {
-    let r = a.wrapping_add(b);
-    if ((r ^ a) & (r ^ b)) < 0 {
-        (0x7fff_ffffu32).wrapping_add((sgn < 0) as u32) as i32
-    } else {
-        r
-    }
-}
-
-/// ETSI `L_sub`, saturation limit taken from the minuend.
-#[inline]
-pub fn sub_sat(a: i32, b: i32) -> i32 {
-    let r = a.wrapping_sub(b);
-    if ((!b ^ r) & (r ^ a)) < 0 {
-        (0x7fff_ffffu32).wrapping_add((a < 0) as u32) as i32
-    } else {
-        r
-    }
-}
-
 /// `fill16` (`0x1030b620`) as the original uses it here: it returns `dst + n`
 /// **words**, with `n` truncated to `i16` and sign-extended, whether or not it
 /// wrote anything. Callers in this batch walk a cursor with that return value,
@@ -3445,17 +3368,13 @@ pub fn quantise_gain(
         // (`mean << 16`). For a two-operand `L_add` that is indistinguishable
         // from the first — an add can only overflow when both operands share a
         // sign — so the choice is immaterial here; see the module notes.
-        let s1 = add_sat_sgn_al3b3(
-            (lg as i32) << 16,
-            (gain[0] as i32) << 16,
-            (gain[0] as i32) << 16,
-        );
-        let s2 = sub_sat(s1, (*prev as i32) << 15);
+        let s1 = ((lg as i32) << 16).saturating_add((gain[0] as i32) << 16);
+        let s2 = s1.saturating_sub((*prev as i32) << 15);
         let s3 = shl_sat(s2, 0);
-        gain[0] = high16(add_sat_sgn_al3b3(s3, 0x8000, s3));
+        gain[0] = high16(s3.saturating_add(0x8000));
         if mode == 2 {
             let v = (gain[0] as i32) << 16;
-            gain[0] = high16(add_sat_sgn_al3b3(v, 0x1000_0000, v));
+            gain[0] = high16(v.saturating_add(0x1000_0000));
         }
     }
 
