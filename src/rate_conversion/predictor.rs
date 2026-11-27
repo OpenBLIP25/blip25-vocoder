@@ -251,7 +251,7 @@ pub(crate) fn blend_with(
     // For l > L_source, hold the source's last real magnitude rather
     // than leaving the slot at zero.
     //
-    // The edge hold is load-bearing, not cosmetic. An exact zero
+    // The edge hold is needed, not a nicety. An exact zero
     // reaches the target quantizer's `m_tilde_to_lambda`, which maps
     // `m ≤ 0` to Λ = −1000; because γ is the *mean* of Λ across the
     // frame, a single such slot out of ~30 drags the frame's gain index
