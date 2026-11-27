@@ -2492,18 +2492,14 @@ pub fn pow2_scaled(x: i16, in_exp: i16, out_exp: i16) -> i32 {
 /// 73 words long. The interesting immediates are `0x00ff0001` (a pair of byte
 /// flags plus a 16-bit limit), `0x0000000f`, `0x00004027` and `0x38003333`.
 pub fn init_agc_config(st: &mut [i16]) {
-    fn wr32(st: &mut [i16], w: usize, v: u32) {
-        st[w] = v as u16 as i16;
-        st[w + 1] = (v >> 16) as u16 as i16;
-    }
-    wr32(st, 0, 0x00ff_0001);
-    wr32(st, 2, 0x0000_000f);
-    wr32(st, 4, 0);
-    wr32(st, 6, 0x0000_4027);
+    write_i32(st, 0, 0x00ff_0001);
+    write_i32(st, 2, 0x0000_000f);
+    write_i32(st, 4, 0);
+    write_i32(st, 6, 0x0000_4027);
     fill16(&mut st[8..], 0, 0x38);
-    wr32(st, 64, 0x3800_3333);
-    wr32(st, 66, 0);
-    wr32(st, 68, 0);
+    write_i32(st, 64, 0x3800_3333);
+    write_i32(st, 66, 0);
+    write_i32(st, 68, 0);
     fill16(&mut st[70..], 0, 3);
 }
 
@@ -3084,19 +3080,6 @@ pub fn round_block_i32(dst: &mut [i16], exp_dst: i32, src: &[i32], exp_src: i32,
     }
 }
 
-/// Read a 32-bit state field held at word `w` of an `i16`-addressed state
-/// block (little-endian, low word first).
-#[inline]
-pub fn rd32_l1_batch3(s: &[i16], w: usize) -> i32 {
-    ((s[w] as u16 as u32) | ((s[w + 1] as u16 as u32) << 16)) as i32
-}
-
-#[inline]
-pub fn wr32_l1_batch3(s: &mut [i16], w: usize, v: i32) {
-    s[w] = v as i16;
-    s[w + 1] = (v >> 16) as i16;
-}
-
 /// `0x103170a0` — dot product of two Q15 vectors with a 64-bit accumulator,
 /// returned as a normalised 32-bit mantissa.
 ///
@@ -3212,7 +3195,7 @@ pub fn pitch_advance(
     st: &mut [i16],
 ) {
     let io0 = *io;
-    let prev = rd32_l1_batch3(st, 0xa8);
+    let prev = read_i32(st, 0xa8);
     let mut v = prev.wrapping_mul(2);
     if high16(v) > 0 {
         v = v.wrapping_sub(0x10000);
@@ -3232,11 +3215,11 @@ pub fn pitch_advance(
         st[0xab] = ex;
         st[0xaa] = q;
     }
-    wr32_l1_batch3(st, 0xa8, v);
+    write_i32(st, 0xa8, v);
     *out = v;
     *dbl_wrap = high16(((*dbl_wrap as i32) << 0x11) as i32);
     *dbl_sat = high16(shl_sat((*dbl_sat as i32) << 16, 1));
-    *io = rd32_l1_batch3(st, 0xa8).wrapping_add((io0.wrapping_sub(prev)).wrapping_mul(2));
+    *io = read_i32(st, 0xa8).wrapping_add((io0.wrapping_sub(prev)).wrapping_mul(2));
 }
 
 /// `0x1031a370` — the complete in-place radix-2 FFT.

@@ -256,7 +256,7 @@ pub fn harmonic_log_mags(
         let span = next_hi.wrapping_sub(pos_hi);
         let idx = (pos_hi as i16) as i32;
 
-        let v0 = rd32(spec, 2 * idx as usize);
+        let v0 = read_i32(spec, 2 * idx as usize);
         // The `i32::MIN` guard on the negation is unreachable: `w0` is a
         // 15-bit non-negative weight, so the product bottoms out at
         // `2·(-0x8000)·0x7fff = -0x7fff0000`, never at `-0x80000000`.
@@ -270,14 +270,14 @@ pub fn harmonic_log_mags(
 
         // Q15 fraction of the new position weights the last bin.
         let w1 = ((((acc as u32) >> 1) & 0x7fff) as i16) as i32;
-        let v1 = rd32(spec, 2 * (idx + (span as i16) as i32) as usize);
+        let v1 = read_i32(spec, 2 * (idx + (span as i16) as i32) as usize);
         let last = mul32x16_bL2b1(v1, w1);
 
         let mut acc64 = (first as i64).wrapping_add(last as i64);
         if (span as i16) > 1 {
             let whole = span.wrapping_sub(1);
             for k in 0..whole as usize {
-                acc64 = acc64.wrapping_add(rd32(spec, 2 * (idx as usize + 1 + k)) as i64);
+                acc64 = acc64.wrapping_add(read_i32(spec, 2 * (idx as usize + 1 + k)) as i64);
             }
         }
 
@@ -514,26 +514,13 @@ pub fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
     let margin = if total > 0x10000 { 0x2000i32 } else { 0x4000 };
     let m = (margin as i16) as i32;
     let hyst = (m << 4).wrapping_sub(m); // 15·margin
-    let prev = read_i32(state, 0x40);
+    let prev = read_i32(state, (0x40) / 2);
     let d = total.wrapping_sub(prev).wrapping_shl(6);
     if d.wrapping_add(hyst.wrapping_mul(2)) < 0 {
-        write_i32(state, 0x40, total);
+        write_i32(state, (0x40) / 2, total);
         return 2;
     }
     0
-}
-
-#[inline]
-fn read_i32(state: &[i16], byte_off: usize) -> i32 {
-    let i = byte_off / 2;
-    (state[i] as u16 as i32) | ((state[i + 1] as i32) << 16)
-}
-
-#[inline]
-fn write_i32(state: &mut [i16], byte_off: usize, v: i32) {
-    let i = byte_off / 2;
-    state[i] = v as i16;
-    state[i + 1] = (v >> 16) as i16;
 }
 
 // ======================= from bL2b2 =======================
@@ -572,16 +559,6 @@ fn shl16_bL2b2(x: u16, c: u16) -> u16 {
     } else {
         x << c
     }
-}
-
-/// Little-endian `i32` read out of an `i16` word view of a state block.
-fn get32_bL2b2(s: &[i16], w: usize) -> i32 {
-    (s[w] as u16 as i32) | ((s[w + 1] as i32) << 16)
-}
-
-fn put32_bL2b2(s: &mut [i16], w: usize, v: i32) {
-    s[w] = v as i16;
-    s[w + 1] = (v >> 16) as i16;
 }
 
 // ---------------------------------------------------------------------------
@@ -624,7 +601,7 @@ pub fn frame_band_voicing(
 
     let mut exp: i16 = 0;
     // Row 1 is 129 `i32` in, and word 387 is the exponent pair.
-    let exps = rd32(spec, 2 * 387);
+    let exps = read_i32(spec, 2 * 387);
     let ratio = ratio_of_block_sums(
         &spec[2 * 129..],
         (exps >> 16) as u16 as i32,
@@ -1106,7 +1083,7 @@ pub fn band_voicing_tracker(
         let f2 = state[0x79] as u16; // state + 0xf2
 
         let a = new[i];
-        let b = get32_bL2b2(state, 2 * i);
+        let b = read_i32(state, 2 * i);
         let na = nrm30(a) as u16;
         let nb = nrm30(b) as u16;
         let mut e_sum: i16 = 0;
@@ -1195,7 +1172,7 @@ pub fn band_voicing_tracker(
         state[0x59 + i] = la4 as i16;
         state[0x29 + i] = lac as i16;
         state[0x39 + i] = la0 as i16;
-        put32_bL2b2(state, 2 * i, new[i]);
+        write_i32(state, 2 * i, new[i]);
 
         let mut diff_m: i16 = 0;
         let mut diff_e: i16 = 0;
@@ -1516,7 +1493,7 @@ pub fn slot_band_weights(
 pub fn log_spectrum_pairs(dst: &mut [i16], src: &[i16], exp: i32, n: u16) -> u32 {
     if (n as i16) > 0 {
         for i in 0..n as usize {
-            let v = rd32(src, 2 * i);
+            let v = read_i32(src, 2 * i);
             let sh = if v == 0 { 0 } else { norm_shift_bL2b3(v) };
             let mant = (((v as u32) << (sh as u32 & 0x1f)) as i32 >> 16) as i16;
             let e = exp.wrapping_sub(sh as i32) as i16;
@@ -2058,15 +2035,6 @@ fn norm_shift_abs(x: u32) -> u16 {
     (0x1eu32.wrapping_sub(bsr)) as u16
 }
 
-/// Write a 32-bit immediate into two consecutive `i16` state words. The
-/// original stores these as unaligned `mov dword ptr`, so the low half lands in
-/// the first word.
-#[inline]
-fn wr32_bL3b1(st: &mut [i16], w: usize, v: u32) {
-    st[w] = v as u16 as i16;
-    st[w + 1] = (v >> 16) as u16 as i16;
-}
-
 // ---------------------------------------------------------------------------
 // 0x10309ea0 — enc_init
 // ---------------------------------------------------------------------------
@@ -2120,7 +2088,7 @@ pub fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
         fill16(st, 0, 0xb70);
         fill16(&mut st[0x8b8..], -15, 7);
 
-        wr32_bL3b1(st, 0x318, 0x147b_2aab);
+        write_i32(st, 0x318, 0x147b_2aab);
         st[0x31a] = 0x147b;
 
         for i in 0..5 {
@@ -2137,32 +2105,32 @@ pub fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
             fill16(&mut st[0x388 + 8 * i..], 0x7fff, 8);
         }
 
-        wr32_bL3b1(st, 0x4c5, 0xa001_a401);
-        wr32_bL3b1(st, 0x4c7, 0x9801_9c01);
-        wr32_bL3b1(st, 0x4c9, 0x9001_9401);
+        write_i32(st, 0x4c5, 0xa001_a401u32 as i32);
+        write_i32(st, 0x4c7, 0x9801_9c01u32 as i32);
+        write_i32(st, 0x4c9, 0x9001_9401u32 as i32);
         fill16(&mut st[0x4cb..], 0x8c01u16 as i16, 10);
         fill16(&mut st[0x4d5..], 5, 0x10);
         fill16(&mut st[0x4e5..], 0x7fff, 0x10);
         fill16(&mut st[0x4f5..], 5, 0x10);
         fill16(&mut st[0x505..], 300, 0x10);
 
-        wr32_bL3b1(st, 0x4c3, 0xd301_012c);
+        write_i32(st, 0x4c3, 0xd301_012cu32 as i32);
         st[0x4c0] = 0xe201u16 as i16;
         st[0x53b] = -16;
-        wr32_bL3b1(st, 0x4bc, 0x000f_a000);
-        wr32_bL3b1(st, 0x539, 0x4e20_e200);
+        write_i32(st, 0x4bc, 0x000f_a000);
+        write_i32(st, 0x539, 0x4e20_e200);
         fill16(&mut st[0x53c..], 0, 0x10);
         fill16(&mut st[0x54c..], -30, 0x10);
-        wr32_bL3b1(st, 0x55c, 0);
-        wr32_bL3b1(st, 0x4c2, 0x012c_0000);
+        write_i32(st, 0x55c, 0);
+        write_i32(st, 0x4c2, 0x012c_0000);
         st[0x917] = 0x2000;
 
         st[0x9ba] = 0x20;
         gain_for_rate(&mut st[0x9b9], 0x20, -10);
         st[0x9b8] = 0;
-        wr32_bL3b1(st, 0x9bf, 0xb001_b001);
-        wr32_bL3b1(st, 0x9c1, 0xb001_b001);
-        wr32_bL3b1(st, 0x9c3, 0xb001_b001);
+        write_i32(st, 0x9bf, 0xb001_b001u32 as i32);
+        write_i32(st, 0x9c1, 0xb001_b001u32 as i32);
+        write_i32(st, 0x9c3, 0xb001_b001u32 as i32);
 
         set_agc_defaults(st, -22, 20, -10);
     }
@@ -2291,7 +2259,7 @@ pub fn log2_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16 {
 
     if n > 0 {
         for i in 0..n as u16 as usize {
-            dst[i] = log2_at_exp(rd32(src, 2 * i) as u32, exp, target) as i16;
+            dst[i] = log2_at_exp(read_i32(src, 2 * i) as u32, exp, target) as i16;
         }
     }
 
@@ -3262,27 +3230,27 @@ pub fn encode_frame_params(
             (if sh >= 16 { 0u16 } else { 1u16 << sh }).wrapping_sub(1) as u32
         };
         code = mask.wrapping_add(0x38);
-        let dib = gather_dibits(prev_voicing(pblk)) as u16 as u32;
+        let dib = gather_dibits(read_i32(pblk, 4)) as u16 as u32;
         let pat = voicing_pattern(code as u16 as i16, dib, nbits as u16 as i16);
         let mut a = 0u32;
         let mut b = 0u32;
         expand_dibits(&mut a, &mut b, pat);
-        put_u32(prev, 4, a);
-        put_u32(cur, 4, b);
+        write_i32(prev, 4, a as i32);
+        write_i32(cur, 4, b as i32);
     } else {
         let mut a = 0u32;
         let mut b = 0u32;
         code = quantise_voicing_bL2b1(
             &mut a,
             &mut b,
-            prev_voicing(pblk),
+            read_i32(pblk, 4),
             &weights[0..],
             &weights[0x10..],
             &weights[0x20..],
             nbits as i32,
         ) as u32;
-        put_u32(prev, 4, a);
-        put_u32(cur, 4, b);
+        write_i32(prev, 4, a as i32);
+        write_i32(cur, 4, b as i32);
     }
 
     let nb: i16;
@@ -3306,19 +3274,6 @@ pub fn encode_frame_params(
     emit_bits(cursor, bits, cfg[5], val as u16 as i16);
     emit_bits(cursor, bits, nb, code as u16 as i16);
     code as u16
-}
-
-/// The previous frame's packed voicing dword, at byte offset 8 of the
-/// parameter block.
-#[inline]
-fn prev_voicing(pblk: &[i16]) -> i32 {
-    ((pblk[5] as u16 as u32) << 16 | pblk[4] as u16 as u32) as i32
-}
-
-#[inline]
-fn put_u32(dst: &mut [i16], word: usize, v: u32) {
-    dst[word] = v as u16 as i16;
-    dst[word + 1] = (v >> 16) as u16 as i16;
 }
 
 // ======================= from bL3b3 =======================
@@ -5686,15 +5641,6 @@ fn mul32x16_bL5b1(v: i32, s: i16) -> i32 {
     lo.wrapping_add(hi)
 }
 
-fn get32_bL5b1(b: &[i16], i: usize) -> i32 {
-    (b[2 * i] as u16 as i32) | ((b[2 * i + 1] as i32) << 16)
-}
-
-fn put32_bL5b1(b: &mut [i16], i: usize, v: i32) {
-    b[2 * i] = v as i16;
-    b[2 * i + 1] = (v >> 16) as i16;
-}
-
 /// `0x1030e100` — build the encoder's eight-band sub-band spectrum and the
 /// summed spectrum that goes with it.
 ///
@@ -5832,7 +5778,7 @@ pub fn subband_spectrum_frame(
 
             if half == 0 {
                 for k in 0..32 {
-                    put32_bL5b1(spec, base + k, mag[k]);
+                    write_i32(spec, 2 * (base + k), mag[k]);
                 }
             } else {
                 half1 = mag;
@@ -5850,7 +5796,7 @@ pub fn subband_spectrum_frame(
         // Fold the two half-frames together, then narrow the block to `i16`.
         let mut blk = [0i32; 32];
         for k in 0..32 {
-            blk[k] = get32_bL5b1(spec, base + k);
+            blk[k] = read_i32(spec, 2 * (base + k));
         }
         let src = blk;
         band_exp[band] = block_add_sat(
@@ -5862,7 +5808,7 @@ pub fn subband_spectrum_frame(
             0x20,
         );
         for k in 0..32 {
-            put32_bL5b1(spec, base + k, blk[k]);
+            write_i32(spec, 2 * (base + k), blk[k]);
         }
         let mut out = [0i16; 32];
         block_normalise_to_q15(&mut out, &blk, 0x20, &mut band_exp[band]);
@@ -6793,17 +6739,6 @@ const SEQ_W: usize = 0x12;
 /// The number of words the encoder state block occupies.
 pub const ENC_STATE_WORDS: usize = 0xb80;
 
-#[inline]
-fn rd32(s: &[i16], w: usize) -> i32 {
-    ((s[w] as u16 as u32) | ((s[w + 1] as u16 as u32) << 16)) as i32
-}
-
-#[inline]
-fn wr32_bL8b1(s: &mut [i16], w: usize, v: i32) {
-    s[w] = v as i16;
-    s[w + 1] = (v >> 16) as i16;
-}
-
 // ---------------------------------------------------------------------------
 // 0x1030a190 — the analysis front end
 // ---------------------------------------------------------------------------
@@ -6907,14 +6842,14 @@ pub fn front_end(
     } else {
         let mut mem = [0i32; 6];
         for (k, m) in mem.iter_mut().enumerate() {
-            *m = rd32(st, 2 * k);
+            *m = read_i32(st, 2 * k);
         }
         let n = nsamp.max(0) as usize;
         // The original filters straight into the ring; `pcm` is the caller's
         // buffer and cannot alias the state, so no scratch is needed.
         dc_blocker(&mut mem, &mut st[at..at + n], pcm, nsamp as u16);
         for (k, m) in mem.iter().enumerate() {
-            wr32_bL8b1(st, 2 * k, *m);
+            write_i32(st, 2 * k, *m);
         }
     }
 
@@ -6940,7 +6875,7 @@ pub fn front_end(
             1,
         );
         for (i, v) in mag.iter().enumerate() {
-            wr32_bL8b1(st, SPEC + 2 * i, *v);
+            write_i32(st, SPEC + 2 * i, *v);
         }
         st[EXP0] = e;
     }
@@ -6987,7 +6922,7 @@ pub fn front_end(
     {
         let mut energy = [0i32; 0x81];
         for (i, d) in energy.iter_mut().enumerate() {
-            *d = rd32(st, SPEC + 2 * i);
+            *d = read_i32(st, SPEC + 2 * i);
         }
         let exp = st[EXP0];
         let enable = st[TONE_ENABLE];
@@ -7147,9 +7082,9 @@ pub fn frame_tail(
     let hit =
         3i32.wrapping_shl(((sel as u16 as u32).wrapping_add(2)) & 0x1f) & (trk_flags as i32) != 0;
     {
-        let mut timer = rd32(st, TRK + 0x40 / 2);
+        let mut timer = read_i32(st, TRK + 0x40 / 2);
         rearm_timer(trk_flags, sel as i8, &mut timer);
-        wr32_bL8b1(st, TRK + 0x40 / 2, timer);
+        write_i32(st, TRK + 0x40 / 2, timer);
     }
     let mut code: u16 = if hit { disposition::REARMED } else { 0 };
 
@@ -11351,7 +11286,7 @@ pub fn ratio_of_block_sums(
     den_exp: i16,
     exp: &mut i16,
 ) -> i16 {
-    let dsum: i64 = (0..0x80).map(|i| rd32(den, 2 * i) as i64).sum();
+    let dsum: i64 = (0..0x80).map(|i| read_i32(den, 2 * i) as i64).sum();
     let (dlo, dsh) = norm_sum64(dsum);
     let mut dm = ((dlo >> 16) & 0xffff) as i16;
     let mut de = den_exp.wrapping_sub(dsh);
@@ -11360,7 +11295,7 @@ pub fn ratio_of_block_sums(
         de = -13;
     }
 
-    let nsum: i64 = (0..0x80).map(|i| rd32(num, 2 * i) as i64).sum();
+    let nsum: i64 = (0..0x80).map(|i| read_i32(num, 2 * i) as i64).sum();
     let (nlo, nsh) = norm_sum64(nsum);
     div_norm(
         nlo as i32,

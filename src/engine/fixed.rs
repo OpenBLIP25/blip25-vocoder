@@ -53,3 +53,19 @@ pub fn shl64(v: i64, count: u8) -> i64 {
 pub fn sar64(v: i64, count: u8) -> i64 {
     v >> count.min(63)
 }
+
+/// Read a 32-bit value stored little-endian across two 16-bit words.
+///
+/// Codec state is a flat array of 16-bit words, as in the reference; its
+/// 32-bit fields occupy two consecutive words, low half first.
+#[inline]
+pub fn read_i32(words: &[i16], at: usize) -> i32 {
+    (words[at] as u16 as i32) | ((words[at + 1] as i32) << 16)
+}
+
+/// Store a 32-bit value across two 16-bit words, low half first.
+#[inline]
+pub fn write_i32(words: &mut [i16], at: usize, v: i32) {
+    words[at] = v as i16;
+    words[at + 1] = (v >> 16) as i16;
+}

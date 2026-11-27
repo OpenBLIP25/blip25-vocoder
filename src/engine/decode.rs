@@ -224,17 +224,6 @@ pub fn emit_bits_i16(bits: &mut [i16], pos: &mut i32, n: i16, word: i16) {
     *pos = c as i32;
 }
 
-#[inline]
-pub fn rd32_al2b1(b: &[i16], w: usize) -> u32 {
-    (b[w] as u16 as u32) | ((b[w + 1] as u16 as u32) << 16)
-}
-
-#[inline]
-pub fn wr32_al2b1(b: &mut [i16], w: usize, v: u32) {
-    b[w] = v as u16 as i16;
-    b[w + 1] = (v >> 16) as u16 as i16;
-}
-
 /// `0x103153a0` — the band voicing decision: decide which three-harmonic bands
 /// are voiced, subtract the voicing threshold out of the ones that are, and
 /// publish the decision as a dibit pattern into both parameter blocks.
@@ -290,11 +279,11 @@ pub fn voicing_decision(
     if thresh <= 0x28f && frames < 4 {
         return;
     }
-    let cur_pat = rd32_al2b1(cur, 4);
+    let cur_pat = read_i32(cur, 4) as u32;
     if cur_pat & 0xaaaa_aaaa != 0 {
         return;
     }
-    if rd32_al2b1(prev, 4) & 0xaaaa_aaaa != 0 {
+    if (read_i32(prev, 4) as u32) & 0xaaaa_aaaa != 0 {
         return;
     }
     let w0 = cur[6];
@@ -383,17 +372,17 @@ pub fn voicing_decision(
         mask = map_voicing_bits(mask as i16, nbands as i32, l) as u16 as u32;
         nbands = 8;
     }
-    let prev_dibits = gather_dibits(rd32_al2b1(st, 4) as i32) as u16;
+    let prev_dibits = gather_dibits((read_i32(st, 4) as u32) as i32) as u16;
     let pat = voicing_pattern(
         (mask as u16).wrapping_add(0x38) as i16,
         prev_dibits as u32,
         nbands,
     );
-    let mut o0 = rd32_al2b1(prev, 4);
-    let mut o1 = rd32_al2b1(cur, 4);
+    let mut o0 = read_i32(prev, 4) as u32;
+    let mut o1 = read_i32(cur, 4) as u32;
     expand_dibits(&mut o0, &mut o1, pat);
-    wr32_al2b1(prev, 4, o0);
-    wr32_al2b1(cur, 4, o1);
+    write_i32(prev, 4, o0 as i32);
+    write_i32(cur, 4, o1 as i32);
 }
 
 /// One `0x10312f30` copy step, with word indices instead of pointers: moves
@@ -606,12 +595,6 @@ pub fn norm_bsr(x: i32) -> i32 {
         31 - mag.leading_zeros() as i32
     };
     (0x1e - b) as u16 as i32
-}
-
-/// Little-endian 32-bit read of two adjacent `i16` words.
-#[inline]
-pub fn rd32_al2b2(v: &[i16], word: usize) -> i32 {
-    (v[word] as u16 as i32) | ((v[word + 1] as i32) << 16)
 }
 
 /// `0x1030c970` — force a decoded parameter block to a pure signalling tone.
@@ -920,7 +903,7 @@ pub fn detect_tone_frame(
 /// The shift count is formed and tested in a 32-bit register, so it uses
 /// [`shift32_wide`].
 pub fn voiced_dibit(p: &[i16], k: i16) -> u8 {
-    let word = rd32_al2b2(p, 4);
+    let word = read_i32(p, 4);
     let t = ((k as i32).wrapping_add(1) as i16 as i32)
         .wrapping_mul(p[6] as i32)
         .wrapping_mul(4)
@@ -1090,8 +1073,8 @@ pub fn split_voiced_freq_code(
     bits: u32,
     enable: i32,
 ) -> i32 {
-    let map_a = rd32_al2b2(a, 4);
-    let map_b = rd32_al2b2(b, 4);
+    let map_a = read_i32(a, 4);
+    let map_b = read_i32(b, 4);
     let a_unvoiced = (map_a as u32 & 0x5555_5555) != 0;
     let b_unvoiced = (map_b as u32 & 0x5555_5555) != 0;
     let a_voiced = (map_a as u32 & 0xaaaa_aaaa) != 0;
@@ -1211,13 +1194,6 @@ pub fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16) -> i3
 }
 
 // ======================= from aL2b3 =======================
-
-/// Read the 32-bit voicing mask a harmonic record carries at byte `+8`, given
-/// the record viewed as `i16` words.
-#[inline]
-pub fn mask32(rec: &[i16]) -> u32 {
-    (rec[4] as u16 as u32) | ((rec[5] as u16 as u32) << 16)
-}
 
 /// `0x1030ca70` — re-select the tracked harmonic from a type-3 pitch message.
 ///
@@ -1364,8 +1340,8 @@ pub fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]) {
 ///
 /// The original returns `movzx eax,ax`, so only the low 16 bits are meaningful.
 pub fn merge_voiced_amplitude(flags: u32, a: &[i16], b: &[i16]) -> u16 {
-    if mask32(b) & 0x5555_5555 != 0 && flags & 0xaaaa_aaaa == 0 {
-        if mask32(a) & 0x5555_5555 != 0 {
+    if (read_i32(b, 4) as u32) & 0x5555_5555 != 0 && flags & 0xaaaa_aaaa == 0 {
+        if (read_i32(a, 4) as u32) & 0x5555_5555 != 0 {
             let p = (a[6] as i32).wrapping_mul(b[6] as i32).wrapping_mul(2);
             return sqrt_to_exp(p, -8, -4) as u16;
         }
@@ -3429,17 +3405,6 @@ pub fn shl_hi16(x: i32, sh: u16) -> i16 {
     (((x as u32) << (sh as u32 & 0x1f)) as i32 >> 16) as i16
 }
 
-#[inline]
-pub fn get32_al4b1(w: &[i16], i: usize) -> u32 {
-    (w[i] as u16 as u32) | ((w[i + 1] as u16 as u32) << 16)
-}
-
-#[inline]
-pub fn put32_al4b1(w: &mut [i16], i: usize, v: u32) {
-    w[i] = v as u16 as i16;
-    w[i + 1] = (v >> 16) as u16 as i16;
-}
-
 /// `0x10314980` — decide which parameters a frame should be synthesised from
 /// when the payload said "repeat".
 ///
@@ -3475,10 +3440,10 @@ pub fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
 
     if prev[0] == 2 {
         // The voicing mask and level survive the copy.
-        let mask = get32_al4b1(dst, 4);
+        let mask = read_i32(dst, 4) as u32;
         let lvl = dst[7];
         copy_params_l1_batch3(dst, cur);
-        put32_al4b1(dst, 4, mask);
+        write_i32(dst, 4, mask as i32);
         dst[7] = lvl;
         if cur[0] != 2 {
             for w in dst.iter_mut().skip(8).take(0x38) {
@@ -3489,7 +3454,7 @@ pub fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
     }
 
     if cur[0] != 2 {
-        let w0 = merge_voiced_amplitude(get32_al4b1(dst, 4), cur, prev);
+        let w0 = merge_voiced_amplitude(read_i32(dst, 4) as u32, cur, prev);
         dst[6] = w0 as i16;
         dst[2] = harmonic_count(w0 as i16);
         dst[1] = cur[1];
@@ -3508,7 +3473,7 @@ pub fn select_repeat_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
         // `0x5000 << 16` less `0xffff`, so the low half never borrows.
         dst[7] = dst[7].wrapping_sub(0x5000);
     } else {
-        put32_al4b1(dst, 4, get32_al4b1(dst, 4) & 0x5555_5555);
+        write_i32(dst, 4, ((read_i32(dst, 4) as u32) & 0x5555_5555) as i32);
         dst[7] = 0;
     }
 }
@@ -3952,17 +3917,6 @@ pub fn code_log_mag_residual(
     prev[0x42] = gain;
 }
 
-/// Read a little-endian `i32` stored as two state words.
-#[inline]
-pub fn rd32_al4b1(w: &[i16], i: usize) -> i32 {
-    get32_al4b1(w, i) as i32
-}
-
-#[inline]
-pub fn wr32_al4b1(w: &mut [i16], i: usize, v: i32) {
-    put32_al4b1(w, i, v as u32);
-}
-
 /// `0x10318b00` — synthesise one voiced half-frame and cross-fade it into the
 /// output accumulator.
 ///
@@ -4023,8 +3977,8 @@ pub fn synthesise_voiced_subframe(
 ) {
     let mut last_pos = state[0xaa];
     let mut last_exp = state[0xab];
-    let prev_voiced = ((get32_al4b1(prev, 4) & 0x5555_5555) != 0) as i16;
-    let cur_voiced = ((get32_al4b1(cur, 4) & 0x5555_5555) != 0) as i16;
+    let prev_voiced = (((read_i32(prev, 4) as u32) & 0x5555_5555) != 0) as i16;
+    let cur_voiced = (((read_i32(cur, 4) as u32) & 0x5555_5555) != 0) as i16;
 
     let nsig = n as i32;
     let nq = nsig << 16;
@@ -4033,7 +3987,7 @@ pub fn synthesise_voiced_subframe(
     let fade_step =
         div_norm(0x4000_0000, 1, shl_hi16(nq, sh), fade_exp, &mut fade_exp) as u16 as i16;
 
-    let mut pitch = rd32_al4b1(state, 0xa8);
+    let mut pitch = read_i32(state, 0xa8);
     let mut pitch_a = pitch;
     let (mut ra, mut rb, mut f_half, mut f_dbl) = (0i16, 0i16, 0i16, 0i16);
     let refined = refine_pitch(
@@ -4058,7 +4012,7 @@ pub fn synthesise_voiced_subframe(
     // by a fill.
     let mut buf = [0i32; 168];
     for (i, slot) in buf.iter_mut().take(84).enumerate() {
-        *slot = rd32_al4b1(state, 2 * i);
+        *slot = read_i32(state, 2 * i);
     }
 
     if prev_voiced != 0 && ((refined >> 16) as i16) > 0 {
@@ -4123,10 +4077,10 @@ pub fn synthesise_voiced_subframe(
         if f_half == 0 {
             if f_dbl != 0 {
                 cb = (((rb as i32) << 16) >> 0x11) as i16;
-                let half = rd32_al4b1(state, 0xa8) >> 1;
+                let half = read_i32(state, 0xa8) >> 1;
                 ca = (((ra as i32) << 16) >> 0x11) as i16;
-                out_acc = (saved.wrapping_sub(rd32_al4b1(state, 0xa8)) >> 1).wrapping_add(half);
-                wr32_al4b1(state, 0xa8, half);
+                out_acc = (saved.wrapping_sub(read_i32(state, 0xa8)) >> 1).wrapping_add(half);
+                write_i32(state, 0xa8, half);
                 pitch = half;
             }
         } else {
@@ -4184,14 +4138,14 @@ pub fn synthesise_voiced_subframe(
         }
     }
 
-    wr32_al4b1(state, 0xa8, out_acc.wrapping_sub((count as i32) << 16));
+    write_i32(state, 0xa8, out_acc.wrapping_sub((count as i32) << 16));
     mac_ramp(acc, &buf, fade_step, fade_exp, n);
     for i in 0..84usize {
-        wr32_al4b1(state, 2 * i, buf[n as usize + i]);
+        write_i32(state, 2 * i, buf[n as usize + i]);
     }
 
     if prev_voiced == 0 && cur_voiced == 0 {
-        put32_al4b1(state, 0xaa, 0);
+        write_i32(state, 0xaa, 0);
         return;
     }
     let sh3 = norm_shift_al4b1(nq);
@@ -4242,17 +4196,6 @@ pub const S_SHAPE_EXP: usize = 0x3e1;
 
 /// The voicing-tag vector a parameter block points at.
 pub const TAG_WORDS: usize = 0x38;
-
-#[inline]
-pub fn get32_al5b1(w: &[i16], i: usize) -> i32 {
-    (w[i] as u16 as u32 | ((w[i + 1] as u16 as u32) << 16)) as i32
-}
-
-#[inline]
-pub fn put32_al5b1(w: &mut [i16], i: usize, v: i32) {
-    w[i] = v as u16 as i16;
-    w[i + 1] = (v >> 16) as u16 as i16;
-}
 
 /// `0x1030c520` — synthesise one 10 ms half-frame of PCM from a decoded
 /// parameter block.
@@ -4374,7 +4317,7 @@ pub fn dec_synth_subframe(
 
     if params[1] == 0xff {
         if half == 0 {
-            let flags = get32_al5b1(params, 4) as u32;
+            let flags = read_i32(params, 4) as u32;
             state[S_LEVEL] = smooth_level_if_voiced(state[S_LEVEL] as u16, params[6], flags) as i16;
         }
         weight_harmonics_by_freq_sq(params, state[S_LEVEL]);
@@ -4420,12 +4363,12 @@ pub fn dec_synth_subframe(
     // writing `dst[i]`, so a snapshot is equivalent.
     let mut reson = [0i32; 6];
     for (k, r) in reson.iter_mut().enumerate() {
-        *r = get32_al5b1(state, S_RESON + 2 * k);
+        *r = read_i32(state, S_RESON + 2 * k);
     }
     let src = acc;
     resonator3(&mut acc, &src, &mut reson, n);
     for (k, r) in reson.iter().enumerate() {
-        put32_al5b1(state, S_RESON + 2 * k, *r);
+        write_i32(state, S_RESON + 2 * k, *r);
     }
 
     round_block_i32(out, 0xf, &acc, 0x11, n as u16);
@@ -4619,11 +4562,6 @@ pub const C_SUBMODE: usize = 0x12;
 /// Talkspurt frame count, also the peak-suppression frame kind (byte `0x30`).
 pub const C_FRAMES: usize = 0x18;
 
-#[inline]
-pub fn get32_al6b1(w: &[i16], i: usize) -> u32 {
-    w[i] as u16 as u32 | ((w[i + 1] as u16 as u32) << 16)
-}
-
 /// `shl ax, cl`: a **16-bit** left shift whose count is masked to five bits by
 /// the hardware, so any count of 16 or more clears the word (SPEC §4.2).
 #[inline]
@@ -4747,8 +4685,8 @@ pub fn decode_frame_ambe(
         let vidx = read_field_i16(bits, &mut pos, alloc[4]) as i16;
 
         {
-            let mut m_synth = get32_al6b1(synth, P_VOICE);
-            let mut m_cur = get32_al6b1(cur, P_VOICE);
+            let mut m_synth = read_i32(synth, P_VOICE) as u32;
+            let mut m_cur = read_i32(cur, P_VOICE) as u32;
             voicing_from_table(
                 class,
                 &mut m_synth,
@@ -4757,8 +4695,8 @@ pub fn decode_frame_ambe(
                 alloc[4] as u16 as i32,
                 voicing_tbl,
             );
-            put32_al4b1(synth, P_VOICE, m_synth);
-            put32_al4b1(cur, P_VOICE, m_cur);
+            write_i32(synth, P_VOICE, m_synth as i32);
+            write_i32(cur, P_VOICE, m_cur as i32);
         }
 
         // The lag cell is also the joint frequency code; `split_voiced_freq_code`
@@ -4979,27 +4917,27 @@ pub fn decode_frame_imbe(
         idx = (vfield as i32).wrapping_add(0x38);
     }
 
-    let dibits = gather_dibits(get32_al6b1(prev, P_VOICE) as i32) as u16 as u32;
+    let dibits = gather_dibits((read_i32(prev, P_VOICE) as u32) as i32) as u16 as u32;
     let pattern = voicing_pattern(idx as i16, dibits, nb);
 
     {
-        let mut m_synth = get32_al6b1(synth, P_VOICE);
-        let mut m_cur = get32_al6b1(cur, P_VOICE);
+        let mut m_synth = read_i32(synth, P_VOICE) as u32;
+        let mut m_cur = read_i32(cur, P_VOICE) as u32;
         expand_dibits(&mut m_synth, &mut m_cur, pattern);
-        put32_al4b1(synth, P_VOICE, m_synth);
-        put32_al4b1(cur, P_VOICE, m_cur);
+        write_i32(synth, P_VOICE, m_synth as i32);
+        write_i32(cur, P_VOICE, m_cur as i32);
     }
 
-    let synth_mask = get32_al6b1(synth, P_VOICE);
+    let synth_mask = read_i32(synth, P_VOICE) as u32;
     voiced_offset(
         &mut synth[P_OFFS],
         synth_mask,
         prev[P_OFFS],
-        get32_al6b1(prev, P_VOICE),
+        read_i32(prev, P_VOICE) as u32,
         voffs,
     );
     let synth_offs = synth[P_OFFS];
-    let cur_mask = get32_al6b1(cur, P_VOICE);
+    let cur_mask = read_i32(cur, P_VOICE) as u32;
     voiced_offset(&mut cur[P_OFFS], cur_mask, synth_offs, synth_mask, voffs);
 
     code_log_mags_with_voicing(
