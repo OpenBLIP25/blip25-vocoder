@@ -345,33 +345,29 @@ pub fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, stride: i
     if (n as i16) <= 0 {
         return;
     }
-    let (mut pa, mut pb) = (a_off as isize, b_off as isize);
-    let mut ti = 0isize;
-    for _ in 0..n {
-        ti += stride as isize;
-        let c = tables::COS512[ti as usize] as i32;
-        let s = tables::COS512[128 + ti as usize] as i32;
-
-        // Read order is the original's: `b`'s real part is re-read after `a`'s
-        // real part has been written, so an aliased `pa == pb` would see the
-        // new value. The codec never aliases them, but the order is kept.
-        let half = (buf[pa as usize] as i32).wrapping_shl(16) >> 1;
-        let rot = c
-            .wrapping_mul(buf[pb as usize] as i32)
-            .wrapping_sub(s.wrapping_mul(buf[(pb + 1) as usize] as i32));
-        buf[pa as usize] = ((half.wrapping_add(rot) as u32) >> 16) as i16;
-        let br = buf[pb as usize] as i32;
-        buf[pb as usize] = ((half.wrapping_sub(rot) as u32) >> 16) as i16;
-
-        let rot2 = s
-            .wrapping_mul(br)
-            .wrapping_add(c.wrapping_mul(buf[(pb + 1) as usize] as i32));
-        let half2 = (buf[(pa + 1) as usize] as i32).wrapping_shl(16) >> 1;
-        buf[(pa + 1) as usize] = ((half2.wrapping_add(rot2) as u32) >> 16) as i16;
-        buf[(pb + 1) as usize] = ((rot2.wrapping_sub(half2) as u32) >> 16) as i16;
-
-        pa += 2;
-        pb -= 2;
+    let n = n as usize;
+    let stride = stride as usize;
+    // The forward run `[a_off, a_off + 2n)` and the backward run ending at
+    // `b_off + 2` never meet, so the buffer splits cleanly between them.
+    let (front, back) = buf.split_at_mut(b_off + 2 - 2 * n);
+    let cos = tables::COS512[stride..].iter().step_by(stride);
+    let sin = tables::COS512[128 + stride..].iter().step_by(stride);
+    for (((a, b), &c), &s) in front[a_off..a_off + 2 * n]
+        .chunks_exact_mut(2)
+        .zip(back[..2 * n].rchunks_exact_mut(2))
+        .zip(cos)
+        .zip(sin)
+    {
+        let (c, s) = (c as i32, s as i32);
+        let (b_re, b_im) = (b[0] as i32, b[1] as i32);
+        let half_re = (a[0] as i32) << 15;
+        let half_im = (a[1] as i32) << 15;
+        let rot_re = c.wrapping_mul(b_re).wrapping_sub(s.wrapping_mul(b_im));
+        let rot_im = s.wrapping_mul(b_re).wrapping_add(c.wrapping_mul(b_im));
+        a[0] = (half_re.wrapping_add(rot_re) >> 16) as i16;
+        b[0] = (half_re.wrapping_sub(rot_re) >> 16) as i16;
+        a[1] = (half_im.wrapping_add(rot_im) >> 16) as i16;
+        b[1] = (rot_im.wrapping_sub(half_im) >> 16) as i16;
     }
 }
 
@@ -617,33 +613,85 @@ pub fn vsub_sat(a: &mut [i16], b: &[i16], n: u16) {
 
 /// `0x10310150` — normalisation shift count of a 64-bit value `{hi:lo}`.
 ///
-/// Returns how far the (magnitude of the) 64-bit number must be shifted to
-/// normalise it, biased by -9, scanning down from bit 39. `{0:0}` returns 0.
+/// Returns how far the 64-bit number must be shifted to normalise it: the
+/// leading-zero count of its magnitude (one's complement for a negative
+/// value), biased so that a value with bit 30 on top returns 0. Only the low
+/// 40 bits are examined — the original scans a mask down from bit 39 — so
+/// anything larger reports as if those bits were clear, and a value with none
+/// of the low 40 set returns 31. `{0:0}` returns 0.
 pub fn norm64(lo: u32, hi: u32) -> i32 {
-    if lo == 0 && hi == 0 {
+    let value = (((hi as u64) << 32) | lo as u64) as i64;
+    if value == 0 {
         return 0;
     }
-    let mut p1 = lo;
-    let mut p2 = hi;
-    if (p2 as i32) < 1 && (p2 as i32) < 0 {
-        p1 = !p1;
-        p2 = !p2;
+    let magnitude = if value < 0 { !value } else { value };
+    let low40 = magnitude as u64 & 0xff_ffff_ffff;
+    if low40 == 0 {
+        31
+    } else {
+        low40.leading_zeros() as i32 - 33
     }
-    let mut u2: u32 = 0;
-    let mut u1: u32 = 0x80;
-    let mut i: i32 = 0;
-    loop {
-        if (u2 & p1) != 0 || (u1 & p2) != 0 {
-            break;
+}
+
+#[cfg(test)]
+mod norm64_tests {
+    use super::norm64;
+
+    /// The original's bit-serial scan, transcribed literally.
+    fn norm64_bitserial(lo: u32, hi: u32) -> i32 {
+        if lo == 0 && hi == 0 {
+            return 0;
         }
-        u2 = (u2 >> 1) | (u1 << 0x1f);
-        i += 1;
-        u1 = ((u1 as i32) >> 1) as u32;
-        if !((i as i16) < 0x28) {
-            break;
+        let mut p1 = lo;
+        let mut p2 = hi;
+        if (p2 as i32) < 1 && (p2 as i32) < 0 {
+            p1 = !p1;
+            p2 = !p2;
+        }
+        let mut u2: u32 = 0;
+        let mut u1: u32 = 0x80;
+        let mut i: i32 = 0;
+        loop {
+            if (u2 & p1) != 0 || (u1 & p2) != 0 {
+                break;
+            }
+            u2 = (u2 >> 1) | (u1 << 0x1f);
+            i += 1;
+            u1 = ((u1 as i32) >> 1) as u32;
+            if !((i as i16) < 0x28) {
+                break;
+            }
+        }
+        i - 9
+    }
+
+    #[test]
+    fn closed_form_matches_the_original_scan() {
+        let check = |v: u64| {
+            let (lo, hi) = (v as u32, (v >> 32) as u32);
+            assert_eq!(norm64(lo, hi), norm64_bitserial(lo, hi), "{v:#x}");
+        };
+        // Every power of two and its neighbours, plain, complemented and negated.
+        for bit in 0..64 {
+            for delta in 0..4u64 {
+                let v = (1u64 << bit).wrapping_add(delta);
+                check(v);
+                check(!v);
+                check(v.wrapping_sub(1));
+                check(v.wrapping_neg());
+            }
+        }
+        // Then a xorshift sweep at every magnitude and both signs.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..4_000_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(x);
+            check(x >> (x & 63));
+            check(((x as i64) >> (x & 63)) as u64);
         }
     }
-    i - 9
 }
 
 /// `0x1030b3d0` — shift `x` to a Q15-ish scale (by `sh - 15`) and round to a
@@ -706,26 +754,25 @@ pub fn butterfly_a(p1: &mut [i16], p2: &mut [i16], p2_start: usize, n: u16) {
 /// between the variants. The subtraction is done before the `>> 1`, so the two
 /// orders are not interchangeable and the flag cannot be folded into a negate.
 fn butterfly(p1: &mut [i16], p2: &mut [i16], p2_start: usize, n: u16, flip: bool) {
-    if (n as i16) > 0 {
-        let mut i1 = 0usize;
-        let mut i2 = p2_start;
-        for _ in 0..n {
-            let s1 = p2[i2] as i32;
-            let s2 = p2[i2 + 1] as i32;
-            let s3 = p1[i1] as i32;
-            let s4 = p1[i1 + 1] as i32;
-            let (d1, d2) = if flip {
-                (s2 - s4, s3 - s1)
-            } else {
-                (s4 - s2, s1 - s3)
-            };
-            p1[i1] = ((s1 + s3) >> 1) as i16;
-            p1[i1 + 1] = (d1 >> 1) as i16;
-            p2[i2] = ((s4 + s2) >> 1) as i16;
-            p2[i2 + 1] = (d2 >> 1) as i16;
-            i2 = i2.wrapping_sub(2);
-            i1 += 2;
-        }
+    if (n as i16) <= 0 {
+        return;
+    }
+    let n = n as usize;
+    let backward = &mut p2[p2_start + 2 - 2 * n..p2_start + 2];
+    for (a, b) in p1[..2 * n]
+        .chunks_exact_mut(2)
+        .zip(backward.rchunks_exact_mut(2))
+    {
+        let (s1, s2, s3, s4) = (b[0] as i32, b[1] as i32, a[0] as i32, a[1] as i32);
+        let (d1, d2) = if flip {
+            (s2 - s4, s3 - s1)
+        } else {
+            (s4 - s2, s1 - s3)
+        };
+        a[0] = ((s1 + s3) >> 1) as i16;
+        a[1] = (d1 >> 1) as i16;
+        b[0] = ((s4 + s2) >> 1) as i16;
+        b[1] = (d2 >> 1) as i16;
     }
 }
 
@@ -1490,68 +1537,6 @@ pub fn add_norm(a: i16, a_exp: i16, b: i16, b_exp: i16, out_exp: &mut i16) -> i1
     addsub_norm(a, a_exp, b, b_exp, out_exp, false)
 }
 
-/// `0x1031a710` — one radix-2 butterfly stage over interleaved pairs.
-///
-/// Processes four points per iteration (`ceil(n/2)` iterations), combining the
-/// running spectrum in `sum` with the rotated pair in `dif`:
-///
-/// ```text
-/// t          = c*dif[k] - s*dif[k+1]     (complex rotate, Q15)
-/// sum'[k]    = sum[k]/2 + t
-/// dif'[k]    = sum[k]/2 - t
-/// ```
-///
-/// with the imaginary half computed the same way from `c*dif[k+1] + s*dif[k]`.
-/// The `>> 1` on the incoming term is the per-stage scaling that keeps the
-/// transform from overflowing. `stride` steps the twiddle table, so it encodes
-/// which stage of the FFT this is; each iteration consumes two twiddles.
-/// Twiddles come from [`TWIDDLE`] — cosines at `j`, sines at `128 + j`.
-///
-/// Callers must keep `128 + (2*ceil(n/2) - 1) * stride` inside the table.
-pub fn fft_butterfly_stage(sum: &mut [i16], dif: &mut [i16], stride: i16, n: i16) {
-    radix2_stage(sum, dif, stride, n, true);
-}
-
-/// The body shared by [`fft_butterfly_stage`] and [`fft_stage`].
-///
-/// The two stages are the same butterfly and differ only in which 16 bits of
-/// the 32-bit result they keep: `scaled` keeps bits 16..31, the plain stage
-/// bits 15..30 (the `wrapping_mul(2)`). One body serves both.
-fn radix2_stage(xe: &mut [i16], xo: &mut [i16], stride: i16, n: i16, scaled: bool) {
-    if n <= 0 {
-        return;
-    }
-    let iters = ((((n as u16).wrapping_sub(1)) >> 1).wrapping_add(1)) as usize;
-    let st = stride as i32;
-    let mut j: i32 = 0;
-    // `(x * 2) >> 16` truncated to `i16` is exactly `x >> 15` truncated to
-    // `i16`, so the two scalings collapse to one variable shift.
-    let sh = if scaled { 16u32 } else { 15 };
-
-    let mut b = 0usize;
-    for _ in 0..iters {
-        for _ in 0..2 {
-            let c = TWIDDLE[j as usize] as i32;
-            let s = TWIDDLE[(j + 128) as usize] as i32;
-
-            let yr = xo[b] as i32;
-            let yi = xo[b + 1] as i32;
-            let t = c.wrapping_mul(yr).wrapping_sub(s.wrapping_mul(yi));
-            let h = ((xe[b] as i32).wrapping_mul(0x10000)) >> 1;
-            xe[b] = (h.wrapping_add(t) >> sh) as i16;
-            xo[b] = (h.wrapping_sub(t) >> sh) as i16;
-
-            let u = c.wrapping_mul(yi).wrapping_add(s.wrapping_mul(yr));
-            let h2 = ((xe[b + 1] as i32).wrapping_mul(0x10000)) >> 1;
-            xe[b + 1] = (h2.wrapping_add(u) >> sh) as i16;
-            xo[b + 1] = (h2.wrapping_sub(u) >> sh) as i16;
-
-            j += st;
-            b += 2;
-        }
-    }
-}
-
 pub fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
     if n <= 0 {
         return;
@@ -1745,13 +1730,11 @@ pub fn log2_q(x: i16, exp: i16) -> i32 {
 pub fn cplx_block_exp(x: &[i16], n: i16) -> i32 {
     let mut max = 0x0100_0000i32;
     if n > 0 {
-        for i in 0..n as usize {
-            let re = x[2 * i] as i32;
-            let im = x[2 * i + 1] as i32;
+        for p in x[..2 * n as usize].chunks_exact(2) {
+            let re = p[0] as i32;
+            let im = p[1] as i32;
             let v = re.wrapping_mul(re).wrapping_add(im.wrapping_mul(im));
-            if max < v {
-                max = v;
-            }
+            max = max.max(v);
         }
     }
     if max == 0 {
@@ -2083,35 +2066,17 @@ pub fn bfly_pairs(x: &mut [i16], n: i16, mode: i16) {
         0 => 0,
         _ => 1,
     };
-    let mut b = 0usize;
-    for _ in 0..cnt {
+    for q in x[..4 * cnt as usize].chunks_exact_mut(4) {
         // `mode == 0` is the same expression with `sh == 0`: the sum of two
         // `i16` cannot leave the low 17 bits, so `((a + b) >> 0) as i16` is
         // exactly `a.wrapping_add(b)`. One arm covers all three modes.
-        let (a0, a2) = (x[b] as i32, x[b + 2] as i32);
-        x[b] = ((a0 + a2) >> sh) as i16;
-        x[b + 2] = ((a0 - a2) >> sh) as i16;
-        let (a1, a3) = (x[b + 1] as i32, x[b + 3] as i32);
-        x[b + 1] = ((a1 + a3) >> sh) as i16;
-        x[b + 3] = ((a1 - a3) >> sh) as i16;
-        b += 4;
+        let (a0, a2) = (q[0] as i32, q[2] as i32);
+        q[0] = ((a0 + a2) >> sh) as i16;
+        q[2] = ((a0 - a2) >> sh) as i16;
+        let (a1, a3) = (q[1] as i32, q[3] as i32);
+        q[1] = ((a1 + a3) >> sh) as i16;
+        q[3] = ((a1 - a3) >> sh) as i16;
     }
-}
-
-/// `0x1031a580` — one decimation FFT stage over an even/odd pair of halves.
-///
-/// `xe` and `xo` are the two halves (interleaved re/im). Each butterfly halves
-/// its input (`<< 16 >> 1`, i.e. a Q31 value at half scale), forms
-/// `t = c*Yr - s*Yi` and `s*Yr + c*Yi`, and writes sum into `xe` and
-/// difference into `xo`, keeping the high 16 bits of twice the result — so the
-/// stage has unity gain with one bit of headroom per pass. `stride` is the
-/// twiddle step in table entries and advances once per butterfly;
-/// `ceil(n/2)` iterations handle two butterflies each.
-///
-/// The two halves must not overlap. The twiddle index is not wrapped, matching
-/// the original's raw pointer walk.
-pub fn fft_stage(xe: &mut [i16], xo: &mut [i16], stride: i16, n: i16) {
-    radix2_stage(xe, xo, stride, n, false);
 }
 
 /// `0x1030c700` — renormalise the harmonic magnitude vector held in the
@@ -3410,9 +3375,9 @@ pub fn pitch_advance(
 ///
 /// `buf` holds `2^log2n` interleaved `(re, im)` pairs. Before every other pass
 /// the block exponent is re-measured with [`cplx_block_exp`]; a block that
-/// still has headroom (`exp > 1`) runs the unscaled stage [`fft_stage`],
-/// otherwise the halving stage [`fft_butterfly_stage`] runs and the block
-/// exponent is credited. The credit is accumulated as the 16-bit pattern
+/// still has headroom (`exp > 1`) runs the plain pass,
+/// otherwise the halving pass runs and the block exponent is credited (see
+/// [`radix2_pass`]). The credit is accumulated as the 16-bit pattern
 /// `0xffff` per scaled pass — reproduced literally, because it is added into a
 /// 32-bit accumulator without sign extension — and subtracted from `exp_in` to
 /// give the returned block exponent.
@@ -3436,41 +3401,133 @@ pub fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
     bfly_pairs(buf, size, acc as i16);
     acc &= 0xffff;
 
-    let mut quarter = size >> 2;
-    let mut span = 2i32;
-    let mut pass = 1i16;
-    let mut stride = 0x80i16;
-    if log2n > 1 {
-        loop {
-            be = be.wrapping_sub(2);
-            if (pass & 1) == 0 {
-                be = cplx_block_exp(buf, size) as i16;
-            }
-            let scaled = be <= 1;
-            let half = (span as i16) as i32;
-            if quarter > 0 {
-                let mut off = 0usize;
-                for _ in 0..quarter as u16 {
-                    let (lo, hi) = buf[off..].split_at_mut((half * 2) as usize);
-                    if scaled {
-                        fft_butterfly_stage(lo, hi, stride, span as i16);
-                    } else {
-                        fft_stage(lo, hi, stride, span as i16);
-                    }
-                    off += (half * 4) as usize;
-                }
-            }
-            span = span.wrapping_mul(2);
-            pass = pass.wrapping_add(1);
-            acc = acc.wrapping_add(if scaled { 0xffff } else { 0 });
-            stride >>= 1;
-            quarter >>= 1;
-            if pass >= log2n {
-                break;
-            }
+    // `bit_reverse` only has tables for the documented sizes; beyond them the
+    // transform was never defined.
+    debug_assert!((2..=7).contains(&log2n), "fft: log2n {log2n} out of range");
+    let data = &mut buf[..2 * size as usize];
+    for pass in 1..log2n {
+        be = be.wrapping_sub(2);
+        if (pass & 1) == 0 {
+            be = cplx_block_exp(data, size) as i16;
+        }
+        let span = 1usize << pass;
+        if be <= 1 {
+            radix2_pass::<16>(data, span);
+            acc = acc.wrapping_add(0xffff);
+        } else {
+            radix2_pass::<15>(data, span);
         }
     }
     exp_in.wrapping_sub(acc as i32)
+}
+
+/// Twiddles regrouped per FFT pass so [`radix2_pass`] reads them
+/// contiguously: the pass of span `S` (2, 4, .. 64) owns `[S-2 .. 2S-2)`, entry
+/// `k` being `TWIDDLE[k * 256/S]` (cos) and `TWIDDLE[128 + k * 256/S]` (sin).
+const fn stage_twiddles(sin: bool) -> [i16; 126] {
+    let mut t = [0i16; 126];
+    let mut span = 2usize;
+    while span <= 64 {
+        let stride = 256 / span;
+        let mut k = 0;
+        while k < span {
+            t[span - 2 + k] = TWIDDLE[k * stride + if sin { 128 } else { 0 }];
+            k += 1;
+        }
+        span *= 2;
+    }
+    t
+}
+static STAGE_COS: [i16; 126] = stage_twiddles(false);
+static STAGE_SIN: [i16; 126] = stage_twiddles(true);
+
+/// Lane-expanded twiddles for the two shortest passes (span 2 and 4), where a
+/// group is too short for the butterfly loop to vectorise. Lane `l` of a group
+/// is word `l` of its even half; `.0[l]` multiplies the odd half's word `l`
+/// and `.1[l]` its partner `l ^ 1`: `(c, -s)` on real lanes, `(c, s)` on
+/// imaginary ones.
+const fn lane_twiddles<const L: usize>() -> ([i32; L], [i32; L]) {
+    let span = L / 2;
+    let (mut a, mut b) = ([0i32; L], [0i32; L]);
+    let mut l = 0;
+    while l < L {
+        let c = STAGE_COS[span - 2 + l / 2] as i32;
+        let s = STAGE_SIN[span - 2 + l / 2] as i32;
+        a[l] = c;
+        b[l] = if l & 1 == 0 { -s } else { s };
+        l += 1;
+    }
+    (a, b)
+}
+static LANES2: ([i32; 4], [i32; 4]) = lane_twiddles::<4>();
+static LANES4: ([i32; 8], [i32; 8]) = lane_twiddles::<8>();
+
+/// One twiddled FFT pass over the whole buffer (`0x1031a710` scaled,
+/// `0x1031a580` plain).
+///
+/// The buffer is walked in groups of `2 * span` complex points; each group's
+/// even half `e` is combined with its rotated odd half `o`:
+///
+/// ```text
+/// t  = c*o.re - s*o.im        u  = c*o.im + s*o.re      (Q15 rotate)
+/// e' = e/2 + (t, u)           o' = e/2 - (t, u)
+/// ```
+///
+/// The two stages of the original are the same butterfly and differ only in
+/// which 16 bits of the 32-bit result they keep: `SH = 16` is the scaled stage
+/// (bits 16..31, halving the block), `SH = 15` the plain one (bits 15..30).
+#[inline(always)]
+fn radix2_pass<const SH: u32>(data: &mut [i16], span: usize) {
+    match span {
+        2 => radix2_lanes::<SH, 4>(data, &LANES2.0, &LANES2.1),
+        4 => radix2_lanes::<SH, 8>(data, &LANES4.0, &LANES4.1),
+        _ => {
+            let cos = &STAGE_COS[span - 2..2 * span - 2];
+            let sin = &STAGE_SIN[span - 2..2 * span - 2];
+            for group in data.chunks_exact_mut(4 * span) {
+                let (even, odd) = group.split_at_mut(2 * span);
+                for (((e, o), &c), &s) in even
+                    .chunks_exact_mut(2)
+                    .zip(odd.chunks_exact_mut(2))
+                    .zip(cos)
+                    .zip(sin)
+                {
+                    let (c, s) = (c as i32, s as i32);
+                    let (re, im) = (o[0] as i32, o[1] as i32);
+                    let t = c.wrapping_mul(re).wrapping_sub(s.wrapping_mul(im));
+                    let u = c.wrapping_mul(im).wrapping_add(s.wrapping_mul(re));
+                    let half_re = (e[0] as i32) << 15;
+                    let half_im = (e[1] as i32) << 15;
+                    e[0] = (half_re.wrapping_add(t) >> SH) as i16;
+                    o[0] = (half_re.wrapping_sub(t) >> SH) as i16;
+                    e[1] = (half_im.wrapping_add(u) >> SH) as i16;
+                    o[1] = (half_im.wrapping_sub(u) >> SH) as i16;
+                }
+            }
+        }
+    }
+}
+
+/// [`radix2_pass`] for the two shortest spans, where a group is too short for
+/// the pairwise loop to vectorise. The same butterflies are written lane-wise
+/// over fixed-size groups of `L` words per half, with `c*re - s*im` formed as
+/// `c*re + (-s)*im` — identical modulo 2^32.
+#[inline(always)]
+fn radix2_lanes<const SH: u32, const L: usize>(data: &mut [i16], cc: &[i32; L], ss: &[i32; L]) {
+    for group in data.chunks_exact_mut(2 * L) {
+        let (even, odd) = group.split_at_mut(L);
+        let mut rotated = [0i32; L];
+        for l in 0..L {
+            rotated[l] = cc[l]
+                .wrapping_mul(odd[l] as i32)
+                .wrapping_add(ss[l].wrapping_mul(odd[l ^ 1] as i32));
+        }
+        for l in 0..L {
+            let half = (even[l] as i32) << 15;
+            even[l] = (half.wrapping_add(rotated[l]) >> SH) as i16;
+            odd[l] = (half.wrapping_sub(rotated[l]) >> SH) as i16;
+        }
+    }
 }
 
 // ======================= from l1_batch4 =======================

@@ -3096,72 +3096,38 @@ pub fn subband_filterbank(
     );
 
     // --- stage 2: DCT-IV --------------------------------------------------
+    // The codec only ever runs this at 40 bins. At that size the original's
+    // phase walk through the cosine table depends on nothing but the bin
+    // number, so its indices are tabulated (`FB40_ASC` / `FB40_DESC`) and each
+    // bin is two 20-tap dot products: one over the ascending input, one over
+    // the descending.
+    assert_eq!(ns, 0x28, "subband_filterbank: only the 40-bin size exists");
     let mut bin_exp = [0i16; 64];
-    let mut nbins = 0usize;
-    if ns > 0 {
-        // Two alternating phase registers, exactly as the original's unrolled
-        // group of four: the *next* bin's start phase is computed before the
-        // current bin's inner loop runs.
-        let mut inc: i16 = 0x29;
-        let mut k: i16 = 0;
-        let mut cur: i16 = 0x14;
-        'outer: loop {
-            for pos in 0..4i16 {
-                let next = {
-                    let t = cur.wrapping_add(0x29);
-                    if t > 0x9f {
-                        cur.wrapping_sub(0x77)
-                    } else {
-                        t
-                    }
-                };
-                let step = inc.wrapping_add(2 * pos);
-                let mut a = cur;
-                let mut acc: i64 = 0;
-                if (halfn as i16) > 0 {
-                    for j in 0..halfn as usize {
-                        let a2 = {
-                            let t = a.wrapping_add(0x78);
-                            if t > 0x9f {
-                                a.wrapping_sub(0x28)
-                            } else {
-                                t
-                            }
-                        };
-                        let nxt = {
-                            let t = a2.wrapping_add(step);
-                            if t > 0x9f {
-                                t.wrapping_sub(0xa0)
-                            } else {
-                                t
-                            }
-                        };
-                        let asc = (x[j] as i64) * (tbl[a as usize] as i64) * 2;
-                        let desc = (x[ns as usize - 1 - j] as i64) * (tbl[a2 as usize] as i64) * 2;
-                        acc = acc.wrapping_add(match pos {
-                            0 => asc - desc,
-                            1 => asc + desc,
-                            2 => desc - asc,
-                            _ => -(asc + desc),
-                        });
-                        a = nxt;
-                    }
-                }
-                let (mant, s) = norm_shift_mant(acc);
-                out[nbins] = high16_bL3b2((mant as i32).wrapping_mul(recip as i32).wrapping_mul(2));
-                bin_exp[nbins] = s.wrapping_neg();
-                nbins += 1;
-                cur = next;
-                if ns <= k.wrapping_add(pos).wrapping_add(1) {
-                    break 'outer;
-                }
-            }
-            inc = inc.wrapping_add(8);
-            k = k.wrapping_add(4);
-            if k >= ns {
-                break;
-            }
+    let mut ascending = [0i32; 20];
+    let mut descending = [0i32; 20];
+    for j in 0..20 {
+        ascending[j] = x[j] as i32;
+        descending[j] = x[39 - j] as i32;
+    }
+    for bin in 0..40 {
+        // An `i16 * i16` product fits `i32` and twenty of them fit `i64`, so
+        // the sums are exact; the doubling and the per-bin sign pattern are
+        // applied once at the end.
+        let mut asc = 0i64;
+        let mut desc = 0i64;
+        for j in 0..20 {
+            asc += (ascending[j] * tbl[FB40_ASC[bin][j] as usize] as i32) as i64;
+            desc += (descending[j] * tbl[FB40_DESC[bin][j] as usize] as i32) as i64;
         }
+        let acc = 2 * match bin & 3 {
+            0 => asc - desc,
+            1 => asc + desc,
+            2 => desc - asc,
+            _ => -(asc + desc),
+        };
+        let (mant, s) = norm_shift_mant(acc);
+        out[bin] = high16_bL3b2((mant as i32).wrapping_mul(recip as i32).wrapping_mul(2));
+        bin_exp[bin] = s.wrapping_neg();
     }
 
     // --- stage 3: bring every bin to the largest live exponent ------------
@@ -3186,6 +3152,54 @@ pub fn subband_filterbank(
     }
     -0x20
 }
+
+/// Cosine-table indices for [`subband_filterbank`]'s DCT-IV at 40 bins:
+/// `[bin][tap]`, for the ascending-input taps (`desc == false`) or the
+/// descending ones.
+///
+/// The original walks two alternating phase registers modulo 160 as it goes;
+/// this runs that same recurrence at compile time, so the table is the
+/// original's index sequence rather than a formula for it.
+const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
+    let mut t = [[0u8; 20]; 40];
+    let mut inc: i16 = 0x29;
+    let mut k: i16 = 0;
+    let mut cur: i16 = 0x14;
+    let mut bin = 0usize;
+    while k < 0x28 {
+        let mut pos = 0i16;
+        while pos < 4 {
+            let next = if cur + 0x29 > 0x9f {
+                cur - 0x77
+            } else {
+                cur + 0x29
+            };
+            let step = inc + 2 * pos;
+            let mut a = cur;
+            let mut j = 0usize;
+            while j < 20 {
+                let a2 = if a + 0x78 > 0x9f { a - 0x28 } else { a + 0x78 };
+                let nxt = if a2 + step > 0x9f {
+                    a2 + step - 0xa0
+                } else {
+                    a2 + step
+                };
+                assert!(a >= 0 && a < 0xa0 && a2 >= 0 && a2 < 0xa0);
+                t[bin][j] = if desc { a2 as u8 } else { a as u8 };
+                a = nxt;
+                j += 1;
+            }
+            bin += 1;
+            cur = next;
+            pos += 1;
+        }
+        inc += 8;
+        k += 4;
+    }
+    t
+}
+static FB40_ASC: [[u8; 20]; 40] = fb40_indices(false);
+static FB40_DESC: [[u8; 20]; 40] = fb40_indices(true);
 
 // ---------------------------------------------------------------------------
 // 0x1031af90 — sub-band analysis for one frame's worth of new audio
@@ -4716,12 +4730,7 @@ fn norm30(x: i32) -> u16 {
         return 0;
     }
     let m = if x < 0 { !(x as u32) } else { x as u32 };
-    let mut i = 31i32;
-    if m != 0 {
-        while (m >> i) == 0 {
-            i -= 1;
-        }
-    }
+    let i = 31 - (m.leading_zeros() & 31) as i32;
     (0x1e - i) as u16
 }
 
@@ -7753,33 +7762,54 @@ pub fn dft32_real(buf: &mut [i16]) {
     buf[0] = (sum >> 3) as i16;
     buf[1] = 0;
 
-    for m in 1i16..0x10 {
-        let mut acc_c: i64 = ((t[0] as i32).wrapping_shl(16)) as i64;
+    // The twiddle walk `ti = m·(j+1) mod 32` depends only on the bin, so it is
+    // unrolled at compile time into per-bin coefficient rows; the arithmetic
+    // (32-bit wrapping product, doubled, widened, summed) is unchanged.
+    let mut te = [0i32; 16];
+    let mut to = [0i32; 16];
+    for j in 0..16 {
+        te[j] = t[1 + j] as i32;
+    }
+    for j in 0..15 {
+        to[j] = t[17 + j] as i32;
+    }
+    let dc = ((t[0] as i32).wrapping_shl(16)) as i64;
+    for (m, (cr, sr)) in DFT32_COS.iter().zip(DFT32_SIN.iter()).enumerate() {
+        let mut acc_c: i64 = dc;
         let mut acc_s: i64 = 0;
-        let mut ti = m;
-        for j in 0..15usize {
-            let k = (ti as usize & 0x1f) * 2;
-            acc_c = acc_c.wrapping_add(
-                (tables_batch1::DFT32_TW[k] as i32)
-                    .wrapping_mul(t[1 + j] as i32)
-                    .wrapping_mul(2) as i64,
-            );
-            acc_s = acc_s.wrapping_add(
-                (tables_batch1::DFT32_TW[k + 1] as i32)
-                    .wrapping_mul(t[17 + j] as i32)
-                    .wrapping_mul(2) as i64,
-            );
-            ti = ti.wrapping_add(m) & 0x1f;
+        for j in 0..16 {
+            acc_c += (cr[j] as i32).wrapping_mul(te[j]).wrapping_mul(2) as i64;
+            acc_s += (sr[j] as i32).wrapping_mul(to[j]).wrapping_mul(2) as i64;
         }
-        acc_c = acc_c.wrapping_add(
-            (tables_batch1::DFT32_TW[(ti as usize & 0x1f) * 2] as i32)
-                .wrapping_mul(t[16] as i32)
-                .wrapping_mul(2) as i64,
-        );
-        buf[2 * m as usize] = (acc_c >> 0x13) as i16;
-        buf[2 * m as usize + 1] = (acc_s >> 0x13) as i16;
+        buf[2 * (m + 1)] = (acc_c >> 0x13) as i16;
+        buf[2 * (m + 1) + 1] = (acc_s >> 0x13) as i16;
     }
 }
+
+/// [`dft32_real`]'s coefficient rows: `[m-1][j]` is the twiddle the original
+/// reaches at step `j` of bin `m`, i.e. entry `m·(j+1) mod 32` of the
+/// interleaved `(cos, sin)` table. The cosine row has 16 taps (15 folded pairs
+/// and the centre sample); the sine row has 15 and a zero pad.
+const fn dft32_rows(sin: bool) -> [[i16; 16]; 15] {
+    let mut r = [[0i16; 16]; 15];
+    let mut m = 1usize;
+    while m < 16 {
+        let mut j = 0usize;
+        while j < 16 {
+            let k = ((m * (j + 1)) & 0x1f) * 2;
+            if !sin {
+                r[m - 1][j] = tables_batch1::DFT32_TW[k];
+            } else if j < 15 {
+                r[m - 1][j] = tables_batch1::DFT32_TW[k + 1];
+            }
+            j += 1;
+        }
+        m += 1;
+    }
+    r
+}
+static DFT32_COS: [[i16; 16]; 15] = dft32_rows(false);
+static DFT32_SIN: [[i16; 16]; 15] = dft32_rows(true);
 
 /// `0x10315b00` — decide whether a weighted spectrum is concentrated enough.
 ///
@@ -8544,12 +8574,8 @@ pub fn log2_transform(param_1: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
     } else {
         param_1
     };
-    let mut i1: i32 = 0x1f;
-    if uv != 0 {
-        while uv >> i1 == 0 {
-            i1 -= 1;
-        }
-    }
+    // Top set bit of `uv`; the original's guarded scan leaves 31 for zero.
+    let i1: i32 = 31 - (uv.leading_zeros() & 31) as i32;
     let iv3 = ((param_1 << ((0x1e - i1) as u32 & 0x1f)) >> 0x10) as i16 as i32;
 
     let m1 = (iv3.wrapping_mul(-0x1f1a) as u32).wrapping_add(0x8000) & 0xffff_0000;
@@ -8565,12 +8591,7 @@ pub fn log2_transform(param_1: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
         0
     } else {
         let u = if (uv2 as i32) < 0 { !uv2 } else { uv2 };
-        let mut i3: i32 = 0x1f;
-        if u != 0 {
-            while u >> i3 == 0 {
-                i3 -= 1;
-            }
-        }
+        let i3: i32 = 31 - (u.leading_zeros() & 31) as i32;
         (0x1eu32.wrapping_sub(i3 as u32)) & 0xffff
     };
     uv2 = uv2.wrapping_shl(uv4_norm & 0x1f);
@@ -11584,12 +11605,7 @@ fn shift_i32_l1_batch4(v: i32, sh: i16) -> i32 {
 /// Call sites that guard `x == 0` themselves are written to match.
 fn norm_shift(x: u32) -> i32 {
     let mag = if (x as i32) < 0 { !x } else { x };
-    let mut i = 31i32;
-    if mag != 0 {
-        while mag >> i == 0 {
-            i -= 1;
-        }
-    }
+    let i = 31 - (mag.leading_zeros() & 31) as i32;
     0x1e - i
 }
 
