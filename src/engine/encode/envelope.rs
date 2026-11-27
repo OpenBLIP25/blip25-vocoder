@@ -8,7 +8,7 @@ use crate::engine::fixed::{
     acc64, high16, norm64, norm64_align, norm_bsr, norm_bsr_or_zero, read_i32, shift32,
     shift64_masked, shift64_signed, up16,
 };
-use crate::engine::math::{atan2_bfp, log2_at_q, log2_vector};
+use crate::engine::math::{atan2_bfp, fourth_root_vector, log2_at_q};
 use crate::engine::vector::{
     align_block_exp, copy16, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
 };
@@ -43,7 +43,7 @@ use crate::engine::vector::{
 ///    log-magnitude pairs.
 /// 2. [`minimum_phase_phasor`] converts that log spectrum into unit phasors
 ///    carrying the minimum-phase phase — the cepstral construction.
-/// 3. [`log2_vector`] separately produces the per-bin base-2 logs of the
+/// 3. [`fourth_root_vector`] separately produces the per-bin base-2 logs of the
 ///    power spectrum on one block exponent, and [`window_complex_block`]
 ///    scales the phasors by them. That product is the reference.
 /// 4. The same log vector is then inverted by [`reciprocal_vec`], at a shift
@@ -114,7 +114,7 @@ pub(crate) fn spectral_envelope_frame(
 
     let e = log_spectrum_pairs(&mut phas, power, power_exp, 0x81);
     let e = minimum_phase_phasor(&mut phas, e as u16 as i32, 8, 0x100, cos_tbl);
-    let wexp = log2_vector(&mut win, power, power_exp as i16, 0x81);
+    let wexp = fourth_root_vector(&mut win, power, power_exp as i16, 0x81);
     let src = snap(&mut sbuf, &phas);
     let ref_exp = window_complex_block(&mut phas, src, e as u16 as i32, &win, wexp as i32, 0x81);
 

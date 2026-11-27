@@ -5,7 +5,7 @@ use crate::engine::bfp::sqrt_norm;
 use crate::engine::fft::{inverse_real_fft, rfft_forward};
 use crate::engine::fixed::{high16, rand_step, shift32, shl_sat};
 use crate::engine::vector::{
-    copy16, fill16, fill_at, peak_exp_unflagged, resample_linear, scale_vec_shift, vector_rms,
+    copy16, fill16, fill_at, inv_rms, peak_exp_unflagged, resample_linear, scale_vec_shift,
 };
 
 /// The unvoiced half of one synthesis half-frame.
@@ -187,7 +187,7 @@ fn window_overlap(
 /// the incoming `*exp_out + 1` added to its exponent. In every other mode it
 /// is `sqrt(L · scale · 0x86b6)` (`scale` is the half-frame length; the
 /// product `L · scale` is formed in 16 bits) and the band's own measured RMS
-/// ([`vector_rms`]) is multiplied in as well, so each band is normalised
+/// ([`inv_rms`]) is multiplied in as well, so each band is normalised
 /// individually.
 ///
 /// Afterwards the spectrum's top is cleared: everything from the last band
@@ -278,7 +278,7 @@ fn shape_noise_bands(
                     (mant, exp as i16)
                 } else {
                     let (mut rm, mut re) = (0i16, 0i16);
-                    vector_rms(&mut rm, &mut re, &spec[ptr as usize..], cnt);
+                    inv_rms(&mut rm, &mut re, &spec[ptr as usize..], cnt);
                     (
                         high16((rm as i32).wrapping_mul(mant as i32).wrapping_mul(2)),
                         re.wrapping_add(exp as i16),

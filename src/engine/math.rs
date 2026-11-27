@@ -88,19 +88,18 @@ pub(crate) fn log2_q11(x: i16) -> i32 {
     (l.wrapping_shl(0xd)) >> 0x11
 }
 
-/// Fourth root of a block-floating-point value. (The `log2` in the name is
-/// historical; nothing here is a logarithm.)
+/// Fourth root of a block-floating-point value.
 ///
 /// `x` is a 32-bit mantissa at exponent `*exp`. It is normalised to a
 /// mantissa `m` in [0.5, 1), a cubic polynomial approximates `m^(1/4)`, and
 /// the result is renormalised. The exponent is then divided by four, rounding
 /// up, and the remainder is paid for by multiplying the mantissa by one of the
 /// factors `2^(-3/4)`, `2^(-1/2)`, `2^(-1/4)` taken from `tbl[1..=3]`. `tbl`
-/// must be [`LOG_FIXUP`]. Returns the root's mantissa in the high word, with
+/// must be [`ROOT4_FIXUP`]. Returns the root's mantissa in the high word, with
 /// its exponent in `*exp`; `x == 0` returns 0 with `*exp = 0`.
 ///
 /// Reference routine: `0x1030af60`.
-fn log2_transform(x: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
+fn fourth_root_norm(x: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
     if x == 0 {
         *exp = 0;
         return 0;
@@ -145,35 +144,34 @@ fn log2_transform(x: u32, exp: &mut i16, tbl: &[i16]) -> u32 {
 }
 
 /// The four `i16` at `0x1037f970`. Entries 1..=3 are `2^(k/4 - 1)` in Q15,
-/// the factors [`log2_transform`] uses to fold the remainder of its exponent
+/// the factors [`fourth_root_norm`] uses to fold the remainder of its exponent
 /// division by four back into the mantissa; entry 0 is never read.
-const LOG_FIXUP: [i16; 4] = [16977, 19484, 23170, 27554];
+const ROOT4_FIXUP: [i16; 4] = [16977, 19484, 23170, 27554];
 
 /// Fourth root of a block-floating value, re-aligned to a caller-chosen
 /// exponent and rounded to a 16-bit result.
 ///
-/// Runs [`log2_transform`] on `x` with the incoming exponent `exp`, then
+/// Runs [`fourth_root_norm`] on `x` with the incoming exponent `exp`, then
 /// shifts the mantissa by the root's exponent less `target_exp` and rounds
 /// with the usual `+ 0x8000`, `>> 16` ([`shift_round16`]).
 ///
 /// Reference routine: `0x1030b0b0`.
-fn log2_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
+fn fourth_root_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
     let mut e = exp;
-    let m = log2_transform(x, &mut e, &LOG_FIXUP) as i32;
+    let m = fourth_root_norm(x, &mut e, &ROOT4_FIXUP) as i32;
     shift_round16(m, e.wrapping_sub(target_exp))
 }
 
 /// Take the fourth root of a 32-bit energy vector and return it as Q15 words
-/// on one shared block exponent. (As with [`log2_transform`], the name says
-/// `log2` but the operation is `x^(1/4)` — the square root of a magnitude
-/// given its energy.)
+/// on one shared block exponent: `x^(1/4)` is the square root of a magnitude
+/// given its energy.
 ///
 /// `src` holds `n` 32-bit values, each stored as two 16-bit words low half
 /// first, all at the single block exponent `exp`. The output exponent is
 /// chosen as `(exp + 3) >> 2` — a quarter of the input exponent, rounded up,
 /// which is the exponent a fourth root of the largest representable input
 /// needs — before any element is converted, so every root is produced
-/// pre-aligned to it by [`log2_at_exp`] rather than being rescaled afterwards.
+/// pre-aligned to it by [`fourth_root_at_exp`] rather than being rescaled afterwards.
 /// Once the vector is filled it is renormalised as a block
 /// ([`normalise_to_exp_inplace`]) and the shift credited to that exponent,
 /// which is returned.
@@ -183,12 +181,12 @@ fn log2_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
 /// count runs off the end of `dst`. No caller supplies one.
 ///
 /// Reference routine: `0x10313d40`.
-pub(crate) fn log2_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16 {
+pub(crate) fn fourth_root_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16 {
     let mut target = (((exp as i32).wrapping_add(3)) >> 2) as i16;
 
     if n > 0 {
         for (i, slot) in dst[..n as u16 as usize].iter_mut().enumerate() {
-            *slot = log2_at_exp(read_i32(src, 2 * i) as u32, exp, target) as i16;
+            *slot = fourth_root_at_exp(read_i32(src, 2 * i) as u32, exp, target) as i16;
         }
     }
 

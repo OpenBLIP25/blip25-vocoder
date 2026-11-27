@@ -239,7 +239,7 @@ pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
 ///
 /// The two words are halved in the high word of a 32-bit accumulator, added,
 /// and doubled back with saturation ([`shl_sat`]). The halving is exact
-/// there, so despite the name the result is the saturated *sum*
+/// there, so the result is the saturated *sum*
 /// `a[i] + b[i]`, not an average; it is then clamped to `[-0x7800, 0x77ff]`,
 /// the log-magnitude range. Entries `n..0x38` are filled with `a[n-1]`, the
 /// usual "hold the last harmonic" extension.
@@ -247,7 +247,7 @@ pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
 /// `n` must be at least 1; the reference reads `a[n-1]` unconditionally.
 ///
 /// Reference routine: `0x103111b0`.
-pub(crate) fn avg_and_extend(a: &mut [i16], b: &[i16], n: u16) {
+pub(crate) fn sum_and_extend(a: &mut [i16], b: &[i16], n: u16) {
     if (n as i16) > 0 {
         for i in 0..n as usize {
             let s = (((b[i] as i32) << 16) >> 1).wrapping_add(((a[i] as i32) << 16) >> 1);
@@ -837,7 +837,7 @@ pub(crate) fn argmax_i32(x: &[i32], n: i16) -> i16 {
 /// Domain: `n > 0` and `vec` at least `2n` words.
 ///
 /// Reference routine: `0x10318720`.
-pub(crate) fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
+pub(crate) fn inv_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
     let mut sum_exp: i16 = 0;
     let sum = dot_norm64(&mut sum_exp, vec, vec, n.wrapping_mul(2) as u16);
 

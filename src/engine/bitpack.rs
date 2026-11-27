@@ -332,8 +332,8 @@ pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
 /// Interleave or de-interleave an **IMBE** 88-bit frame between field order
 /// and channel order, in place.
 ///
-/// Reached through two wrappers, [`pack_imbe_frame`] (`store = true`) and
-/// [`imbe_frame_deinterleave`] (`store = false`). `chan` is the frame, one bit
+/// Reached through two wrappers, [`imbe_deinterleave`] (`store = true`) and
+/// [`imbe_interleave`] (`store = false`). `chan` is the frame, one bit
 /// per `i16`; `nharm` is the harmonic count `L`; `hbits[k]` is the width of the
 /// `k`-th variable-width coefficient field (the output of [`unpack_nibbles`]);
 /// `alloc` is the frame's bit-allocation descriptor, of which word 2 (the
@@ -539,21 +539,19 @@ fn copy_seg(chan: &mut [i16], o: i32, scratch: &mut [i16], s: i32, n: i16, store
 /// [`interleave_imbe_frame`] with `store = true`: channel order in, field order
 /// out.
 ///
-/// Note the name: this is the direction the IMBE *decoder* applies to a
-/// received frame. The opposite direction is [`imbe_frame_deinterleave`].
+/// This is the direction the IMBE *decoder* applies to a received frame. The opposite direction is [`imbe_interleave`].
 ///
 /// Reference routine: `0x10312fa0`.
-pub(crate) fn pack_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
+pub(crate) fn imbe_deinterleave(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
     interleave_imbe_frame(chan, nharm, hbits, alloc, true);
 }
 
 /// [`interleave_imbe_frame`] with `store = false`: field order in, channel
 /// order out.
 ///
-/// Note the name: this is the direction the IMBE *encoder* applies to a
-/// finished frame. The opposite direction is [`pack_imbe_frame`].
+/// This is the direction the IMBE *encoder* applies to a finished frame. The opposite direction is [`imbe_deinterleave`].
 ///
 /// Reference routine: `0x10312fc0`.
-pub(crate) fn imbe_frame_deinterleave(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
+pub(crate) fn imbe_interleave(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
     interleave_imbe_frame(chan, nharm, hbits, alloc, false);
 }

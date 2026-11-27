@@ -2,8 +2,8 @@
 use crate::engine::amplitudes::{code_gain_and_amplitudes, code_log_mags_with_voicing};
 use crate::engine::bfp::div32;
 use crate::engine::bitpack::{
-    ambe_bit_alloc, frame_bit_permute, imbe_bit_alloc, pack_bits_i16, pack_imbe_frame, read_field,
-    unpack_nibbles,
+    ambe_bit_alloc, frame_bit_permute, imbe_bit_alloc, imbe_deinterleave, pack_bits_i16,
+    read_field, unpack_nibbles,
 };
 use crate::engine::decode::conceal::{select_repeat_params, suppress_spectral_peaks};
 use crate::engine::decode::state::{
@@ -212,7 +212,7 @@ pub(crate) fn decode_frame_ambe(
 ///    [`set_pitch_params`] to get a provisional *L*;
 /// 2. that *L* drives [`unpack_nibbles`], which reads the per-field bit
 ///    allocation out of the packed table at `0x10381428`, and then
-///    [`pack_imbe_frame`] — despite its name, the de-interleaver — puts the
+///    [`imbe_deinterleave`] puts the
 ///    payload into field order in place;
 /// 3. the pitch is re-read at full width from the de-interleaved payload and
 ///    `set_pitch_params` is applied again — this is the *L* everything
@@ -253,7 +253,7 @@ pub(crate) fn decode_frame_ambe(
 ///
 /// Returns 0, or 4 when the pitch field was out of range.
 ///
-/// Domain: `alloc[0] == 0` (an IMBE descriptor) — [`pack_imbe_frame`] is
+/// Domain: `alloc[0] == 0` (an IMBE descriptor) — [`imbe_deinterleave`] is
 /// IMBE-only. `L` must be at least 24 for [`detect_tone_frame`], whose scratch
 /// beyond `L` is left uninitialised by the reference while the dual-tone table
 /// can name harmonic 23.
@@ -312,7 +312,7 @@ pub(crate) fn decode_frame_imbe(
     for (d, &v) in hbits_i.iter_mut().zip(hbits.iter()) {
         *d = v as i16;
     }
-    pack_imbe_frame(bits, cur[P_L], &hbits_i, &alloc[..]);
+    imbe_deinterleave(bits, cur[P_L], &hbits_i, &alloc[..]);
 
     let pitch = { read_field(bits, &mut pos, alloc[5]) as u32 };
     set_pitch_params(cur, pitch as i16);

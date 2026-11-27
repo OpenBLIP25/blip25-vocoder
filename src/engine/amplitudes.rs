@@ -15,7 +15,7 @@ use crate::engine::quant::{
     quantize_coeffs_six_blocks,
 };
 use crate::engine::vector::{
-    avg_and_extend, mean_i16, resample_lerp, scale_bias_vec, vec_add3_clamp, vsub_sat,
+    mean_i16, resample_lerp, scale_bias_vec, sum_and_extend, vec_add3_clamp, vsub_sat,
 };
 
 /// Code (or decode) an AMBE frame's gain and then its harmonic amplitudes.
@@ -181,7 +181,7 @@ const COEF_BOOK_BITS: [i16; 4] = [5, 4, 4, 3];
 ///
 /// [`expand_prba_to_log_mags`] then rebuilds the `L` log magnitudes from the
 /// quantised PRBA vector, block coefficients and `gain`, and
-/// [`avg_and_extend`] averages the prediction back in and extends the tail
+/// [`sum_and_extend`] averages the prediction back in and extends the tail
 /// out to harmonic 55 by repeating the last value.
 ///
 /// `cfg` is the bit-allocation descriptor: word 7 is the field width available
@@ -305,7 +305,7 @@ fn code_amplitudes(
         cur[8 + i] = if i < l as usize { out[i] } else { mags[i] };
     }
 
-    avg_and_extend(&mut cur[8..], &pred, l);
+    sum_and_extend(&mut cur[8..], &pred, l);
 }
 
 /// Code (or decode) an IMBE frame's log magnitudes, bracketing the coder with

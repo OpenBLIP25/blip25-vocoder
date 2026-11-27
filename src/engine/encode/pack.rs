@@ -4,8 +4,7 @@
 use crate::engine::amplitudes::{code_gain_and_amplitudes, code_log_mags_with_voicing};
 use crate::engine::bfp::{div32, div32_half};
 use crate::engine::bitpack::{
-    ambe_bit_alloc, emit_bits, frame_bit_permute, imbe_bit_alloc, imbe_frame_deinterleave,
-    unpack_nibbles,
+    ambe_bit_alloc, emit_bits, frame_bit_permute, imbe_bit_alloc, imbe_interleave, unpack_nibbles,
 };
 use crate::engine::encode::slot::{slot_amplitudes, slot_analysis, SlotCtx};
 use crate::engine::fixed::{
@@ -1091,7 +1090,7 @@ fn voicing_codebook_search(
 /// 2. [`code_log_mags_with_voicing`] with `encode = 1` codes the
 ///    log-magnitude residual into the payload, bracketed by the unvoiced-band
 ///    attenuation, and emits the alternating framing bit from `prev[0x44]`.
-/// 3. [`imbe_frame_deinterleave`] permutes the finished payload from
+/// 3. [`imbe_interleave`] permutes the finished payload from
 ///    parameter order into channel order. The direction flag is the opposite
 ///    of the one the decoder uses, so a single routine serves both sides.
 ///
@@ -1134,7 +1133,7 @@ fn encode_frame_imbe_spectrum(
     for (d, &x) in hbits_i.iter_mut().zip(hbits.iter()) {
         *d = x as i16;
     }
-    imbe_frame_deinterleave(chan, cur[2], &hbits_i, alloc);
+    imbe_interleave(chan, cur[2], &hbits_i, alloc);
 
     cur[0] = 1;
     copy_params_padded(prev, cur, mask);

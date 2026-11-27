@@ -17,7 +17,7 @@ use crate::engine::vector::{argmax, sum_bands, sum_i16};
 /// pitch/voicing pair.
 ///
 /// Pitch values here are the fundamental in 1/512ths of a `corr` bin.
-/// `track` is the seven-word continuity state that [`level_track_update`]
+/// `track` is the seven-word continuity state that [`pitch_continuity_update`]
 /// owns; this routine reads words 2 (smoothed pitch), 4 (predicted pitch),
 /// 5 (prediction confidence) and 6 (stable-run count), and clears word 6
 /// when `first` is zero. `par` is a ten-word parameter block holding two
@@ -51,7 +51,7 @@ use crate::engine::vector::{argmax, sum_bands, sum_i16};
 /// 5. [`pitch_halve_decision`] applies the octave-error guard, returning the
 ///    pitch for `par[0]` and the frame's voicing ratio for `par[5]`.
 ///    `*flag_out` is then cleared unconditionally.
-/// 6. [`level_track_update`] advances the continuity tracker from the new
+/// 6. [`pitch_continuity_update`] advances the continuity tracker from the new
 ///    pitch and voicing and their previous values.
 /// 7. The mid-frame outputs `par[1]` (pitch) and `par[6]` (voicing) are chosen
 ///    by a three-way rule on the current and previous voicing (`0x3333` is
@@ -130,7 +130,7 @@ pub(crate) fn pitch_track_frame(
     par[0] = ret as i16;
     *flag_out = 0;
 
-    level_track_update(track, par[0], par[5], par[2], par[7]);
+    pitch_continuity_update(track, par[0], par[5], par[2], par[7]);
 
     let cur_v = par[5];
     let prev_v = par[7];
@@ -182,7 +182,7 @@ pub(crate) fn pitch_track_frame(
 /// the mantissa as `m / 0x8e3a + (m >> 31)`, as the reference does.
 ///
 /// Reference routine: `0x1031c0c0`.
-fn level_track_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c: i16) {
+fn pitch_continuity_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c: i16) {
     let mut smooth = st[2];
     let mut leak = st[3];
     let mut pub_level = st[4];
