@@ -46,6 +46,7 @@ pub mod tables;
 mod decode;
 mod dsp;
 mod encode;
+mod fixed;
 
 // Host-only harnesses: both use `std` for file and process I/O. `no_std_guard`
 // is set by `conformance/no-std-guard`, which mounts this file as the root of a

@@ -2,6 +2,7 @@
 #![allow(dead_code, clippy::all)]
 
 use crate::engine::dsp::*;
+use crate::engine::fixed::*;
 
 // ======================= from aL2b1 =======================
 
@@ -18,20 +19,6 @@ pub const HOC_SCALE: [i16; 5] = [20316, 13173, 11010, 9503, 8651];
 pub const HOC_STEP: [i16; 13] = [
     0, 4915, 6963, 10650, 13107, 18350, 19661, 20972, 20972, 20972, 20972, 20972, 20972,
 ];
-
-/// x86 variable arithmetic shift of an `i32`: a positive count shifts left, a
-/// negative count shifts right, both with the count masked to five bits, and a
-/// count below `-30` is a full sign fill (SPEC §4).
-#[inline]
-pub fn shift_i32_al2b1(v: i32, sh: i16) -> i32 {
-    if sh >= 0 {
-        ((v as u32) << (sh as u32 & 0x1f)) as i32
-    } else if sh < -0x1e {
-        v >> 31
-    } else {
-        v >> ((sh.wrapping_neg() as u32) & 0x1f)
-    }
-}
 
 /// `0x1030b8e0` — install the frame's bit-allocation descriptor and the
 /// default AGC configuration.
@@ -92,7 +79,7 @@ pub fn rfft_forward(buf: &mut [i16], exp_in: i32, log2n: i16, stage_flag: i16) -
 /// 1. Clamp every log value to `±0x77ff` — a *symmetric* clamp one notch inside
 ///    full scale, not the usual `i16` saturation (SPEC §4, per-operation).
 /// 2. Take the maximum, promoted to Q31 (`x << 16`), starting from `i32::MIN`.
-/// 3. The shared output exponent is `high16_al2b1((max >> 11) + 0x10000)`, i.e.
+/// 3. The shared output exponent is `high16((max >> 11) + 0x10000)`, i.e.
 ///    `ceil` of the largest log value in the coarse units the exponential
 ///    wants, plus one guard bit. Every element then becomes
 ///    `pow2_scaled(v[i], 4, out_exp)` (`0x1030a890`), truncated to 16 bits.
@@ -102,7 +89,7 @@ pub fn rfft_forward(buf: &mut [i16], exp_in: i32, log2n: i16, stage_flag: i16) -
 /// can run to the codec's maximum *L* unconditionally.
 ///
 /// `n` is signed: a non-positive count skips all three passes, leaves the
-/// exponent at `high16_al2b1(i32::MIN >> 11 + 0x10000) - 15 = -30`, and zero-fills
+/// exponent at `high16(i32::MIN >> 11 + 0x10000) - 15 = -30`, and zero-fills
 /// the whole 56-word vector.
 pub fn expand_log_mags(v: &mut [i16], exp: &mut i16, n: u16) {
     let cnt = n as i16;
@@ -128,7 +115,7 @@ pub fn expand_log_mags(v: &mut [i16], exp: &mut i16, n: u16) {
         }
     }
     let scaled = (max >> 0xb).wrapping_add(0x10000);
-    let out_exp = high16_al2b1(scaled);
+    let out_exp = high16(scaled);
 
     if cnt > 0 {
         for x in v[..n as usize].iter_mut() {
@@ -162,7 +149,7 @@ pub fn expand_log_mags(v: &mut [i16], exp: &mut i16, n: u16) {
 ///
 /// Either way the coefficient is **overwritten with the reconstruction**
 /// `(2*idx + 1 - 2^b) * step`, i.e. the centre of the selected cell, scaled by
-/// `2^(14 - nbits[i])` with x86 variable-shift semantics and kept as `high16_al2b1`.
+/// `2^(14 - nbits[i])` with x86 variable-shift semantics and kept as `high16`.
 /// A zero-bit field therefore reconstructs as exactly `-step << 14`… and in
 /// practice `HOC_STEP[0]` is 0, so a zero-bit coefficient reconstructs to 0.
 ///
@@ -197,7 +184,7 @@ pub fn code_higher_order_coeffs(
             let acc = ((params[1 + i] as i32) << 16).wrapping_add(((step as i32) << 16) >> 1);
             let v = if acc < 0 {
                 0u16
-            } else if high16_al2b1(acc) < step {
+            } else if high16(acc) < step {
                 let mut a = acc;
                 if (b as i16) > 0 {
                     for _ in 0..b {
@@ -212,13 +199,13 @@ pub fn code_higher_order_coeffs(
             v
         };
 
-        let centre = high16_al2b1(
+        let centre = high16(
             ((idx as i16 as i32) << 17)
                 .wrapping_sub((levels as i16 as i32) << 16)
                 .wrapping_add(0x10000),
         );
         let recon = (centre as i32).wrapping_mul(step as i32).wrapping_mul(2);
-        params[1 + i] = high16_al2b1(shift_i32_al2b1(recon, (0xei32 - b as i32) as i16));
+        params[1 + i] = high16(shift32(recon, (0xei32 - b as i32) as i16));
     }
 }
 
@@ -363,7 +350,7 @@ pub fn voicing_decision(
                     } else {
                         d
                     };
-                    let v = high16_al2b1(r);
+                    let v = high16(r);
                     cur[idx] = if v > 0x77ff {
                         0x77ff
                     } else if v < -0x77ff {
@@ -563,7 +550,7 @@ pub fn interleave_imbe_frame(
 
 // ======================= from aL2b2 =======================
 
-/// As [`shift32_al2b2`] but the count is compared as a full 32-bit quantity. The
+/// As [`shift32`] but the count is compared as a full 32-bit quantity. The
 /// voicing-bit extraction in [`detect_tone_frame`] forms its count as
 /// `-4 * t` in a 32-bit register and tests `cmp ecx, -31`, so a count outside
 /// `i16` range must still reach the sign-fill branch.
@@ -785,7 +772,7 @@ pub fn detect_tone_frame(
             t
         };
 
-        let scaled = shift32_al2b2((peak as i32) << 16, blk.wrapping_sub(sum_exp) as i16);
+        let scaled = shift32((peak as i32) << 16, blk.wrapping_sub(sum_exp) as i16);
         let cmp = (thresh as i32)
             .wrapping_mul(mean as i32)
             .wrapping_mul(2)
@@ -903,19 +890,19 @@ pub fn detect_tone_frame(
     if lim > cap {
         lim = cap;
     }
-    let floor = high16_al2b1(lim.wrapping_shl(10));
+    let floor = high16(lim.wrapping_shl(10));
 
     let below = if (e_exp as i16 as i32).wrapping_add(0xf) > (sum_exp as i16 as i32).wrapping_add(5)
     {
         let d = (floor as i32).wrapping_mul(mean as i32).wrapping_mul(2);
         let cnt = sum_exp.wrapping_sub(e_exp).wrapping_sub(10) as i16;
         let a = (mant as i32).wrapping_mul(p[2] as i32).wrapping_mul(2);
-        a.wrapping_sub(shift32_al2b2(d, cnt)) < 0
+        a.wrapping_sub(shift32(d, cnt)) < 0
     } else {
         let a = (mant as i32).wrapping_mul(p[2] as i32).wrapping_mul(2);
         let cnt = e_exp.wrapping_sub(sum_exp).wrapping_add(10) as i16;
         let d = (floor as i32).wrapping_mul(mean as i32).wrapping_mul(2);
-        shift32_al2b2(a, cnt).wrapping_sub(d) < 0
+        shift32(a, cnt).wrapping_sub(d) < 0
     };
 
     if !below {
@@ -970,8 +957,8 @@ pub fn voiced_dibit(p: &[i16], k: i16) -> u8 {
 /// holds the block's gain and is quantised elsewhere); `allocs` runs
 /// continuously across all blocks.
 ///
-/// Note: the over-range test is `high16_al2b1(acc) < step`, but `<=` is
-/// indistinguishable — at exactly `high16_al2b1(acc) == step` the `subc` division
+/// Note: the over-range test is `high16(acc) < step`, but `<=` is
+/// indistinguishable — at exactly `high16(acc) == step` the `subc` division
 /// produces `2^bits − 1`, which is what the clamp branch writes anyway. Every
 /// (bits, coefficient) pair was checked; the two branches agree on the
 /// boundary by construction.
@@ -1015,7 +1002,7 @@ pub fn quantize_coeff_blocks(
                             .wrapping_add((vals[vi] as i32).wrapping_mul(0x10000));
                         let v = if acc < 0 {
                             0u16
-                        } else if high16_al2b1(acc) < step {
+                        } else if high16(acc) < step {
                             let mut a = acc;
                             for _ in 0..bits {
                                 subc(step, &mut a);
@@ -1033,10 +1020,10 @@ pub fn quantize_coeff_blocks(
                     let centre = ((idx as i16 as i32).wrapping_mul(0x20000))
                         .wrapping_add((cells as i16 as i32).wrapping_mul(-0x10000))
                         .wrapping_add(0x10000);
-                    let acc = (high16_al2b1(centre) as i32)
+                    let acc = (high16(centre) as i32)
                         .wrapping_mul(step as i32)
                         .wrapping_mul(2);
-                    vals[vi] = high16_al2b1(shift32_al2b2(acc, 0x0eu16.wrapping_sub(bits) as i16));
+                    vals[vi] = high16(shift32(acc, 0x0eu16.wrapping_sub(bits) as i16));
                 }
                 j += 1;
                 vi += 1;
@@ -1147,7 +1134,7 @@ pub fn split_voiced_freq_code(
 
     let mut n = shl16_al2b2(1, (bits as i32 >> 1) as u32);
     if bits & 1 != 0 {
-        n = high16_al2b1((n as i16 as i32).wrapping_mul(0x16a08)) as u16;
+        n = high16((n as i16 as i32).wrapping_mul(0x16a08)) as u16;
     }
     let ni = n as i16;
 
@@ -1224,26 +1211,6 @@ pub fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16) -> i3
 }
 
 // ======================= from aL2b3 =======================
-
-/// MSVC's `__allshl` (`0x10305930`). Only the low half is ever used by the
-/// callers in this codec (SPEC §4.2), but the helper is written honestly.
-pub fn allshl_al2b3(v: i64, count: u8) -> i64 {
-    let hi = (v >> 32) as u32;
-    let lo = v as u32;
-    if count >= 0x40 {
-        return 0;
-    }
-    if count >= 0x20 {
-        return (((lo << (count & 0x1f)) as u64) << 32) as i64;
-    }
-    let n = count & 0x1f;
-    let (new_hi, new_lo) = if n == 0 {
-        (hi, lo)
-    } else {
-        ((hi << n) | (lo >> (32 - n)), lo << n)
-    };
-    (((new_hi as u64) << 32) | new_lo as u64) as i64
-}
 
 /// The ETSI `L_sub` saturating 32-bit subtract, open-coded at `0x10316fe2`.
 /// Note the limit is chosen from the *minuend*'s sign, not the result's
@@ -1389,7 +1356,7 @@ pub fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]) {
             acc = acc.wrapping_add((ct[ti] as i32).wrapping_mul(c as i32).wrapping_mul(2));
         }
         step = step.wrapping_add(recip);
-        *slot = high16_al2b3(acc.wrapping_add(0x8000));
+        *slot = high16(acc.wrapping_add(0x8000));
     }
 }
 
@@ -1424,7 +1391,7 @@ pub fn merge_voiced_amplitude(flags: u32, a: &[i16], b: &[i16]) -> u16 {
 /// harmonics that fall in unvoiced bands by a fixed log-domain offset.
 ///
 /// The offset is derived from `level` by `log2_q` (`0x1030b100`) at exponent 4:
-/// `off = high16_al2b3( (log2_q(level, 4) << 10) − 0x314fc01 )`, negated when
+/// `off = high16( (log2_q(level, 4) << 10) − 0x314fc01 )`, negated when
 /// `negate` is non-zero. `0x314fc01` is the bias that puts a unity level at a
 /// zero offset.
 ///
@@ -1451,7 +1418,7 @@ pub fn attenuate_unvoiced_bands(
     negate: i16,
 ) {
     let l = log2_q(level, 4);
-    let mut off = high16_al2b3((l.wrapping_shl(10)).wrapping_sub(0x0314_fc01));
+    let mut off = high16((l.wrapping_shl(10)).wrapping_sub(0x0314_fc01));
     if negate != 0 {
         off = off.wrapping_neg();
     }
@@ -1472,7 +1439,7 @@ pub fn attenuate_unvoiced_bands(
             let mut v = inp[cur as usize];
             if !voiced {
                 let r = sat_sub32((v as i32) << 16, (off as i32) << 16);
-                v = high16_al2b3(r);
+                v = high16(r);
                 if v > 0x77ff {
                     v = 0x77ff;
                 } else if v < -0x7800 {
@@ -1498,7 +1465,7 @@ pub fn attenuate_unvoiced_bands(
 /// vector `amps`:
 ///
 /// * **Energy** — `sum a[i]²`, taken by the 64-bit dot product `0x103170a0`
-///   ([`dot_norm64`]) of the vector with itself. Its mantissa is `high16_al2b3` of
+///   ([`dot_norm64`]) of the vector with itself. Its mantissa is `high16` of
 ///   that call's return (the decompiler's bare `extraout_var`, SPEC §4.2) and
 ///   its exponent is the callee's, biased by `2·exp_adj`.
 /// * **Correlation** — `sum (a[i]²>>16) · cos(i·omega)`, accumulated in 64 bits
@@ -1532,7 +1499,7 @@ pub fn harmonic_energy_and_corr(
 ) {
     let mut e: i16 = 0;
     let energy = dot_norm64(&mut e, amps, amps, n);
-    *out_energy = high16_al2b3(energy);
+    *out_energy = high16(energy);
     let adj = exp_adj.wrapping_mul(2);
     *out_energy_exp = e.wrapping_add(adj);
 
@@ -1547,10 +1514,10 @@ pub fn harmonic_energy_and_corr(
     let mut acc: i64 = 0;
     if (n as i16) > 0 {
         for i in 0..n as usize {
-            let ti = high16_al2b3(phase) as i32;
+            let ti = high16(phase) as i32;
             let c = cos_tbl[ti as usize];
             cos_out[i] = c;
-            let sq = high16_al2b3(
+            let sq = high16(
                 (amps[i] as i32)
                     .wrapping_mul(amps[i] as i32)
                     .wrapping_mul(2),
@@ -1562,12 +1529,12 @@ pub fn harmonic_energy_and_corr(
 
     let sh = norm64(acc as u32, (acc >> 32) as u32) as u16 as i16;
     let shifted = if sh >= 0 {
-        allshl_al2b3(acc, (sh as u32 & 0xff) as u8)
+        shl64(acc, (sh as u32 & 0xff) as u8)
     } else {
-        allshr(acc, ((sh as i32).wrapping_neg() as u32 & 0xff) as u8)
+        sar64(acc, ((sh as i32).wrapping_neg() as u32 & 0xff) as u8)
     };
     *out_corr_exp = adj.wrapping_sub(sh);
-    let m = high16_al2b3(shifted as i32);
+    let m = high16(shifted as i32);
     *out_corr = if m == -0x8000 { -0x7fff } else { m };
 }
 
@@ -1579,11 +1546,6 @@ pub fn harmonic_energy_and_corr(
 #[inline]
 pub fn bsr(v: u32) -> i32 {
     31 - v.leading_zeros() as i32
-}
-
-#[inline]
-pub fn up16_al2b4(x: i16) -> i32 {
-    ((x as u32) << 16) as i32
 }
 
 /// ETSI `L_add` with the saturation limit taken from `sgn` rather than from the
@@ -1609,7 +1571,7 @@ pub fn add_sat_sgn_al2b4(a: i32, b: i32, sgn: i32) -> i32 {
 /// overflow test, leaving `(r ^ x) & ~r`; that is reproduced literally.
 #[inline]
 pub fn minus_1p25(x: i16) -> i16 {
-    let a = up16_al2b4(x);
+    let a = up16(x);
     let r = a.wrapping_add(0xb000_0000u32 as i32);
     let r = if ((r ^ a) & !r) < 0 {
         if a < 0 {
@@ -1620,7 +1582,7 @@ pub fn minus_1p25(x: i16) -> i16 {
     } else {
         r
     };
-    high16_al2b1(r)
+    high16(r)
 }
 
 /// Word offsets, from the base of the constant blob at `0x1037f978`, of the two
@@ -1707,7 +1669,7 @@ pub fn pitch_config_init(
 
         // step = (rate << 20) / (byte-truncated (band+1) << 8), halved.
         let num = ((rate as i32) as u32).wrapping_shl(20) as i32;
-        let den = high16_al2b1(((band as i32 + 1) as u32).wrapping_shl(24) as i32) as i16;
+        let den = high16(((band as i32 + 1) as u32).wrapping_shl(24) as i32) as i16;
         cfg[6] = div32_half(num, den) as i16;
 
         let l = band.wrapping_add(1);
@@ -1748,12 +1710,12 @@ pub fn pitch_config_init(
         // mid = (hi/2 + lo/2), saturating with the limit signed by the *lo*
         // term. Both operands are pre-halved, so the sum cannot leave `i32`
         // and this saturation is unreachable; it is kept for fidelity.
-        let a = up16_al2b4(hi) >> 1;
-        let b = up16_al2b4(lo) >> 1;
-        let mid = high16_al2b1(add_sat_sgn_al2b4(a, b, b));
+        let a = up16(hi) >> 1;
+        let b = up16(lo) >> 1;
+        let mid = high16(add_sat_sgn_al2b4(a, b, b));
 
-        let dev = up16_al2b4(tbl[T_DEV + k]);
-        let mv = up16_al2b4(mid);
+        let dev = up16(tbl[T_DEV + k]);
+        let mv = up16(mid);
 
         // mid - dev, saturating; the compiler spells the overflow test with the
         // subtrahend complemented, and the limit is signed by `mid`.
@@ -1767,8 +1729,8 @@ pub fn pitch_config_init(
         } else {
             d
         };
-        v_lo = high16_al2b1(d);
-        v_hi = high16_al2b1(add_sat_sgn_al2b4(dev, mv, mv));
+        v_lo = high16(d);
+        v_hi = high16(add_sat_sgn_al2b4(dev, mv, mv));
     }
 
     let p_lo = clamp_l(v_lo, 0x6fff);
@@ -1802,8 +1764,8 @@ pub fn band_pair_mean(arr: &[i16], rate: i16, tbl: &[i16]) -> i32 {
     let cls = frame_size_class(rate) as i16 as i32;
     let i_lo = band_count_for_mode(cls, rate, 0, tbl) as u16 as i16;
     let i_hi = band_count_for_mode(cls, rate, 1, tbl) as u16 as i16;
-    let a = up16_al2b4(arr[i_hi as usize]) >> 1;
-    let b = up16_al2b4(arr[i_lo as usize]) >> 1;
+    let a = up16(arr[i_hi as usize]) >> 1;
+    let b = up16(arr[i_lo as usize]) >> 1;
     a.wrapping_add(b) >> 16
 }
 
@@ -1833,9 +1795,9 @@ pub fn interp_envelope(out: &mut [i16], num: i16, den: i16, src: &[i16], n: u16)
     }
     let mut acc = step;
     for slot in out.iter_mut().take(n as usize) {
-        let idx = high16_al2b1(acc);
+        let idx = high16(acc);
         // fractional part, then >>1: a Q16 fraction becomes a Q15 weight.
-        let w = high16_al2b1(((acc.wrapping_sub(up16_al2b4(idx)) as u32) << 15) as i32);
+        let w = high16(((acc.wrapping_sub(up16(idx)) as u32) << 15) as i32);
 
         let i0 = if idx > 0x3b { 0x3b } else { idx };
         let i1 = {
@@ -1864,7 +1826,7 @@ pub fn interp_envelope(out: &mut [i16], num: i16, den: i16, src: &[i16], n: u16)
         // The two weights sum to exactly 0x7fff, which bounds
         // |lo + hi| by 2 * 0x8000 * 0x7fff = 0x7fff0000: this saturation is
         // also unreachable, and is kept only for fidelity.
-        *slot = high16_al2b1(add_sat_sgn_al2b4(hi, lo, lo));
+        *slot = high16(add_sat_sgn_al2b4(hi, lo, lo));
         acc = acc.wrapping_add(step);
     }
 }
@@ -1899,14 +1861,14 @@ pub fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
     let mut sum_exp: i16 = 0;
     let sum = dot_norm64(&mut sum_exp, vec, vec, n.wrapping_mul(2) as u16);
 
-    let m = high16_al2b1(sum);
+    let m = high16(sum);
     if m <= 0 {
         *out_mant = 0;
         *out_exp = 0;
         return;
     }
 
-    let v = up16_al2b4(n);
+    let v = up16(n);
     let nrm = if v == 0 {
         0u16
     } else {
@@ -1915,7 +1877,7 @@ pub fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
     };
     let mut den = ((v as u32) << (nrm as u32 & 0x1f)) as i32;
     let mut exp = (0x0fu32.wrapping_sub(nrm as u32) & 0xffff) as u16;
-    if m <= high16_al2b1(den) {
+    if m <= high16(den) {
         den >>= 1;
         exp = exp.wrapping_add(1);
     }
@@ -1923,7 +1885,7 @@ pub fn vector_rms(out_mant: &mut i16, out_exp: &mut i16, vec: &[i16], n: i16) {
     let q = div32_half(den, m) as i16;
     let mut e = (exp as i16).wrapping_sub(sum_exp);
     let r = sqrt_norm(((q as i32) as u32).wrapping_shl(16) as i32, &mut e);
-    *out_mant = high16_al2b1(r);
+    *out_mant = high16(r);
     *out_exp = e;
 }
 
@@ -2007,19 +1969,6 @@ pub fn norm_shift_al2b5(x: i32) -> u16 {
     }
     let m = if x < 0 { !(x as u32) } else { x as u32 };
     (0x1e - top_bit_al2b5(m)) as u16
-}
-
-/// x86 variable shift: non-negative counts shift left (wrapping), counts in
-/// `-30..0` shift right arithmetically, anything below is a full sign fill.
-#[inline]
-pub fn shift32_al2b5(v: i32, s: i16) -> i32 {
-    if s >= 0 {
-        ((v as u32) << (s as u32 & 0x1f)) as i32
-    } else if s < -0x1e {
-        v >> 31
-    } else {
-        v >> ((-(s as i32)) as u32 & 0x1f)
-    }
 }
 
 /// ETSI `L_add` saturation, but with the clamp's sign taken from `lim` rather
@@ -2287,7 +2236,7 @@ pub fn suppress_spectral_peaks(cur: &mut [i16], prev: &mut [i16], frame_kind: i1
         let fl = floor_q31.wrapping_sub(((tilt as u16 as i16) as i32) << 16);
         let fl16 = (fl >> 16) as u16;
 
-        let warped = shift32_al2b5(ratio_i.wrapping_mul(k as i32).wrapping_mul(2), ratio_exp);
+        let warped = shift32(ratio_i.wrapping_mul(k as i32).wrapping_mul(2), ratio_exp);
         let idx = ((warped >> 16) as u16 as i16) as i32;
         let frac = ((warped.wrapping_sub(idx << 16) << 15) >> 16) as u16 as i16 as i32;
         let co = ((0x7fffi32 - frac) as i16) as i32;
@@ -2637,9 +2586,9 @@ pub fn expand_prba_to_log_mags(
     for i in 0..4usize {
         let a = (prba[2 * i] as i32).wrapping_mul(0x8000);
         let b = (prba[2 * i + 1] as i32).wrapping_mul(0x8000);
-        prba[2 * i] = high16_al2b1(b.wrapping_add(a));
-        let d = high16_al2b1(a.wrapping_sub(b)) as i32;
-        prba[2 * i + 1] = high16_al2b1(d.wrapping_mul(0xb504));
+        prba[2 * i] = high16(b.wrapping_add(a));
+        let d = high16(a.wrapping_sub(b)) as i32;
+        prba[2 * i + 1] = high16(d.wrapping_mul(0xb504));
     }
 
     let mut dst = 0usize;
@@ -2713,7 +2662,7 @@ pub fn scale_to_target_energy(
     let energy = dot_norm64(&mut e, buf, buf, n);
     let e = e.wrapping_add(exp.wrapping_mul(2));
 
-    let den = high16_al2b1(energy);
+    let den = high16(energy);
     if den == 0 {
         return;
     }
@@ -2729,7 +2678,7 @@ pub fn scale_to_target_energy(
     let g = sqrt_norm((m as i32).wrapping_mul(0x10000), &mut scratch);
 
     src[..nn].copy_from_slice(&buf[..nn]);
-    scale_vec(buf, &src, n as i16, high16_al2b1(g));
+    scale_vec(buf, &src, n as i16, high16(g));
 
     *exp = exp.wrapping_add(scratch);
     if *exp > 0 {
@@ -2757,7 +2706,7 @@ pub fn scale_to_target_energy(
 ///   the fractional turn, then `<< 10` and [`shift_round16_batch2`] (`0x1030b3d0`,
 ///   exponent 15), and the top nine bits index the 512-entry cosine table;
 /// * the imaginary index is the same one **minus 0x80**, formed as
-///   `high16_al2b1((i << 16) − 0x7f0001)`, i.e. a quarter period — sine and cosine
+///   `high16((i << 16) − 0x7f0001)`, i.e. a quarter period — sine and cosine
 ///   share one table (SPEC §4.1);
 /// * both are multiplied by the harmonic's magnitude (`c·m·2`) and shifted by
 ///   `−e`, where `e` is the block exponent of the largest tagged magnitude
@@ -2808,7 +2757,7 @@ pub fn build_voiced_spectrum(
                     .wrapping_add(0x20)
                     .wrapping_mul(0x400)
                     .wrapping_add(((phase_resid[idx] as i32) << 16) >> 6);
-                let f = high16_al2b1(frac_at_exp(phase, 6)) as i32;
+                let f = high16(frac_at_exp(phase, 6)) as i32;
                 let r = shift_round16_batch2(f.wrapping_mul(0x400), 0xf);
                 let ci = (((r as i32) >> 16) & 0x1ff) as usize;
 
@@ -2976,7 +2925,7 @@ pub fn pack_imbe_frame(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16
 ///
 /// ```text
 /// margin = (thresh · 2^16) @ exp_thresh  -  (ref[i] · scale · 2) @ exp_scale
-/// g      = high16_al2b3( sqrt( sqrt(margin) · spec[i] · 2 ) << (e - 1) )
+/// g      = high16( sqrt( sqrt(margin) · spec[i] · 2 ) << (e - 1) )
 /// spec[i] = spec[i] · clamp(g, 0x2000, 0x4ccd) · 2 >> 16
 /// ```
 ///
@@ -3035,11 +2984,11 @@ pub fn shape_by_headroom(
     let count = (n as u16).wrapping_sub(lo as u16);
     for k in 0..count as usize {
         let i = (lo as u16 as usize).wrapping_add(k);
-        let a = shift32_al3b2(
+        let a = shift32(
             (reference[i] as i32).wrapping_mul(g).wrapping_mul(2),
             sh_scale,
         );
-        let margin = shift32_al3b2(t, sh_thresh).wrapping_sub(a);
+        let margin = shift32(t, sh_thresh).wrapping_sub(a);
 
         let gain: i16 = if margin == 0 {
             // exponent 0, mantissa 0 — the shift below yields 0 and the clamp
@@ -3049,7 +2998,7 @@ pub fn shape_by_headroom(
             let mut ex = e;
             let s1 = sqrt_norm(margin, &mut ex);
             ex = ex.wrapping_add(*exp);
-            let arg = (high16_al2b3(s1) as i32)
+            let arg = (high16(s1) as i32)
                 .wrapping_mul(spec[i] as i32)
                 .wrapping_mul(2);
             let s2 = sqrt_norm(arg, &mut ex);
@@ -3060,7 +3009,7 @@ pub fn shape_by_headroom(
             }
         };
 
-        spec[i] = high16_al2b3((spec[i] as i32).wrapping_mul(gain as i32).wrapping_mul(2));
+        spec[i] = high16((spec[i] as i32).wrapping_mul(gain as i32).wrapping_mul(2));
     }
 
     *exp = exp.wrapping_add(1);
@@ -3070,7 +3019,7 @@ pub fn shape_by_headroom(
 /// hold it inside Q15 `[0.25, 0.6]`.
 #[inline]
 pub fn clamp_gain(v: i32, sh: i16) -> i16 {
-    let h = high16_al2b3(shift32_al3b2(v, sh));
+    let h = high16(shift32(v, sh));
     if h > 0x4ccd {
         0x4ccd
     } else if h < 0x2000 {
@@ -3230,7 +3179,7 @@ pub fn unvoiced_envelope(out: &mut [i16], n: i16, mags: &[i16], l: i16, level: i
     let coef: i16 = if n < 0x10 {
         0x3333
     } else if n < 0x19 {
-        high16_al2b3((n as i32).wrapping_mul(0x3d7_0800).wrapping_sub(0x666_0000))
+        high16((n as i32).wrapping_mul(0x3d7_0800).wrapping_sub(0x666_0000))
     } else {
         0x599a
     };
@@ -3343,10 +3292,10 @@ pub fn shape_noise_bands(
     if mode2 {
         let mut e = exp as i16;
         let r = sqrt_norm((st[2] as i32).wrapping_mul(0x86b6), &mut e);
-        // SPEC §4.2: `extraout_var` is high16_al2b3(eax) of the call, not edx.
+        // SPEC §4.2: `extraout_var` is high16(eax) of the call, not edx.
         let c = ((r >> 16) as i16 as i32).wrapping_mul(0xaff4);
         exp = (e as u16).wrapping_add((*exp_out as u16).wrapping_add(1));
-        mant = high16_al2b3(c);
+        mant = high16(c);
     } else {
         let mut e = exp as i16;
         let x = st[2].wrapping_mul(scale) as i32;
@@ -3367,7 +3316,7 @@ pub fn shape_noise_bands(
     if 0 < st[2] {
         // The shift is `-(peak)` formed in 16 bits, then sign-extended.
         // `peak_exp_unflagged` only ever returns `-(30 - msb)`, i.e. `-30..=0`,
-        // so `sh` is non-negative and the right-shift arms of `shift32_al3b2` here
+        // so `sh` is non-negative and the right-shift arms of `shift32` here
         // are unreachable; they are kept because the original codes them.
         let sh = (peak as i16).wrapping_neg();
         // Hoisted out of the loop: `scale_vec_shift` reads only `src[..2*cnt]`,
@@ -3395,18 +3344,18 @@ pub fn shape_noise_bands(
                     let (mut rm, mut re) = (0i16, 0i16);
                     vector_rms(&mut rm, &mut re, &spec[ptr as usize..], cnt);
                     (
-                        high16_al2b3((rm as i32).wrapping_mul(mant as i32).wrapping_mul(2)),
+                        high16((rm as i32).wrapping_mul(mant as i32).wrapping_mul(2)),
                         re.wrapping_add(exp as i16),
                     )
                 };
-                let p = shift32_al3b2(
+                let p = shift32(
                     (st[8 + i as usize] as i32)
                         .wrapping_mul(m as i32)
                         .wrapping_mul(2),
                     sh,
                 );
                 let e2 = e.wrapping_add(peak as i16);
-                let coef = high16_al2b3(p);
+                let coef = high16(p);
                 let a = ptr as usize;
                 let w = (cnt as usize).wrapping_mul(2);
                 if cnt > 0 {
@@ -3503,19 +3452,19 @@ pub fn quantise_gain(
         );
         let s2 = sub_sat(s1, (*prev as i32) << 15);
         let s3 = shl_sat(s2, 0);
-        gain[0] = high16_al2b3(add_sat_sgn_al3b3(s3, 0x8000, s3));
+        gain[0] = high16(add_sat_sgn_al3b3(s3, 0x8000, s3));
         if mode == 2 {
             let v = (gain[0] as i32) << 16;
-            gain[0] = high16_al2b3(add_sat_sgn_al3b3(v, 0x1000_0000, v));
+            gain[0] = high16(add_sat_sgn_al3b3(v, 0x1000_0000, v));
         }
     }
 
     codebook_field(gain, 1, nbits, book, nbits, 1, bits, pos, encode);
 
     if mode == 2 {
-        gain[0] = high16_al2b3(((gain[0] as i32) << 16).wrapping_sub(0x0fff_0001));
+        gain[0] = high16(((gain[0] as i32) << 16).wrapping_sub(0x0fff_0001));
     }
-    let mut g = high16_al2b3(
+    let mut g = high16(
         ((*prev as i32).wrapping_add((gain[0] as i32).wrapping_mul(2)) as u32).wrapping_shl(15)
             as i32,
     );
