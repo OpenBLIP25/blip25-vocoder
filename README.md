@@ -22,7 +22,7 @@ reference software vocoder bit for bit.
 
 ```toml
 [dependencies]
-blip25-vocoder = "1.0"
+blip25-vocoder = "1.1"
 ```
 
 Rust 1.85 or later. With default features the crate has no dependencies.
@@ -44,6 +44,21 @@ A frame is 160 `i16` samples (20 ms at 8 kHz, mono) at every rate. The encoder
 holds one frame: the first call returns its silent pre-roll, and
 `flush_encode` returns the last frame at end of stream. Use one `Vocoder` per
 channel direction; it is `Send` and keeps the codec state between frames.
+
+Those two calls return a new `Vec` each time. In a per-frame loop, use the
+forms that write into your own buffers and allocate nothing:
+
+```rust
+use blip25_vocoder::vocoder::{Rate, Vocoder, FRAME_SAMPLES, MAX_FRAME_BYTES};
+
+let mut tx = Vocoder::new(Rate::HalfRate3600x2450);
+let mut rx = Vocoder::new(Rate::HalfRate3600x2450);
+let mut frame = [0u8; MAX_FRAME_BYTES];
+let mut pcm = [0i16; FRAME_SAMPLES];
+
+let n = tx.encode_into(&pcm, &mut frame).unwrap();   // n == 9
+rx.decode_into(&frame[..n], &mut pcm).unwrap();
+```
 
 ```bash
 cargo run --release --example vocoder_demo      # the API, step by step
@@ -68,7 +83,11 @@ store, see [`docs/wire_formats_and_storage.md`](./docs/wire_formats_and_storage.
 
 - `encode_stream`, `decode_stream`: iterate over a whole buffer.
 - `LiveEncoder`, `LiveDecoder`: accept chunks of any size and return the frames
-  each chunk completes.
+  each chunk completes (`push`), or hand them to a closure without allocating
+  (`push_with`).
+- Every per-frame method has an `_into` form that writes into a caller's
+  buffer: `encode_into`, `decode_into`, `decode_soft_into`, `encode_info_into`,
+  `decode_info_into`, `Transcoder::transcode_into`.
 - `decode_soft`, `decode_stream_soft`: decode from per-bit soft decisions
   (`i8`, positive for a 1) when the demodulator provides them.
 - `encode_info`, `decode_info`: skip the wire layer and exchange the info

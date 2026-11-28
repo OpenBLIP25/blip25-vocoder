@@ -87,7 +87,7 @@
 //!
 //! [`fec`] holds the FEC primitives the wire formats share, and
 //! [`enhancement`] the optional post-decode filter chain. `src/generated/` is
-//! not a module: it holds the Annex tables (B–T), transcribed from the
+//! not a module: it holds the Annex tables (E–T), transcribed from the
 //! standard and `include!`d by the wire layers that index them.
 //!
 //! ## Cargo features

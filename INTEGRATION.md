@@ -172,9 +172,11 @@ through `decode_bits` is synthesised as the tone and reports
 needs them: `halfrate::dequantize::classify_frame`, `parse_tone_frame`,
 `encode_tone_frame_info` and `tone_to_mbe_params`.
 
-On encode, `encode_pcm` does not currently produce tone frames. DTMF and single
-tones in the test corpus are encoded as voice frames. To send a tone frame,
-build it with `encode_tone_frame_info`.
+On encode, `encode_pcm` never turns audio into tone frames, by design. That is
+how the reference hardware behaves: a tone frame is sent when the radio has a
+tone event to signal, such as a keypad press, and not because a tone was heard
+in the microphone audio. DTMF or a single tone in the audio is encoded as
+voice. To send a tone frame, build it with `encode_tone_frame_info`.
 
 Full rate has no tone frame. A pure sine through the full-rate codec comes back
 with the same peak level and about 5 dB less RMS, because voiced harmonics are
