@@ -5,7 +5,7 @@ use crate::engine::encode::pitch::pitch_select;
 use crate::engine::encode::state::{SPEC_ROW_WORDS, S_SPEC, S_SPEC_EXP};
 use crate::engine::fixed::{high16, mul_q15, norm64, read_i32, sar64, shl64, shl_sat, up16};
 use crate::engine::math::{log2_at_q, log2_q};
-use crate::engine::quant::harmonic_dft;
+use crate::engine::quant::harmonic_dct;
 use crate::engine::vector::copy16;
 
 /// The views of the encoder state that [`slot_analysis`] reads. The reference
@@ -142,7 +142,7 @@ fn log_band_levels(out: &mut [i16], src: &[i16], exp: i16, tilt: i16) {
 /// - `mags[slot]`, floored at 1, is copied to `clamped`. This happens
 ///   unconditionally, before the activity gate.
 /// - The same eight words go through the 8-point harmonic cosine transform
-///   [`harmonic_dft`], keeping two coefficients. The flag is
+///   [`harmonic_dct`], keeping two coefficients. The flag is
 ///   `2·c1 + c0 < 0` — c0 is the slot's mean level and c1 its first cosine
 ///   moment, so the test is a spectral tilt with the tilt weighted twice.
 /// - The eight per-band accumulators come from the slot history `bands`:
@@ -189,7 +189,7 @@ fn slot_band_weights(
     }
 
     copy16(out, m, 8);
-    harmonic_dft(out, 8, 2, cos_tbl);
+    harmonic_dct(out, 8, 2, cos_tbl);
 
     let t = ((out[0] as i32) << 16) >> 1;
     let t = if t == i32::MIN {

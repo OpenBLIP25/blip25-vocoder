@@ -213,8 +213,9 @@ pub(crate) fn scale_vec_shift(
 /// `-coef * q` is formed in Q30 (the negation of `0x80000000` folding to
 /// `0x7fffffff`), each element's product is added to it at the same scale,
 /// and the sum goes through `shl_sat(_, 1)` so the result saturates rather
-/// than wrapping; the high word is stored. Used to mean-remove and gain-scale
-/// a spectral-amplitude vector. **`n == 0` faults in the divide.**
+/// than wrapping; the high word is stored. Both amplitude coders use it on
+/// the resampled previous envelope, passing [`resample_lerp`]'s sum as `num`.
+/// **`n == 0` faults in the divide.**
 ///
 /// Reference routine: `0x10312400`.
 pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
@@ -450,8 +451,9 @@ pub(crate) fn normalise_to_exp(dst: &mut [i16], src: &[i16], n: u16, exp: &mut i
 /// [`normalise_to_exp`] with `dst == src`, which is how the reference calls it.
 ///
 /// [`shift_copy16`] is an element-wise map, so applying the same shift over
-/// one buffer is bit-identical to running it from a copy — and it saves the
-/// copy, which for the analysis window is half a kilobyte of stack.
+/// one buffer is bit-identical to running it from a copy, and saves the copy.
+/// The shift is the negated block exponent and so never negative; the
+/// right-shift arm below is not reached.
 #[inline]
 pub(crate) fn normalise_to_exp_inplace(v: &mut [i16], n: u16, exp: &mut i16) {
     let e = norm_exp_absmax(v, n) as u16;
@@ -888,8 +890,10 @@ pub(crate) fn cplx_mag_sq_x2(dst: &mut [i32], src: &[i16], n: i16) {
 /// Resample a 56-entry envelope onto `n` output points by
 /// linear interpolation, returning the summed output.
 ///
-/// The step between outputs is `(0x40000/n) · (p << 9) / 2^11`, where `p` is
-/// the low seven bits of `phase` read as signed. It is held with 16
+/// The step between outputs is `src_len / n`: both callers pass the source
+/// envelope's harmonic count as `src_len`. It is formed as
+/// `(0x40000/n) · (p << 9) / 2^11`, where `p` is the low seven bits of
+/// `src_len` read as signed, and held with 16
 /// fractional bits, so the high word of the running position is the table
 /// index `i` and the low word the interpolation fraction; the first output is
 /// taken one step in. Each output is `t[i-1]·(1-f) + t[i]·f`, formed in Q31
@@ -904,9 +908,9 @@ pub(crate) fn cplx_mag_sq_x2(dst: &mut [i32], src: &[i16], n: i16) {
 /// the divide first.
 ///
 /// Reference routine: `0x10311910`.
-pub(crate) fn resample_lerp(out: &mut [i16], n: u16, table: &[i16], phase: i16) -> i32 {
+pub(crate) fn resample_lerp(out: &mut [i16], n: u16, table: &[i16], src_len: i16) -> i32 {
     let d = div32_half(0x8_0000, n as i16) as i16 as i32;
-    let t = ((((phase as i32) << 0x19) >> 0x10) as i16) as i32;
+    let t = ((((src_len as i32) << 0x19) >> 0x10) as i16) as i32;
     let step = d.wrapping_mul(t).wrapping_mul(2) >> 0xc;
     if (n as i16) <= 0 {
         return 0;
@@ -950,8 +954,10 @@ pub(crate) fn resample_lerp(out: &mut [i16], n: u16, table: &[i16], phase: i16) 
 /// `high16(2·(src[i]·(0x8000 - f) + src[i+1]·f))`, i.e. a Q15 crossfade. The
 /// endpoints are copied exactly rather than interpolated.
 ///
-/// Domain: `n >= 1`; `n == 0` gives a zero divisor. `src` must hold at least
-/// `m + 2` words — the last interior step can index `src[m+1]`.
+/// Domain: `n >= 1`; `n == 0` gives a zero divisor. `src` must hold `m + 1`
+/// words: the step is truncated, never rounded up, so for positive `m` the
+/// last interior point reads no further than `src[m]`, which the final copy
+/// reads anyway.
 ///
 /// Reference routine: `0x10318960`.
 #[inline(never)]

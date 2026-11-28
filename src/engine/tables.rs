@@ -3,6 +3,14 @@
 //! Extracted mechanically from the reference image's data section — do not edit
 //! by hand. Each table is annotated with the address it came from so it can be
 //! re-checked against the original.
+//!
+//! The arrays are cut to the span their consumers index, not to the image's
+//! table boundaries, so several overlap: [`BLOB`] begins with [`COS512`] and
+//! [`SUBMODE`] is its words 512..520; [`SUBBAND_WINDOW`] and [`DCT160`] start
+//! inside [`INTERP7X16`]; [`BLOCK_LENS`] starts at word 40 of [`FB_WINDOW`];
+//! [`HOC_LOADING`] starts at word 9 of [`HOC_WEIGHT`] and runs into
+//! [`NIBBLES`], which in turn runs on over the tables from `0x10381720`;
+//! [`BIT_ALLOC`] and [`PARTITIONS`] share an address.
 
 /// `0x1037f978` — 512 x `i16`.
 pub const COS512: [i16; 512] = [

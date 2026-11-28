@@ -249,7 +249,7 @@ pub(crate) fn div32_sat15(num: i32, den: i16) -> i32 {
 /// exponent.
 ///
 /// The mantissa is normalised so bit 30 is set, giving `m` in [0.5, 1) as Q15,
-/// then a two-term polynomial `((c1*m + c0)*m + k)` approximates `sqrt(m)`. An
+/// then a quadratic `((c1*m + c0)*m + k)` approximates `sqrt(m)`. An
 /// odd exponent is absorbed by an extra multiply by 0xb504 (= 46340/65536 =
 /// 1/sqrt(2)) and the exponent becomes `(e + 1) >> 1`. Result is returned in
 /// the high half with the low 16 bits cleared; `x == 0` returns 0 and leaves
@@ -396,9 +396,8 @@ pub(crate) fn compare_scaled(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
 /// whole multiple of 65536, saturating.
 ///
 /// Returned with the low 16 bits cleared, so the caller reads the high half as
-/// an integer count: this is `ceil()` in the block-floating-point domain, used
-/// where a length or harmonic count must not be under-estimated. Rounding up is
-/// done by adding 0xffff before truncating; only that add is saturated, the
+/// an integer: this is `ceil()` in the block-floating-point domain. Rounding up
+/// is done by adding 0xffff before truncating; only that add is saturated, the
 /// shift itself is not.
 ///
 /// Reference routine: `0x1030aec0`.
@@ -440,8 +439,8 @@ fn hi16_at_exp(x: i32, exp: i16) -> i32 {
 /// subtracts it from `x`, and shifts the remainder by `exp`. The adjustment is
 /// unconditional for a negative value, so it is truncation towards zero only
 /// when there is a fraction to drop; an exactly representable negative value
-/// is still moved up by one. Used to split a wide accumulator into mantissa
-/// and residual for extended-precision multiplies.
+/// is still moved up by one. The decoder's two callers use it to take the
+/// fractional part of a phase and of a filter output.
 ///
 /// Reference routine: `0x1030b230`.
 pub(crate) fn frac_at_exp(x: i32, exp: i16) -> i32 {
@@ -480,8 +479,9 @@ pub(crate) fn frac_at_exp(x: i32, exp: i16) -> i32 {
 ///
 /// `*out_int` is [`scale_ceil16`] of `x` at `exp`, i.e. `ceil(x * 2^(exp-15))`.
 /// `*out_frac` is the difference between that integer and the un-rounded value,
-/// scaled by 2^15 — a Q15 measure of how much the ceiling over-shot. Used where
-/// a harmonic count must be an integer but the residual phase still matters.
+/// scaled by 2^15 — a Q15 measure of how much the ceiling over-shot. The
+/// voiced synthesiser uses it for the first sample index of a span and the
+/// phase left over.
 ///
 /// Reference routine: `0x10319000`.
 pub(crate) fn ceil_and_residual(out_int: &mut i16, out_frac: &mut i16, x: i16, exp: i16) {
@@ -493,14 +493,16 @@ pub(crate) fn ceil_and_residual(out_int: &mut i16, out_frac: &mut i16, x: i16, e
     *out_frac = ((((n as i32) << 16).wrapping_sub(shifted)).wrapping_shl(15) >> 16) as i16;
 }
 
-/// `a + 1/d`, split into an integer part and a Q15 remainder.
+/// `a + 2^19 / d`, split into an integer part and a Q15 remainder.
 ///
 /// `d` is normalised, 1.0 (`0x40000000` at exponent 1) is divided by it
-/// with [`div_norm`], the reciprocal is added to the block-floating value
+/// with [`div_norm`] under an exponent bias of −4 that reads the plain word
+/// `d` as `d · 2^-19`, the reciprocal is added to the block-floating value
 /// `a@a_exp`, and the sum is then split: `int_out` is its integer part
 /// (via [`hi16_at_exp`], which truncates towards −∞) and `frac_out` the
-/// leftover fraction scaled to Q15. This is how a pitch period is turned into
-/// an integer lag plus a fractional phase.
+/// leftover fraction scaled to Q15. The voiced synthesiser uses it for the
+/// last sample index of a span: a start position plus the reciprocal of a
+/// step.
 ///
 /// **A zero `d` faults inside the divide.**
 ///
@@ -525,16 +527,19 @@ pub(crate) fn add_recip_split(int_out: &mut i16, frac_out: &mut i16, a: i16, a_e
     *frac_out = high16(shifted.wrapping_sub((hi as i32) << 16).wrapping_shl(0xf));
 }
 
-/// The Q15 ratio `num / den`, both given as plain `i16`.
+/// The integer quotient `num / den`, rounded to nearest, both operands given
+/// as plain `i16`.
 ///
-/// Both operands are normalised to Q30 with a -4 exponent bias, divided by
-/// [`div_norm`], and the quotient is shifted by the resulting exponent less 15
-/// and rounded to nearest ([`shift_round16`]). **A zero `den` faults** inside
-/// the divide, exactly as in the reference.
+/// Both operands are normalised with the same −4 exponent bias, which cancels,
+/// and divided by [`div_norm`]; the quotient `q@e` is then brought to an
+/// integer by shifting its high-word form by `e − 15` and rounding half up
+/// ([`shift_round16`]). The result is a whole number, not a Q15 fraction:
+/// `(1, 2)` gives 1 and `(1000, 3)` gives 333. **A zero `den` faults** inside
+/// the divide.
 ///
 /// Reference routine: `0x103196a0`.
 #[inline(never)]
-pub(crate) fn ratio_q15(num: i16, den: i16) -> i32 {
+pub(crate) fn ratio_round(num: i16, den: i16) -> i32 {
     let dv = (den as i32) << 16;
     let nd = if dv == 0 { 0u16 } else { norm_scan(dv) as u16 };
     let dm = ((dv.wrapping_shl(nd as u32 & 0x1f)) >> 16) as i16;
@@ -606,14 +611,14 @@ pub(crate) fn one_minus_ratio(num: i16, num_exp: i16, den: i16, den_exp: i16) ->
 
 /// One minus the ratio of a value to a tail sum, in Q15.
 ///
-/// The words of `tail` from `off = floor(hint · 2^(hint_exp - 16)) + 1` up to
-/// index 32 are summed with [`sum_i16`]; a non-positive sum short-circuits to
-/// `0x7fff`. Otherwise `num@num_exp` is divided by that sum with [`div_norm`]
-/// and the Q15 result is subtracted from `0x7fff`. A quotient whose exponent
-/// is positive — i.e. a ratio of 1 or more — returns 0, and, as in
-/// [`one_minus_ratio`], one that shifts to exactly `0x80000000` returns
-/// `0xfffe`. Used to turn "how much of the band energy is accounted for" into
-/// a voicing measure.
+/// The words `tail[off..32]`, with `off = floor(hint · 2^(hint_exp - 16)) + 1`,
+/// are summed with [`sum_i16`]; a non-positive sum short-circuits to `0x7fff`.
+/// Otherwise `num@num_exp` is divided with [`div_norm`] by that sum, taken as
+/// a 32-bit mantissa at exponent 0, and the Q15 result is subtracted from
+/// `0x7fff`. A quotient whose exponent is positive — i.e. a ratio of 1 or
+/// more — returns 0, and, as in [`one_minus_ratio`], one that shifts to
+/// exactly `0x80000000` returns `0xfffe`. The pitch search uses the result as
+/// a candidate's score.
 ///
 /// The offset must land inside `tail`; the reference does not check it and
 /// would read out of bounds for a wild `hint`.
@@ -656,7 +661,7 @@ pub(crate) fn unvoiced_ratio(
 /// `a / (b - a)` as a mantissa and exponent, capped at 100.
 ///
 /// Both operands are normalised, divided with [`div_norm`], and the quotient is
-/// accepted only if its exponent is below 8 — i.e. the ratio is under 256. At
+/// accepted only if its exponent is below 8 — i.e. the ratio is under 128. At
 /// exponent exactly 7 the mantissa is capped at `0x6400`, which with that
 /// exponent is 100.0; every rejected case returns that same cap with exponent 7.
 /// A negative (normalised) numerator yields 0 rather than a negative percentage.

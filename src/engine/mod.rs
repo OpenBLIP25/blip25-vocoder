@@ -1,9 +1,9 @@
 //! The codec core — encoder and decoder.
 //!
 //! Allocation-free, dependency-free, `no_std`-clean, and bit-exact with the
-//! reference software vocoder ([`golden`] replays 800 captured decode frames
-//! and 2568 captured encode frames — both rates, synthetic programme and real
-//! speech — and demands exact equality).
+//! reference software vocoder (the `golden` tests replay 800 captured decode
+//! frames and 2568 captured encode frames — both rates, synthetic programme
+//! and real speech — and demand exact equality).
 //!
 //! Both rates are one fixed-point engine selected by a mode flag:
 //! [`Mode::HalfRate`] is half-rate, 49 payload bits per 20 ms frame;
@@ -18,7 +18,8 @@
 //! ```ignore
 //! let mut d = Decoder::new(Mode::HalfRate);
 //! let mut pcm = [0i16; 160];
-//! d.decode(&bits, &mut pcm);      // bits: one payload bit per i16
+//! // bits: one payload bit per i16
+//! d.decode_with_status(&bits, FrameStatus::CLEAN, &mut pcm);
 //!
 //! let mut e = Encoder::new(Mode::HalfRate);
 //! let mut bits = [0i16; 49];
@@ -97,7 +98,8 @@ const HALF: usize = 80;
 /// the reference wrapper sizes it.
 const BITS_WORDS: usize = 256;
 
-/// Which of the two codecs a [`Decoder`] runs.
+/// Which of the two codecs a [`Decoder`], [`Encoder`] or [`SpectrumProbe`]
+/// runs.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Mode {
     /// Full rate — P25 Phase 1 / FDMA, 88 payload bits per frame. TIA-102.BABA-A
@@ -162,7 +164,7 @@ pub enum Frame {
 /// error count — is **inert**: no value changes a single output sample in
 /// either codec, swept across its full range.
 ///
-/// Only two of the control block's 26 words are known to matter, so this type
+/// Because only those two words are known to matter, this type
 /// is `#[non_exhaustive]`: build it through [`FrameStatus::new`],
 /// [`FrameStatus::CLEAN`] or [`FrameStatus::LOST`] and adjust with
 /// [`FrameStatus::with_lost`] / [`FrameStatus::with_mute`], leaving room for a
@@ -359,9 +361,13 @@ impl Decoder {
     /// Decode one frame, telling the codec how badly the transport's FEC layer
     /// had to work on it.
     ///
-    /// This is the form to use on a real link. [`Decoder::decode`] is this with
-    /// [`FrameStatus::CLEAN`], which is correct only for frames that genuinely
-    /// arrived clean — it disables concealment.
+    /// This is the only decode entry point outside tests. The test-only
+    /// `Decoder::decode` is this with [`FrameStatus::CLEAN`], which is correct
+    /// only for frames that genuinely arrived clean — it disables concealment.
+    ///
+    /// `payload` and `pcm` are as described there: at least
+    /// [`Decoder::payload_bits`] one-bit words in, [`FRAME_SAMPLES`] samples
+    /// out, and the call panics if either slice is shorter.
     pub fn decode_with_status(
         &mut self,
         payload: &[i16],
