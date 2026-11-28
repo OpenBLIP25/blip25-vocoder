@@ -17,8 +17,8 @@ pub(crate) mod voicing;
 use crate::engine::bitpack::init_bit_alloc_and_agc;
 use crate::engine::decode::frame::{decode_frame_params, FrameTables};
 use crate::engine::decode::state::{
-    S_ALLOC, S_CTRL, S_FRAME_PARAMS, S_GIVEUP_PARAMS, S_HOLD_PARAMS, S_LEVEL, S_NOISE, S_NOMINAL_N,
-    S_PREV_PARAMS, S_SHAPE_EXP, S_TONE_LEVEL, S_TONE_RATE,
+    S_ALLOC, S_CTRL, S_FRAME_PARAMS, S_GIVEUP_PARAMS, S_HOLD_PARAMS, S_NOISE, S_NOMINAL_N,
+    S_PREV_PARAMS, S_SHAPE_EXP, S_TONE_CODE, S_TONE_LEVEL, S_TRACKED_W0,
 };
 use crate::engine::decode::synth::dec_synth_subframe;
 use crate::engine::fixed::rand_step;
@@ -31,9 +31,10 @@ use crate::engine::vector::{copy16, fill16};
 pub(crate) struct DecTables<'a> {
     /// The frame decoder's codebooks; see [`FrameTables`].
     pub frame: FrameTables<'a>,
-    /// `0x10381c18` — 10 Hilbert / differentiating taps.
+    /// `0x10381c18` — the ten Hilbert-transformer taps, `18411 / (2k + 1)`.
     pub hilbert: &'a [i16],
-    /// `0x10381c30` — 81 × `round(32767·sqrt(i/80))`.
+    /// `0x10381c30` — `32767·sqrt(i/80)` for `i` in `0..=80`, the noise
+    /// synthesis window.
     pub sqrt_tbl: &'a [i16],
 }
 
@@ -42,18 +43,18 @@ pub(crate) struct DecTables<'a> {
 /// Offsets are byte offsets from the state base; `state.rs` names them.
 ///
 /// 1. Zero the first `0x3f4` words (`0x7e8` bytes), the whole live state.
-/// 2. Seed the level tracking: the shared level estimate's exponent at `+0x7c2`
-///    to −30 and the tracked spectral level at `+0x7be` to `0x1c94`.
+/// 2. Seed the two trackers: the spectral-energy estimate's exponent at
+///    `+0x7c2` to −30 (its mantissa at `+0x7c0` stays zero) and the tracked
+///    fundamental at `+0x7be` to `0x1c94`.
 /// 3. Call [`frame_size_class`] on 0x20 and discard the result, as the
 ///    reference does. The call has no side effects.
-/// 4. Cache the tone that flag `0x4000` replays: channel-unit length `0x20` at
+/// 4. Cache the tone that flag `0x4000` replays: tone code `0x20` at
 ///    `+0x79c`, and at `+0x79e` its level, [`gain_for_rate`] at −10 dB.
 /// 5. Initialise the hold and give-up parameter blocks at `+0x470` and `+0x4f8`
 ///    to a silence frame ([`init_param_block`]).
-/// 6. Prime the 0x54-word noise buffer at `+0x64a` by stepping the generator
+/// 6. Prime the 0x54-word noise ring at `+0x64a` by stepping the generator
 ///    whose seed is at `+0x648` ([`rand_step`]) 84 times. The seed word was
-///    just zeroed, so the noise sequence is the same after every `dec_init`;
-///    that is why a decode is reproducible.
+///    just zeroed, so the noise sequence is the same after every `dec_init`.
 /// 7. Build the bit-allocation descriptor at `+0x7a0` for `mode` (0 = IMBE,
 ///    anything else AMBE half rate) and reset the previous-frame block at
 ///    `+0x580` ([`init_bit_alloc_and_agc`]).
@@ -64,9 +65,9 @@ pub(crate) struct DecTables<'a> {
 pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
     fill16(state, 0, 0x3f4);
     state[S_SHAPE_EXP] = -0x1e;
-    state[S_LEVEL] = 0x1c94;
+    state[S_TRACKED_W0] = 0x1c94;
     let _ = frame_size_class(0x20);
-    state[S_TONE_RATE] = 0x20;
+    state[S_TONE_CODE] = 0x20;
     {
         let mut g: i16 = 0;
         let _ = gain_for_rate(&mut g, 0x20, -10);
@@ -90,10 +91,12 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
 /// Initialise a parameter block to the silence frame that the hold and give-up
 /// blocks start out as.
 ///
-/// Word 0 is 2, the silence class. The rest is tag `0xff`, `L = 14`, cleared
-/// voicing dibits, `w0 = 0x4000`, word 7 zero, all 56 magnitude words `0x6666`,
-/// the 32-bit field at words 0x40/0x41 cleared and word 0x42 set to −18. Word
-/// 3 is not written.
+/// Word 0 is 2, the silence class. The rest is tone code `0xff` (none),
+/// `L = 14`, cleared voicing dibits, `w0 = 0x4000`, word 7 zero, all 56
+/// magnitude words `0x6666`, words 0x40/0x41 cleared and word 0x42, the
+/// magnitudes' block exponent, set to −18: the block is in the linear form
+/// the synthesiser leaves behind, not the log form a decoder writes. Word 3
+/// is not written.
 ///
 /// Reference routine: `0x1030c920`.
 #[inline(never)]
@@ -114,8 +117,8 @@ fn init_param_block(s: &mut [i16]) {
 /// `dec_ctrl(state, ctrl)`: latch the caller's 52-byte control block into the
 /// decoder state at `+0x614` ([`S_CTRL`]).
 ///
-/// The effect is a flat 26-word copy. The reference performs it in five pieces
-/// (14 words, three single words, 7 words, two single words), and that shape is
+/// The effect is a flat 26-word copy. The reference performs it in pieces (14
+/// words, three single words, 7 words, two single words), and that shape is
 /// kept.
 ///
 /// Reference routine: `0x10309d80`.
@@ -143,24 +146,25 @@ fn clamp_half_frame(n: i16) -> i16 {
 /// The decode entry point. A 20 ms frame is two calls, `half = 0` then
 /// `half = 1`; the payload is consumed by the first and ignored by the second.
 ///
-/// 1. Clamp `n` to `[76, 84]` and publish the nominal half-frame length 0x50
-///    at `+0x170`.
+/// 1. Clamp `n` to `[76, 84]` and write 0x50 to `+0x170`.
 /// 2. `half == 0`: zero a scratch parameter block and run
 ///    [`decode_frame_params`], which decodes the payload into the state's block
 ///    at `+0x3e8` and fills the scratch block with what this half-frame should
-///    play — or substitutes the hold / give-up block when the frame is
-///    unusable. Then synthesise from the scratch block. The return value is
+///    play — or puts the hold / give-up block in both when the frame is not
+///    decoded. Then synthesise from the scratch block. The return value is
 ///    the **frame disposition**: 2 speech, 0 silence, `0x8002` signalling tone,
 ///    `0x20` repeat.
 /// 3. `half != 0`: synthesise straight from the state's block and return 0.
 ///    Nothing is decoded, so a caller cannot learn a disposition from the
 ///    second half-frame.
 ///
-/// `pcm` receives `n` samples. `bits` is the payload, one bit per word, most
-/// significant first. `rate` selects the AMBE sub-mode (`0..=6`) and is ignored
-/// for IMBE. `flags` is the forcing word — bit 2 repeat, bit 3 mute, bit 14
-/// replay the cached tone — which is OR-ed with the control block's own forcing
-/// word inside. `t` supplies the constant tables.
+/// `pcm` receives `n` samples (the clamped count). `bits` is the payload in
+/// channel order, one bit per word; the decoder de-interleaves it in place.
+/// `rate` selects the AMBE sub-mode (`0..=6`) and is ignored for IMBE. `flags`
+/// is the forcing word — bit 2 repeat, bit 3 mute, bit 14 replay the cached
+/// tone — which is OR-ed with the control block's own forcing word inside. `t`
+/// supplies the constant tables. The crate's own wrapper always passes
+/// `n = 80`, `rate = 0` and `flags = 0`.
 ///
 /// `state` must be at least `DEC_STATE_WORDS` long and initialised by
 /// [`dec_init`] before the first call.

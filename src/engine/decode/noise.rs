@@ -14,25 +14,27 @@ use crate::engine::vector::{
 /// that each unvoiced harmonic band carries the amplitude the parameters ask
 /// for, transformed back, and overlap-added into the caller's accumulator:
 ///
-/// 1. The transform length is the smallest power of two at least `n`, floored
-///    at 256; it is 256 for every `n` the decoder uses (a half-frame is at
-///    most 84 samples). The `0x50`-point `sqrt(i/80)` table `sqrt_tbl` (at
-///    `0x10381c30`) is resampled onto `n + 1` points ([`resample_linear`]) to
-///    give the synthesis window.
+/// 1. The transform length is 256, or for `n > 128` the smallest power of two
+///    that holds the `2n` windowed samples; it is 256 for every `n` the
+///    decoder uses (a half-frame is at most 84 samples). The table `sqrt_tbl`
+///    (at `0x10381c30`), `sqrt(i/80)` for `i` in `0..=80`, is resampled onto
+///    `n + 1` points ([`resample_linear`]) to give the synthesis window.
 /// 2. A class-3 (tone) frame has no noise component at all: the ring and the
 ///    spectrum are simply zeroed and the exponent is 0.
 /// 3. Otherwise [`window_overlap`] draws `2n` windowed noise samples from the
 ///    ring — refilling it from the generator seeded at `st[0]` — the forward
 ///    real FFT runs, [`shape_noise_bands`] imposes the band amplitudes, and
 ///    the inverse real FFT returns to the time domain.
-/// 4. [`correlate_and_shift`] overlap-adds the result into `acc` and reloads
+/// 4. [`overlap_add_noise`] overlap-adds the result into `acc` and reloads
 ///    the `0x54`-word history at `st[0x55]`.
 ///
 /// `st` is the noise state in words: `[0]` the generator seed, `[1..0x55]` the
 /// excitation ring, `[0x55..0xa9]` the overlap history, `[0xa9]` its block
-/// exponent. `params` is the frame parameter block and `flags` its
-/// per-harmonic voicing tag vector. `zero_head` is the frequency below which
-/// the noise spectrum is cleared (the decoder passes its tracked fundamental).
+/// exponent. `params` is the parameter block, already in linear magnitudes,
+/// and `flags` its per-harmonic voicing tag vector: noise is made for the
+/// harmonics tagged 0. `zero_head` is the frequency, in `w0` units, below
+/// which the noise spectrum is cleared (the decoder passes its tracked
+/// fundamental).
 ///
 /// Domain: `1 <= n <= 0x54`, the length of the ring and of the history.
 ///
@@ -86,7 +88,7 @@ pub(crate) fn synthesise_noise_subframe(
     };
 
     let (head, tail) = st.split_at_mut(0xa9);
-    correlate_and_shift(
+    overlap_add_noise(
         acc,
         &spec,
         exp_out,
@@ -173,8 +175,10 @@ fn window_overlap(
 ///
 /// `spec` arrives holding `n` words of (real, imaginary) noise spectrum; `n`
 /// is the transform length. The band edges are walked with a Q16 accumulator
-/// stepping by `(w0 · n · 2) >> 4` — one step per harmonic, half-open, clamped
-/// to `n/2` — and for each harmonic `i`:
+/// stepping by `(w0 · n · 2) >> 4` — one harmonic spacing in bins — from a
+/// first edge at half a harmonic spacing, rounded to a bin; each edge is
+/// clamped to `n/2`. The bins below the first edge are cleared. Then for each
+/// harmonic `i`, whose band runs from one edge to the next:
 ///
 /// * `flags[i] != 0` (a band the voiced synthesiser renders) zeroes the
 ///   band's `2·count` words;
@@ -205,8 +209,8 @@ fn window_overlap(
 ///
 /// Returns the number of bands rescaled, i.e. the unvoiced ones.
 ///
-/// Domain: `w0 > 0` and `L` small enough that `L` band edges fit inside `n/2`
-/// — a clamped edge yields a zero-length band, which faults inside the RMS.
+/// Domain: `w0 > 0`. A band whose edges are both clamped to `n/2` is empty
+/// and nothing is written for it.
 ///
 /// Reference routine: `0x10318430`.
 fn shape_noise_bands(
@@ -250,11 +254,12 @@ fn shape_noise_bands(
     let mut idx = (acc >> 16) as i16 as u16;
     let mut ptr = fill_at(spec, 0, 0, idx.wrapping_mul(2) as i16);
 
-    let mut voiced_bands: i16 = 0;
+    let mut unvoiced_bands: i16 = 0;
     if 0 < st[2] {
         // The shift is `-(peak)` formed in 16 bits. `peak_exp_unflagged`
-        // only ever returns `-(30 - msb)`, i.e. `-30..=0`, so `sh` is
-        // non-negative and `shift32` never shifts right here.
+        // returns the negated normalisation shift of a positive 16-bit peak
+        // promoted to the high word, `-14..=0`, so `sh` is non-negative and
+        // `shift32` never shifts right here.
         let sh = (peak as i16).wrapping_neg();
         // One scratch for all bands: `scale_vec_shift` reads only
         // `src[..2*cnt]`, and those words are re-copied for every band that
@@ -305,7 +310,7 @@ fn shape_noise_bands(
                     e2,
                     total as i16,
                 );
-                voiced_bands = voiced_bands.wrapping_add(1);
+                unvoiced_bands = unvoiced_bands.wrapping_add(1);
             }
             ptr += (cnt as isize) * 2;
             i = i.wrapping_add(1);
@@ -326,7 +331,7 @@ fn shape_noise_bands(
         0,
         rem.wrapping_mul(2) as i16,
     );
-    // …and the DC region at the bottom.
+    // …and the bins below `zero_head` at the bottom.
     fill_at(
         spec,
         0,
@@ -335,7 +340,7 @@ fn shape_noise_bands(
     );
 
     *exp_out = st[0x42].wrapping_add(total as i16);
-    voiced_bands
+    unvoiced_bands
 }
 
 /// Overlap-add the new noise block against the saved tail of the last one,
@@ -353,7 +358,7 @@ fn shape_noise_bands(
 /// for the current term, so it must hold `n + 1` words.
 ///
 /// Reference routine: `0x103187f0`.
-fn correlate_and_shift(
+fn overlap_add_noise(
     acc: &mut [i32],
     src: &[i16],
     exp_new: i16,

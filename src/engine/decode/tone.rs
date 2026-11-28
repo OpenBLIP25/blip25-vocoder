@@ -1,5 +1,10 @@
 //! Signalling tones on the decode side: tone-frame payloads, detecting a tone
-//! in decoded speech parameters, and forcing a parameter block to a pure tone.
+//! in decoded speech parameters, and the synthesiser's fix-ups of a tone
+//! block.
+//!
+//! A tone code is word 1 of a parameter block (`0xff` when the block is not a
+//! tone). Codes `5..=0x7a` are single tones at `code · 31.25 Hz`; codes
+//! `0x80..=0xa3` are dual tones whose two harmonic slots come from a table.
 
 use crate::engine::bfp::{div32, div32_half, div_norm, sqrt_to_exp, sum_norm};
 use crate::engine::bitpack::read_field;
@@ -15,32 +20,33 @@ use crate::engine::vector::fill16;
 /// Decode a tone (signalling) frame from the payload bits and build the
 /// synthetic spectrum it describes.
 ///
-/// The frame carries, in payload order:
+/// The frame is read as it arrives, in channel order (the AMBE decoder does
+/// not de-interleave a tone frame):
 ///
 /// | field | bits | use |
 /// |---|---|---|
 /// | — | 6 | discarded (read only to advance the cursor) |
 /// | amplitude, high part | 6 | |
-/// | tone index | 8 × `n` | the same 8-bit index repeated `n` times |
+/// | tone code | 8 × `n` | the same 8-bit code repeated `n` times |
 /// | amplitude, low bit | 1 | |
 ///
 /// with `n = (alloc[2] - 13) >> 3` derived from the frame's payload length, so
-/// the tone index occupies whatever whole bytes are left after the 13 bits of
-/// amplitude and header. The repeats are a majority-style integrity check
-/// rather than a code: copy 0 is taken as the value, and the frame is rejected
-/// if the **high nibble** of copy 1 differs from copy 0 at all, or if the total
-/// Hamming distance from copy 0 over all later copies reaches 6. A rejected
-/// frame passes `-1` as the tone index, which
-/// [`pitch_config_init`] classifies as out of range and refuses.
+/// the tone code occupies whatever whole bytes are left after the 13 bits of
+/// amplitude and header: four copies in a 49-bit frame. The repeats are only
+/// an integrity check: copy 0 is taken as the value, and the frame is rejected
+/// if the **high nibble** of copy 1 differs from copy 0 at all, or if the
+/// total Hamming distance from copy 0 over all later copies reaches 6. A
+/// rejected frame passes `-1` as the tone code, which [`pitch_config_init`]
+/// refuses.
 ///
-/// The 7-bit amplitude `v` becomes the band level
-/// `((2·v - 17) · 0x78f2 · 256) >> 16` — a log-amplitude step of about 121
-/// units per code — and is used for both peaks of a dual-tone entry.
+/// The 7-bit amplitude `v` becomes the level
+/// `((2·v - 17) · 0x78f2 · 256) >> 16` — about 242 per code, i.e. 0.118 as a
+/// Q11 base-2 log magnitude — and is used for both peaks of a dual tone.
 ///
-/// On success (`pitch_config_init` returning 0) the freshly built 64-word
-/// config is also copied into `prev` by [`copy_params_spectrum`], so the
-/// interpolator sees the same spectrum on both half-frames. Returns the
-/// `pitch_config_init` status: 0 accepted, 4 rejected.
+/// On success (`pitch_config_init` returning 0) the freshly built block is
+/// also copied into `synth`, the first half-frame's block, by
+/// [`copy_params_spectrum`], so both half-frames play the same spectrum.
+/// Returns the `pitch_config_init` status: 0 accepted, 4 rejected.
 ///
 /// `bits`/`pos` are the payload and its bit cursor, `alloc` the bit-allocation
 /// descriptor, and `tbl` the constant blob based at `0x1037f978`.
@@ -51,7 +57,7 @@ use crate::engine::vector::fill16;
 /// Reference routine: `0x10310330`.
 pub(crate) fn decode_tone_frame(
     cfg: &mut [i16],
-    prev: &mut [i16],
+    synth: &mut [i16],
     bits: &[i16],
     pos: &mut i32,
     alloc: &[i16],
@@ -91,12 +97,12 @@ pub(crate) fn decode_tone_frame(
 
     let st = pitch_config_init(cfg, tone, level, level, 0, tbl) as u16 as i16;
     if st == 0 {
-        copy_params_spectrum(prev, cfg);
+        copy_params_spectrum(synth, cfg);
     }
     st
 }
 
-/// Decide whether the frame just decoded is a signalling tone, and if so
+/// Decide whether the IMBE frame just decoded is a signalling tone, and if so
 /// which one.
 ///
 /// The log-domain envelope in `p[8..8+L]` is exponentiated to linear magnitudes
@@ -107,43 +113,48 @@ pub(crate) fn decode_tone_frame(
 /// The decision has two arms.
 ///
 /// **Single-tone arm** — taken when the peak harmonic's voicing dibit
-/// ([`voiced_dibit`]) equals 1 and the peak lies at index ≤ 10. A
-/// peak-to-total threshold of `0x7fdf`, `0x7f5c` or `0x7eb8` (Q15: 0.99899,
-/// 0.99500, 0.98999) is chosen by the peak index, and the arm proceeds only
-/// if `thresh · total < peak`. The codeword search [`nearest_codeword`] then
-/// runs first over `prev_code` alone (when that is a single-tone code, below
-/// `0x80`) and then over a window derived from the peak index —
-/// `12.8·k + 1 … 12.8·(k+1)` in code units, `0xccc00` being 12.8 in Q16. The
-/// window is instead the fixed `0x14..=0x16`, the three low-frequency
-/// signalling codes, when the peak is harmonic 1, `prev_code` is one of those
-/// three, and either of the two older history words differs from the newest;
-/// that case also accepts any match within distance 16. Otherwise a Hamming
-/// distance of ≤ 1, or 2 with the code unchanged from the previous frame, is
-/// required. Whatever this arm decides, it does not fall through to the
+/// ([`voiced_dibit`]) equals 1 and the peak lies at index ≤ 10. The
+/// peak-to-total threshold is `0x7fdf` (Q15 0.99899) for a peak at index 0;
+/// otherwise `0x7eb8` (0.98999), or `0x7f5c` (0.99500) when the peak is at
+/// index 1 and the single-tone slot of `prev_code` is also 1. The
+/// arm proceeds only if `thresh · total < peak`; if not, the dual-tone arm is
+/// tried. The codeword search [`nearest_codeword`] then runs first over
+/// `prev_code` alone (when that is below `0x80`) and then over the codes
+/// whose slot is the peak index `k` — `floor(12.8·k) + 1 ..= floor(12.8·(k+1))`,
+/// `0xccc00` being 12.8 in Q16. The window is instead the fixed `0x14..=0x16`
+/// when the peak index is 1, `prev_code` is one of those three, and either of
+/// the two older history words differs from the newest; that case also
+/// accepts any match within distance 16. Otherwise a Hamming distance of ≤ 1,
+/// or 2 with the code unchanged from the previous frame, is required.
+/// Whatever the search decides, the function returns without trying the
 /// dual-tone arm.
 ///
-/// **Dual-tone arm** — otherwise the search runs over the whole dual-tone
-/// code range `0x80..=0xa3` (again trying `prev_code` first) and needs the
-/// same distance of ≤ 1, or 2 with the code unchanged. The winner's two
-/// harmonic legs (each counted only if its voicing dibit is 1) are summed,
-/// block-normalised, scaled by *L* and compared against the total times
-/// `min(sel, 0.9·L)`, where `sel` is `0x3200`, `0x3600` or `0x7800` by code
-/// range. The comparison is done at whichever side has the smaller exponent,
-/// which is why it appears twice with the shift on opposite operands.
+/// **Dual-tone arm** — the search runs over the whole dual-tone code range
+/// `0x80..=0xa3` (again trying `prev_code` first) and needs the same distance
+/// of ≤ 1, or 2 with the code unchanged. The winner's two harmonic legs (each
+/// counted only if its voicing dibit is 1) are summed, block-normalised,
+/// scaled by *L* and compared against the total times `min(sel, 0.9·L)`,
+/// where `sel` is 12.5, 13.5 or 30 (`0x3200`, `0x3600`, `0x7800` in Q10) for
+/// codes below `0x90`, below `0xa0`, and the rest. The comparison is done at
+/// whichever side has the smaller exponent, which is why it appears twice
+/// with the shift on opposite operands.
 ///
 /// On acceptance `p[0]` becomes 3 (tone frame), `p[1]` the code, and `p[3]`
-/// either the single harmonic index or the packed pair `hi << 8 | lo`.
-/// `p[1]` is pre-set to `0xff` (no tone) on every call.
+/// either the single harmonic index or the packed pair
+/// `slot(b = 0) << 8 | slot(b = 1)` of [`band_count_for_mode`]. `p[1]` is
+/// pre-set to `0xff` (no tone) on every call.
 ///
 /// `prev_code` is the previous frame's tone code. `hist` is the caller's
-/// three-word tone history: `hist[2]` is the received symbol pattern the
-/// codeword search matches, `hist[0..2]` the two previous symbols. `cos_tbl`
-/// is the shared table [`band_count_for_mode`] reads and `codewords` the
-/// table [`nearest_codeword`] searches.
+/// three-word status history: `hist[2]` is this frame's status word — the
+/// pitch code in the high byte, the voicing field narrowed to a byte in the
+/// low — which is the pattern the codeword search matches, and `hist[0..2]`
+/// are the two frames before it. `cos_tbl` is the blob
+/// [`band_count_for_mode`] reads and `codewords` the table
+/// [`nearest_codeword`] searches.
 ///
-/// Domain: `1 <= p[2] <= 56`, and `p[2]` must exceed both harmonic legs the
-/// tone table can name (23 is enough), because the scratch beyond `p[2]` is
-/// left uninitialised by the reference.
+/// Domain: `1 <= p[2] <= 56`. To match the reference `p[2]` must also exceed
+/// both harmonic legs the tone table can name (24 is enough), because the
+/// reference leaves the scratch beyond `p[2]` uninitialised; here it is zero.
 ///
 /// Coverage notes — the whole function is bit-exact against the reference,
 /// but four details are transcribed rather than *distinguished* by any input
@@ -348,7 +359,7 @@ pub(crate) fn detect_tone_frame(
 /// The voicing dibit of harmonic `k`, as [`detect_tone_frame`] extracts it:
 /// the 32-bit voicing word at `p[4..6]` is shifted right by `4 · t` where
 /// `t = round((k+1) · p[6] / 2^15)`, and the low two bits taken. `1` marks a
-/// voiced band, the only kind a tone can sit in.
+/// voiced band, the only kind the detector accepts a tone in.
 ///
 /// The shift count is formed and tested at 32 bits, so it uses
 /// [`shift32_wide`].
@@ -366,11 +377,12 @@ fn voiced_dibit(p: &[i16], k: i16) -> u8 {
 /// Nearest codeword by Hamming distance over the 10-bit table at
 /// `0x10381a60`.
 ///
-/// Scans entries `from..=to`, skipping any whose top six bits differ from
-/// `pattern` (the table stores a 6-bit tag in those bits), and keeps the entry
-/// with the fewest differing bits among the low ten. `*best` and `*best_idx`
-/// are only updated on a strict improvement, so the caller seeds `*best` with
-/// the incumbent distance and ties keep the earlier index.
+/// The table is indexed by tone code. Scans entries `from..=to`, skipping any
+/// whose top six bits differ from `pattern`, and keeps the entry with the
+/// fewest differing bits among the low ten. `*best` and `*best_idx` are only
+/// updated on a strict improvement, so the caller seeds `*best` with the
+/// incumbent distance and ties keep the earlier index. An empty range
+/// (`from > to`) changes nothing.
 ///
 /// Reference routine: `0x10315c60`.
 fn nearest_codeword(
@@ -401,24 +413,25 @@ fn nearest_codeword(
     }
 }
 
-/// Force a decoded parameter block to a pure signalling tone.
+/// Force a tone block's linear magnitudes to a pure tone. The synthesiser
+/// applies this to a tone block on an IMBE stream.
 ///
 /// The block's word 1 carries a *tone code*. [`frame_size_class`] classifies
 /// it and [`band_count_for_mode`] is asked twice, with `b = 0` and `b = 1`,
 /// for the pair of harmonic indices that carry the tone — for codes
 /// `0x80..=0xa3` those come straight out of the two-word-per-code table at
-/// `0x1037fdd0` (word 300 of `cos_tbl`), for the low codes they are computed
-/// arithmetically and both calls give the same index.
+/// `0x1037fdd0` (word `300 + 2·code` of `cos_tbl`), for the single-tone codes
+/// they are computed arithmetically and both calls give the same index.
 ///
-/// Every *other* harmonic magnitude in `p[8..]` is attenuated by
+/// Every *other* harmonic magnitude in `p[8..8+L]` is attenuated by
 /// `0xa3c / 2^16 = 0.04` (−28 dB), leaving only the tone pair. For the
-/// dual-tone codes `0x80..=0x9f` the two survivors are then replaced by their
-/// common RMS `sqrt(a² + b²)` (via [`sqrt_to_exp`], exponent 8 → 4), so the
-/// tone comes out with equal energy in both legs.
+/// dual-tone codes `0x80..=0x9f` the two survivors are then both replaced by
+/// their RMS, `sqrt((a² + b²) / 2)` (via [`sqrt_to_exp`], exponent 8 → 4),
+/// so the two legs come out equal.
 ///
-/// Finally, for the three single-tone signalling codes `0x14..=0x16` the
-/// fundamental in word 6 is re-derived as `(code · 2^20) / ((p[3]+1) · 256)`
-/// halved — [`div32_half`].
+/// Finally, for the three single-tone codes `0x14..=0x16` the fundamental in
+/// word 6 is re-derived as `(code · 2^20) / ((p[3]+1) · 256)` halved —
+/// [`div32_half`] — which is `code · 2^11 / (p[3] + 1)`.
 ///
 /// `p` is the parameter block: word 1 = tone code, word 2 = harmonic count
 /// *L*, word 3 = the tone's harmonic index, word 6 = fundamental, words
@@ -460,89 +473,94 @@ pub(crate) fn tone_frame_fixup(p: &mut [i16], cos_tbl: &[i16]) {
     }
 }
 
-/// Re-select the tracked harmonic from a type-3 pitch message.
+/// Keep a single tone on a harmonic consistent with the block before it. The
+/// synthesiser applies this to a tone block on an AMBE stream.
 ///
-/// `state` is the pitch tracker viewed as `i16` words: `[1]` is the pitch
-/// numerator (the channel-unit length the tracker is running at), `[3]` the
-/// currently selected harmonic index. `msg` is a four-word message: `[0]` must
-/// be the tag `3`, `[1]` the sender's channel-unit length, `[3]` the harmonic
-/// index the sender selected. Both lengths must classify to frame class 0
-/// ([`frame_size_class`]) or the message is ignored entirely.
+/// `params` is the tone block about to be synthesised: `[1]` is its tone
+/// code and `[3]` the harmonic index that carries the tone. `prev` is the
+/// block synthesised before it (the hold block), of which `[0]` (class),
+/// `[1]` (tone code) and `[3]` (harmonic index) are read. Nothing happens
+/// unless both codes are single-tone codes ([`frame_size_class`] 0) and `prev`
+/// is a tone block (class 3).
 ///
-/// If the sender's index is within one of ours *and* our own numerator is below
-/// `(idx + 1) · 16`, the sender's index is adopted verbatim. Otherwise the
-/// index is rescaled into our own numerator,
-/// `idx' = round(( (idx+1)·state[1] + msg[1]/2 ) / msg[1])`, and then walked
-/// **up** until `idx' · 16` exceeds `state[1]`; the value one below that is
-/// adopted. The rescale is [`div32`] and the `msg[1]/2` bias truncates toward
-/// zero.
+/// If the previous index is within one of ours *and* our code is below
+/// `(idx + 1) · 16`, the previous index is adopted as it is. Otherwise it is
+/// rescaled by the ratio of the two codes,
+/// `idx' = (idx + 1)·params[1] / prev[1]` rounded to nearest, and then walked
+/// **up** until `idx' · 16` exceeds `params[1]`; the value one below that is
+/// adopted. The rescale is [`div32`] and its `prev[1] / 2` rounding bias
+/// truncates toward zero. The `· 16` tests keep the fundamental
+/// [`select_harmonic`] derives, `code · 2^11 / (index + 1)`, below `0x8000`.
 ///
-/// `flags` is the one-hot harmonic flag array [`select_harmonic`] updates
-/// (the reference reaches it through the pointer at `state+0x80`).
+/// `tags` is the block's per-harmonic voicing tag vector, which
+/// [`select_harmonic`] updates (the reference reaches it through the pointer
+/// at `+0x80` of the block).
 ///
-/// Domain: `state[1] >= 0` (otherwise the walk never terminates) and the
-/// adopted index must land inside the 56-entry harmonic array.
+/// Domain: the adopted index must land inside the 56-entry harmonic arrays;
+/// nothing checks it.
 ///
 /// Reference routine: `0x1030ca70`.
-pub(crate) fn retune_from_pitch_msg(state: &mut [i16], flags: &mut [i16], msg: &[i16]) {
-    if frame_size_class(state[1]) != 0 {
+pub(crate) fn retune_tone_from_prev(params: &mut [i16], tags: &mut [i16], prev: &[i16]) {
+    if frame_size_class(params[1]) != 0 {
         return;
     }
-    if msg[0] != 3 {
+    if prev[0] != 3 {
         return;
     }
-    if frame_size_class(msg[1]) != 0 {
+    if frame_size_class(prev[1]) != 0 {
         return;
     }
 
-    let idx = msg[3];
-    let d = state[3].wrapping_sub(idx);
+    let idx = prev[3];
+    let d = params[3].wrapping_sub(idx);
     let d = if d < 0 { d.wrapping_neg() } else { d };
-    if d <= 1 && (state[1] as i32) < ((idx as i32) + 1) * 0x10 {
-        select_harmonic(state, flags, idx);
+    if d <= 1 && (params[1] as i32) < ((idx as i32) + 1) * 0x10 {
+        select_harmonic(params, tags, idx);
         return;
     }
 
     let num = ((idx as i32) + 1)
-        .wrapping_mul(state[1] as i32)
-        .wrapping_add((msg[1] as i32) / 2);
-    let mut e = div32(num, msg[1]) as u16 as u32;
-    while ((e as u16 as i16) as i32) * 0x10 <= state[1] as i32 {
+        .wrapping_mul(params[1] as i32)
+        .wrapping_add((prev[1] as i32) / 2);
+    let mut e = div32(num, prev[1]) as u16 as u32;
+    while ((e as u16 as i16) as i32) * 0x10 <= params[1] as i32 {
         e = e.wrapping_add(1);
     }
-    select_harmonic(state, flags, e.wrapping_sub(1) as u16 as i16);
+    select_harmonic(params, tags, e.wrapping_sub(1) as u16 as i16);
 }
 
-/// Move the "selected harmonic" marker to `idx` and recompute the fundamental
-/// and harmonic count.
+/// Move a single tone to harmonic `idx` and recompute the fundamental and
+/// harmonic count to suit.
 ///
-/// State layout (word indices): `[1]` the pitch numerator, `[3]` the currently
-/// selected harmonic index, `[2]` the harmonic count *L*, `[6]` the
-/// fundamental, `[8..]` a per-harmonic value array, and a pointer at `+0x80` to
-/// a parallel one-hot flag array (`flags`).
+/// `params` is the tone's parameter block (word indices): `[1]` the tone
+/// code, `[2]` the harmonic count *L*, `[3]` the harmonic index carrying the
+/// tone, `[6]` the fundamental, `[8..]` the magnitudes. `tags` is its
+/// per-harmonic voicing tag vector.
 ///
-/// The value stored for the old index is moved to `idx`, its flag cleared and
-/// the new one set, then `w0 = state[1] / (idx + 1)` is evaluated in block
-/// floating point and brought to Q15 (the `+4` on the exponent is the fixed
-/// `0x17 - 0xf - 4` Q-point change). *L* is raised to at least `idx + 1` and
-/// clamped to the codec's range `[9, 56]`.
+/// The magnitude at the old index is moved to `idx` (the old slot is
+/// zeroed), the old tag is cleared and the new one set to 1, then
+/// `w0 = code · 2^11 / (idx + 1)` is evaluated in block floating point and
+/// truncated, so that harmonic `idx + 1` of the new fundamental is still the
+/// tone's frequency. *L* is raised to at least `idx + 1` and clamped to the
+/// codec's range `[9, 56]`.
 ///
-/// Domain: `0 <= idx < 56` and `0 <= state[3] < 56`; the reference indexes both
-/// arrays unguarded, and `idx == -1` would fault in the divide.
+/// Domain: `0 <= idx < 56` and `0 <= params[3] < 56`; both arrays are indexed
+/// unguarded, and `idx == -1` would fault in the divide. `code` must be below
+/// `16·(idx + 1)` for `w0` to fit 16 bits.
 ///
 /// Reference routine: `0x1030d490`.
-fn select_harmonic(state: &mut [i16], flags: &mut [i16], idx: i16) {
-    let old = state[3] as usize;
-    let held = state[8 + old];
-    state[8 + old] = 0;
-    flags[old] = 0;
-    state[3] = idx;
-    state[8 + idx as usize] = held;
-    flags[state[3] as usize] = 1;
+fn select_harmonic(params: &mut [i16], tags: &mut [i16], idx: i16) {
+    let old = params[3] as usize;
+    let held = params[8 + old];
+    params[8 + old] = 0;
+    tags[old] = 0;
+    params[3] = idx;
+    params[8 + idx as usize] = held;
+    tags[params[3] as usize] = 1;
 
-    let num = up16(state[1]);
+    let num = up16(params[1]);
     let n1 = norm_bsr_or_zero(num) as u16;
-    let den = up16(state[3].wrapping_add(1));
+    let den = up16(params[3].wrapping_add(1));
     let n2 = norm_bsr_or_zero(den) as u16;
 
     let mut e: i16 = 0;
@@ -554,10 +572,10 @@ fn select_harmonic(state: &mut [i16], flags: &mut [i16], idx: i16) {
         &mut e,
     );
     e = e.wrapping_add(4);
-    state[6] = high16(shift32(up16(m), e));
+    params[6] = high16(shift32(up16(m), e));
 
-    if state[2] <= state[3] {
-        state[2] = state[3].wrapping_add(1);
+    if params[2] <= params[3] {
+        params[2] = params[3].wrapping_add(1);
     }
-    state[2] = state[2].clamp(9, 0x38);
+    params[2] = params[2].clamp(9, 0x38);
 }

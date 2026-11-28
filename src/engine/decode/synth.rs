@@ -2,15 +2,15 @@
 //! unvoiced synthesisers, and filter the sum into PCM.
 
 use crate::engine::decode::enhance::{
-    expand_log_mags, refine_mags, shape_spectrum_by_voicing, smooth_level_if_voiced,
-    spectral_slope, weight_harmonics_by_freq_sq,
+    enhance_spectrum, expand_log_mags, refine_mags, spectral_slope, track_w0_if_voiced,
+    weight_harmonics_by_freq_sq,
 };
 use crate::engine::decode::noise::synthesise_noise_subframe;
 use crate::engine::decode::state::{
-    S_ALLOC, S_GIVEUP_PARAMS, S_HISTORY, S_HOLD_PARAMS, S_LEVEL, S_NOISE, S_RESON, S_SHAPE_EXP,
-    S_SHAPE_MANT, S_SLOPE, S_VOICED,
+    S_ALLOC, S_GIVEUP_PARAMS, S_HISTORY, S_HOLD_PARAMS, S_NOISE, S_RESON, S_SHAPE_EXP,
+    S_SHAPE_MANT, S_SLOPE, S_TRACKED_W0, S_VOICED,
 };
-use crate::engine::decode::tone::{retune_from_pitch_msg, tone_frame_fixup};
+use crate::engine::decode::tone::{retune_tone_from_prev, tone_frame_fixup};
 use crate::engine::decode::voiced::synthesise_voiced_subframe;
 use crate::engine::decode::voicing::voicing_setup;
 use crate::engine::fixed::{mul_q15, read_i32, write_i32};
@@ -24,38 +24,41 @@ use crate::engine::vector::{fill16, round_block_i32};
 /// filters and rescales the result. In order:
 ///
 /// 1. **Conditioning**, skipped entirely when bit 0 of [`S_HISTORY`] is set
-///    (the frame was not decoded, so the block is a repeat that has already
-///    been through this step):
-///    * frame class 1 writes the spectral slope of the log magnitudes into
-///      the voiced state's phase-residual window at [`S_SLOPE`]
+///    (the frame was not decoded, so the block is a copy of the hold or
+///    give-up block, which has already been through this step):
+///    * frame class 1 writes the Hilbert transform of the log magnitudes
+///      into the voiced state's per-harmonic phase terms at [`S_SLOPE`]
 ///      ([`spectral_slope`]); every other class zeroes those 0x38 words;
 ///    * [`expand_log_mags`] turns the coded log magnitudes into linear
 ///      amplitudes with a common block exponent in word `0x42`;
-///    * class 1 additionally runs [`shape_spectrum_by_voicing`], which
-///      enhances the amplitudes and updates the running level estimate at
+///    * class 1 additionally runs [`enhance_spectrum`], which enhances the
+///      amplitudes and updates the running energy estimate at
 ///      [`S_SHAPE_MANT`] / [`S_SHAPE_EXP`];
 ///    * a class-2 block is saved into [`S_GIVEUP_PARAMS`].
 /// 2. **Voicing tags.** [`voicing_setup`] expands the block's voicing into a
 ///    0x38-word per-harmonic tag vector, a local here.
 /// 3. **Parameter fixups**, three mutually exclusive cases:
-///    * `params[1] == 0xff` is ordinary speech: on `half == 0` the tracked
-///      fundamental at [`S_LEVEL`] is advanced by [`smooth_level_if_voiced`],
-///      then [`weight_harmonics_by_freq_sq`] rolls off the harmonics below it
-///      and [`refine_mags`] attenuates the top of the band and renormalises
-///      the vector;
+///    * `params[1] == 0xff`, speech or silence: on `half == 0` the tracked
+///      fundamental at [`S_TRACKED_W0`] is advanced by
+///      [`track_w0_if_voiced`], then [`weight_harmonics_by_freq_sq`] rolls
+///      off the harmonics below it and [`refine_mags`] boosts the top of the
+///      band and renormalises the vector;
 ///    * otherwise word 1 is a tone code. When word 0 of the bit-allocation
-///      descriptor ([`S_ALLOC`]) is 1, the hold block at [`S_HOLD_PARAMS`] is
-///      treated as a pitch message ([`retune_from_pitch_msg`]); otherwise the
-///      block is forced to a pure tone ([`tone_frame_fixup`]).
-/// 4. **Synthesis** into an `n`-sample Q31 accumulator: the unvoiced bands via
-///    [`synthesise_noise_subframe`], then the voiced harmonics cross-faded in
-///    by [`synthesise_voiced_subframe`]. Both are given the tracked
-///    fundamental.
+///      descriptor ([`S_ALLOC`]) is 1, an AMBE stream, the tone's harmonic
+///      is kept consistent with the hold block at [`S_HOLD_PARAMS`]
+///      ([`retune_tone_from_prev`]); otherwise the block is forced to a pure
+///      tone ([`tone_frame_fixup`]).
+/// 4. **Synthesis** into an `n`-sample 32-bit accumulator: the unvoiced bands
+///    via [`synthesise_noise_subframe`], then the voiced harmonics cross-faded
+///    in by [`synthesise_voiced_subframe`], which reads the hold block as the
+///    previous half-frame. Both are given the tracked fundamental.
 /// 5. **Output**: the high-pass cascade [`resonator3`] runs over the
 ///    accumulator with its state at [`S_RESON`], and [`round_block_i32`]
-///    rounds Q31 at exponent `0x11` down to `i16` at exponent `0xf`.
+///    takes it from block exponent `0x11` to `i16` at exponent `0xf`: a left
+///    shift by two, rounding, and the high word, all saturating.
 /// 6. The block becomes the hold block ([`copy_params_reset_phase`] into
-///    [`S_HOLD_PARAMS`]), which the next call treats as the previous frame.
+///    [`S_HOLD_PARAMS`]), which the next call treats as the previous
+///    half-frame.
 ///
 /// **Tag pointers.** The reference keeps a pointer to the tag vector in words
 /// `0x40/0x41` of each block and reaches the tags through it; here the vector
@@ -69,8 +72,8 @@ use crate::engine::vector::{fill16, round_block_i32};
 ///
 /// `out` receives `n` PCM samples. `params` is the 0x44-word parameter block;
 /// `half` is 0 for the first half-frame of a frame. `hilbert`, `cos_tbl` and
-/// `sqrt_tbl` are the slope-filter taps, the shared cosine table and the noise
-/// window table.
+/// `sqrt_tbl` are the Hilbert-transformer taps, the blob that begins with the
+/// cosine table, and the noise window table.
 ///
 /// Domain: `1 <= n <= 84` — the accumulator holds 84 samples.
 ///
@@ -103,7 +106,7 @@ pub(crate) fn dec_synth_subframe(
             let count = params[2];
             let (phead, ptail) = params.split_at_mut(0x42);
             let (shead, stail) = state.split_at_mut(S_SHAPE_EXP);
-            shape_spectrum_by_voicing(
+            enhance_spectrum(
                 &mut phead[8..],
                 &mut ptail[0],
                 &mut shead[S_SHAPE_MANT],
@@ -127,21 +130,22 @@ pub(crate) fn dec_synth_subframe(
     if params[1] == 0xff {
         if half == 0 {
             let flags = read_i32(params, 4) as u32;
-            state[S_LEVEL] = smooth_level_if_voiced(state[S_LEVEL] as u16, params[6], flags) as i16;
+            state[S_TRACKED_W0] =
+                track_w0_if_voiced(state[S_TRACKED_W0] as u16, params[6], flags) as i16;
         }
-        weight_harmonics_by_freq_sq(params, state[S_LEVEL]);
+        weight_harmonics_by_freq_sq(params, state[S_TRACKED_W0]);
         refine_mags(params);
     } else if state[S_ALLOC] == 1 {
-        let (msg_lo, msg_hi) = state.split_at(S_HOLD_PARAMS);
-        let _ = msg_lo;
-        retune_from_pitch_msg(params, &mut tags, msg_hi);
+        let (hold_lo, hold) = state.split_at(S_HOLD_PARAMS);
+        let _ = hold_lo;
+        retune_tone_from_prev(params, &mut tags, hold);
     } else {
         tone_frame_fixup(params, cos_tbl);
     }
 
     // The accumulator starts at zero.
     let mut acc = [0i32; 84];
-    let level = state[S_LEVEL];
+    let tracked_w0 = state[S_TRACKED_W0];
 
     synthesise_noise_subframe(
         &mut acc,
@@ -149,7 +153,7 @@ pub(crate) fn dec_synth_subframe(
         &mut state[S_NOISE..],
         params,
         &tags,
-        level,
+        tracked_w0,
         sqrt_tbl,
     );
 
@@ -162,7 +166,7 @@ pub(crate) fn dec_synth_subframe(
             params,
             &tags,
             hi,
-            level,
+            tracked_w0,
             cos_tbl,
         );
     }
@@ -187,7 +191,7 @@ pub(crate) fn dec_synth_subframe(
 }
 
 /// The output high-pass: a DC blocker followed by a second-order section,
-/// over `n` Q31 samples.
+/// over `n` 32-bit samples.
 ///
 /// The first stage is `y1 = x - x' + 0x78ab·y1'` (a zero at DC, a pole at
 /// about 0.943); the second adds a double zero at DC and the pole pair
