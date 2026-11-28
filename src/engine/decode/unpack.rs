@@ -5,9 +5,10 @@ use crate::engine::bitpack::{
     ambe_bit_alloc, frame_bit_permute, imbe_bit_alloc, imbe_deinterleave, pack_bits_i16,
     read_field, unpack_nibbles,
 };
-use crate::engine::decode::conceal::{select_repeat_params, suppress_spectral_peaks};
+use crate::engine::decode::conceal::{first_half_params, suppress_spectral_peaks};
 use crate::engine::decode::state::{
-    C_CFG, C_ERROR_RATE, C_FRAMES, C_THRESH, PREV_STATUS, PREV_TONE_HIST, PREV_TRACK,
+    C_ERROR_RATE, C_ERR_COUNTS, C_ERR_SMOOTHED, C_ERR_TOTAL, PREV_STATUS, PREV_TONE_HIST,
+    PREV_TRACK,
 };
 use crate::engine::decode::tone::{decode_tone_frame, detect_tone_frame};
 use crate::engine::decode::voicing::{
@@ -23,16 +24,24 @@ use crate::engine::vector::copy16;
 
 /// Decode one AMBE half-rate frame's payload into a parameter block.
 ///
-/// The payload opens with a **6-bit frame-type code**, read *without*
-/// advancing the cursor ([`pack_bits_i16`]), which sorts the frame into four
-/// classes:
+/// `cur` receives the frame's parameters, which the second half-frame is
+/// synthesised from, and `synth` those of the first half-frame; `prev` is the
+/// previous decoded frame.
+///
+/// The first six payload bits are peeked without advancing the cursor
+/// ([`pack_bits_i16`]) and sort the frame into four classes:
 ///
 /// | code | class | meaning |
 /// |---|---|---|
 /// | `0x3f` | 3 | signalling tone |
 /// | `0x3e` | 2 | silence / comfort noise |
 /// | `< 0x3c` | 1 | ordinary speech |
-/// | `0x3c`, `0x3d` | 0 | reserved — rejected, returns 4 |
+/// | `0x3c`, `0x3d` | 0 | rejected, returns 4 |
+///
+/// The peek is taken in channel order, where a speech frame's first six bits
+/// are the top four bits of the pitch field followed by the top two of the
+/// voicing index ([`frame_bit_permute`]). A code below `0x3c` is therefore a
+/// 7-bit pitch code below 120.
 ///
 /// **Bit allocation first.** `alloc` is the 13-word allocation descriptor. A
 /// zero word 0 marks an IMBE descriptor, which is simply rebuilt as one
@@ -49,26 +58,27 @@ use crate::engine::vector::copy16;
 /// 2. `b0` bits: an index into the pre-baked voicing patterns
 ///    ([`voicing_from_table`]), which writes the dibit words of *both* blocks.
 ///    Class 2 clears them instead;
-/// 3. [`split_voiced_freq_code`] tries the pitch code as a joint frequency
-///    code across the two blocks' voiced bands. If it accepts, both blocks are
-///    forced to `w0 = 0x1079`, `L = 0x38`. If it rejects, the code is an
-///    ordinary pitch and [`fundamental_from_lag`] turns it into `w0` and `L`;
+/// 3. [`split_voiced_freq_code`] accepts when neither block has a voiced band
+///    (low dibit bit) and at least one has a pulsed band (high dibit bit).
+///    Such a frame needs no pitch, and the pitch code is taken apart into
+///    the two blocks' word 7, which places their pulses; both blocks are
+///    then forced to `w0 = 0x1079`, `L = 0x38`. Otherwise both word 7s are
+///    zeroed, the code is an ordinary pitch, and [`fundamental_from_lag`]
+///    turns it into `w0` and `L`;
 /// 4. the gain and amplitude coder ([`code_gain_and_amplitudes`]) consumes the
 ///    rest of the payload;
 /// 5. [`suppress_spectral_peaks`] post-processes the envelope.
 ///
-/// **Tone (class 3).** [`decode_tone_frame`] does the whole frame. A non-zero
-/// status is returned straight to the caller.
+/// **Tone (class 3).** [`decode_tone_frame`] does the whole frame, reading it
+/// in channel order. A non-zero status is returned straight to the caller.
 ///
-/// **Tail, common to every accepted frame.** [`select_repeat_params`] decides
-/// what `synth` should actually play and [`copy_params_padded`] promotes `cur`
-/// to `prev`. The frame tracker `prev[PREV_TRACK]` is set to −3 on every exit,
-/// including the rejected ones: the AMBE decoder never counts with it, and
-/// only keeps it pinned so that an IMBE frame arriving on the same stream
-/// starts from a known value.
+/// **Tail, common to every accepted frame.** [`first_half_params`] completes
+/// `synth` and [`copy_params_padded`] promotes `cur` to `prev`. The counter
+/// `prev[PREV_TRACK]` is set to −3 on every exit, including the rejected
+/// ones; only the IMBE decoder counts with it.
 ///
-/// Returns 0 on success, 4 for a reserved frame-type code, or the tone
-/// decoder's own status.
+/// Returns 0 on success or 4 for a rejected frame: a reserved code, or a tone
+/// frame the tone decoder refused.
 ///
 /// Domain: `alloc[0] != 0` (an AMBE descriptor) for classes 1–3 —
 /// [`frame_bit_permute`]'s fixed 35-bit first pass and [`decode_tone_frame`]'s
@@ -105,7 +115,7 @@ pub(crate) fn decode_frame_ambe(
     }
 
     let mut pos: i32 = 0;
-    // The frame-type code is a peek: `pack_bits_i16` does not move the cursor.
+    // A peek: `pack_bits_i16` does not move the cursor.
     let code = pack_bits_i16(bits, 6) as i16;
 
     let class: i16 = if code as u16 == 0x3f {
@@ -147,13 +157,12 @@ pub(crate) fn decode_frame_ambe(
             write_i32(cur, P_VOICE, m_cur as i32);
         }
 
-        // The pitch code is also the joint frequency code;
-        // `split_voiced_freq_code` may rewrite it, and whatever it leaves is
-        // what the pitch conversion below sees.
+        // With `enable == 0`, as here, `split_voiced_freq_code` only reads
+        // the code, so the pitch conversion below sees the field as read.
         let split = split_voiced_freq_code(&mut lag, synth, cur, 0, 0, alloc[5] as u16 as u32, 0);
 
         if split != 0 {
-            // The two writes into `synth` have no effect: `select_repeat_params`
+            // The two writes into `synth` have no effect: `first_half_params`
             // rewrites `synth[2]` and `synth[6]` on every one of its paths
             // before anything reads them, and nothing between here and there
             // touches those two words. They are kept because the reference
@@ -182,7 +191,7 @@ pub(crate) fn decode_frame_ambe(
             coef_books,
             blob,
         );
-        suppress_spectral_peaks(cur, prev, ctrl[C_FRAMES], ctrl[C_ERROR_RATE]);
+        suppress_spectral_peaks(cur, prev, ctrl[C_ERR_TOTAL], ctrl[C_ERROR_RATE]);
     } else {
         let status = decode_tone_frame(cur, synth, bits, &mut pos, &alloc[..], blob);
         if status != 0 {
@@ -191,7 +200,7 @@ pub(crate) fn decode_frame_ambe(
         }
     }
 
-    select_repeat_params(synth, cur, prev);
+    first_half_params(synth, cur, prev);
     copy_params_padded(prev, cur, 0);
     prev[PREV_TRACK] = -3;
     0
@@ -199,11 +208,15 @@ pub(crate) fn decode_frame_ambe(
 
 /// Decode one IMBE frame's payload into a parameter block.
 ///
+/// `cur` receives the frame's parameters, which the second half-frame is
+/// synthesised from, and `synth` those of the first half-frame; `prev` is the
+/// previous decoded frame, followed by the decoder's trackers.
+///
 /// The 88-bit payload has no frame-type code; instead its leading pitch field
 /// doubles as the sanity check. The **top 6 bits** are peeked first
-/// ([`pack_bits_i16`]) and a value of `0x34` or more rejects the frame:
-/// `prev[PREV_STATUS]` becomes `0xffff` and the call returns 4 without
-/// touching either parameter block.
+/// ([`pack_bits_i16`]) and a value of `0x34` or more — a pitch code of 208 or
+/// more — rejects the frame: `prev[PREV_STATUS]` becomes `0xffff` and the call
+/// returns 4 without touching either parameter block.
 ///
 /// Once accepted:
 ///
@@ -212,51 +225,50 @@ pub(crate) fn decode_frame_ambe(
 ///    [`set_pitch_params`] to get a provisional *L*;
 /// 2. that *L* drives [`unpack_nibbles`], which reads the per-field bit
 ///    allocation out of the packed table at `0x10381428`, and then
-///    [`imbe_deinterleave`] puts the
-///    payload into field order in place;
+///    [`imbe_deinterleave`] puts the payload into field order in place;
 /// 3. the pitch is re-read at full width from the de-interleaved payload and
 ///    `set_pitch_params` is applied again — this is the *L* everything
 ///    downstream uses;
-/// 4. `triads_capped(L)` bits of voicing field follow.
+/// 4. `triads_capped(L)` bits of voicing field follow, one per band of three
+///    harmonics, the lowest band first.
 ///
 /// `prev[PREV_STATUS]` records the frame as `pitch << 8 | voicing`, the
 /// voicing field first shifted right down to 8 bits when it is wider.
 ///
-/// **The hangover tracker.** An all-zero voicing field means the frame claims
-/// to be entirely unvoiced, which is also what a dead or mis-framed stream
-/// looks like. `prev[PREV_TRACK]` counts the evidence, saturating in
-/// `[-3, 10]`: a pitch code in the "suspicious" set — low byte
-/// `& 0x7c == 0x18`, or `0x80 <= pitch < 0xb8` — counts *down*, anything else
-/// counts *up*. While the count (as it stood before this frame) is positive,
-/// or the pitch is outside `0x80..0xb8`, the voicing codebook is indexed at
-/// `0x38`, the "all bands unvoiced" entry; once it has gone non-positive with
-/// a pitch inside that range the index becomes `pitch - 0x80`, i.e. the frame
-/// is treated as carrying one of the 56 pre-baked voicing patterns. A non-zero
-/// voicing field bypasses the tracker entirely and indexes at `field + 0x38`,
-/// folding down onto eight fixed frequency bands ([`map_voicing_bits`]) when
-/// there are more than eight.
+/// **An all-zero voicing field** takes its dibit pattern from the pitch code
+/// and a counter. `prev[PREV_TRACK]` is kept within `[-3, 10]`: a pitch code
+/// whose low byte satisfies `& 0x7c == 0x18`, or one in `0x80..0xb8`, counts
+/// it *down*, anything else counts it *up*. While the count (as it stood
+/// before this frame) is positive, or the pitch is outside `0x80..0xb8`, the
+/// voicing codebook is indexed at `0x38`, which with a zero field is the
+/// all-unvoiced pattern; once the count is zero or negative and the pitch is
+/// inside that range the index becomes `pitch - 0x80`, one of the 56 pre-baked
+/// patterns of [`voicing_pattern`]. A non-zero voicing field does not touch
+/// the counter and indexes at `field + 0x38`, first folded onto eight fixed
+/// frequency bands ([`map_voicing_bits`]) when there are more than eight.
 ///
 /// The index is expanded by [`voicing_pattern`] — whose bit count is the
 /// triad count, or 8 after folding — against the previous frame's dibits
-/// ([`gather_dibits`]) and written into both blocks by [`expand_dibits`]; two
-/// chained [`voiced_offset`] calls then derive each block's word 7 from the
-/// block before it.
+/// ([`gather_dibits`]) and written into both blocks by [`expand_dibits`]: the
+/// half combined with the previous frame goes to `synth`, the fresh half to
+/// `cur`. Two chained [`voiced_offset`] calls then derive each block's word 7
+/// from the block before it.
 ///
-/// The rest is the spectral coder ([`code_log_mags_with_voicing`]), the band
-/// voicing decision ([`voicing_decision`], which updates the band mask in
-/// place), peak suppression, the signalling-tone detector
-/// ([`detect_tone_frame`]) over a three-word symbol history that is shifted
-/// down one place at the very top of the call, and the same
-/// `select_repeat_params` / `copy_params_padded` tail as the AMBE decoder.
-/// `cur[0]` is forced back to 1 after the tone detector, so a detected tone
-/// changes `cur[1]`/`cur[3]` but never the frame class.
+/// The rest is the spectral coder ([`code_log_mags_with_voicing`]), the
+/// error-driven voicing override ([`voicing_decision`], which updates the band
+/// mask in place), peak suppression, the signalling-tone detector
+/// ([`detect_tone_frame`]) over the three most recent status words — the
+/// history is shifted down one place at the very top of the call — and the
+/// same [`first_half_params`] / [`copy_params_padded`] tail as the AMBE
+/// decoder. `cur[0]` is forced back to 1 after the tone detector, so a
+/// detected tone changes `cur[1]`/`cur[3]` but never the frame class.
 ///
 /// Returns 0, or 4 when the pitch field was out of range.
 ///
 /// Domain: `alloc[0] == 0` (an IMBE descriptor) — [`imbe_deinterleave`] is
-/// IMBE-only. `L` must be at least 24 for [`detect_tone_frame`], whose scratch
-/// beyond `L` is left uninitialised by the reference while the dual-tone table
-/// can name harmonic 23.
+/// IMBE-only. For [`detect_tone_frame`] to match the reference `L` must be at
+/// least 24: the reference leaves its scratch beyond `L` uninitialised (here
+/// it is zero) while the dual-tone table can name harmonic 23.
 ///
 /// Reference routine: `0x1030bfd0`.
 pub(crate) fn decode_frame_imbe(
@@ -285,7 +297,7 @@ pub(crate) fn decode_frame_imbe(
     let mut pos: i32 = 0;
     let coarse = pack_bits_i16(bits, 6);
 
-    // Age the three-word tone-symbol history by one frame: a two-word
+    // Age the three-word status history by one frame: a two-word
     // overlapping forward copy.
     {
         let src = [prev[PREV_TONE_HIST + 1], prev[PREV_TONE_HIST + 2]];
@@ -403,14 +415,14 @@ pub(crate) fn decode_frame_imbe(
         synth,
         prev,
         &mut mask,
-        ctrl[C_THRESH],
-        ctrl[C_FRAMES],
-        &ctrl[C_CFG..],
+        ctrl[C_ERR_SMOOTHED],
+        ctrl[C_ERR_TOTAL],
+        &ctrl[C_ERR_COUNTS..],
         mant,
         exp,
     );
 
-    suppress_spectral_peaks(cur, prev, ctrl[C_FRAMES], ctrl[C_ERROR_RATE]);
+    suppress_spectral_peaks(cur, prev, ctrl[C_ERR_TOTAL], ctrl[C_ERROR_RATE]);
 
     {
         let prev_code = prev[P_TAG];
@@ -426,7 +438,7 @@ pub(crate) fn decode_frame_imbe(
     // neither this write nor the exact three-word history window handed to
     // `detect_tone_frame` is exercised by a decoded frame.
     cur[P_CLASS] = 1;
-    select_repeat_params(synth, cur, prev);
+    first_half_params(synth, cur, prev);
     copy_params_padded(prev, cur, mask as i16);
     0
 }
@@ -434,15 +446,17 @@ pub(crate) fn decode_frame_imbe(
 /// Turn the AMBE pitch code into the fundamental `w0` and the harmonic count
 /// `L`.
 ///
-/// For `mode != 1` — the frame class, so a silence frame — this just writes
-/// the defaults `w0 = 0x4027`, `L = 0xf` and returns.
+/// `mode` is the frame class. For anything but 1 — the caller's other class
+/// is 2, silence — this just writes the defaults `w0 = 0x4027`, `L = 0xf` and
+/// returns.
 ///
 /// For a speech frame the code `lag` is turned into a base-2 logarithm and
 /// handed to [`fundamental_from_log2`]. `win` is the width of the pitch field,
-/// whose codes run up to `0x3c << (win − 6)`. The code is taken at the centre
-/// of its cell — `2·lag + 1` — scaled by `0x2a52` and divided by twice that
-/// code count ([`div32`]); the Q12 quotient is subtracted from `-0x44fd` to
-/// give the Q12 log2 pitch the helper expects.
+/// whose speech codes number `0x3c << (win − 6)` (120 for the 7-bit field).
+/// The code is taken at the centre of its cell — `2·lag + 1` — scaled by
+/// `0x2a52` and divided by twice that code count ([`div32`]); the Q12
+/// quotient is subtracted from `-0x44fd` to give the Q12 log2 pitch the
+/// helper expects. A larger code is a lower fundamental.
 ///
 /// Note the divisor is formed in **16-bit** arithmetic: `0x3c << k` wraps, so
 /// `k >= 13` yields a zero divisor and faults inside `div32`. `k` is
