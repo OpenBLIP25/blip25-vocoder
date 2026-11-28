@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
     // Feed the payload as a stream of frames, so cross-frame decoder state
     // (concealment counters, repeat/mute gates, synth history) is exercised
     // rather than just a single cold decode.
-    let n = v.fec_frame_bytes();
+    let n = v.frame_bytes();
     for chunk in payload.chunks(n) {
         let _ = v.decode_bits(chunk);
     }

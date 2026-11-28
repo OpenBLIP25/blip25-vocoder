@@ -58,7 +58,7 @@ fn wire_frames(sources: &[Source], rate: Rate) -> impl Iterator<Item = &[u8]> {
     let ri = rate_index(rate);
     sources
         .iter()
-        .flat_map(move |s| s.wire[ri].chunks_exact(rate.fec_frame_bytes()))
+        .flat_map(move |s| s.wire[ri].chunks_exact(rate.frame_bytes()))
 }
 
 /// One confident LLR per channel bit: positive for 1, negative for 0.
@@ -97,7 +97,7 @@ fn decode(c: &mut Criterion) {
             b.iter(|| {
                 for s in &sources {
                     let mut rx = Vocoder::new(rate);
-                    for frame in s.wire[ri].chunks_exact(rate.fec_frame_bytes()) {
+                    for frame in s.wire[ri].chunks_exact(rate.frame_bytes()) {
                         black_box(rx.decode_bits(black_box(frame)).expect("frame length"));
                     }
                 }
@@ -116,7 +116,7 @@ fn decode_soft(c: &mut Criterion) {
             .iter()
             .map(|s| {
                 s.wire[ri]
-                    .chunks_exact(rate.fec_frame_bytes())
+                    .chunks_exact(rate.frame_bytes())
                     .map(llrs)
                     .collect()
             })
@@ -142,7 +142,7 @@ fn info_vectors(sources: &[Source], rate: Rate) -> Vec<Vec<Vec<u16>>> {
         .iter()
         .map(|s| {
             s.wire[ri]
-                .chunks_exact(rate.fec_frame_bytes())
+                .chunks_exact(rate.frame_bytes())
                 .map(|f| match rate {
                     FULL => fullrate::frame::decode_frame(&unpack_dibits(f))
                         .info
@@ -255,7 +255,7 @@ fn transcode(c: &mut Criterion) {
             b.iter(|| {
                 for s in &sources {
                     let mut tc = Transcoder::new(from, to).expect("supported pair");
-                    for frame in s.wire[ri].chunks_exact(from.fec_frame_bytes()) {
+                    for frame in s.wire[ri].chunks_exact(from.frame_bytes()) {
                         black_box(tc.transcode(black_box(frame)).expect("frame length"));
                     }
                 }

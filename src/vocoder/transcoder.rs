@@ -170,15 +170,15 @@ impl Transcoder {
         match &mut self.path {
             Path::FullToHalf(converter) => {
                 let dibits = converter
-                    .convert(&wire::unpack_dibits(frame))
+                    .convert(&crate::bits::unpack_dibits(frame))
                     .map_err(quantize_error)?;
-                wire::pack_dibits(&dibits, out);
+                crate::bits::pack_dibits(&dibits, out);
             }
             Path::HalfToFull(converter) => {
                 let dibits = converter
-                    .convert(&wire::unpack_dibits(frame))
+                    .convert(&crate::bits::unpack_dibits(frame))
                     .map_err(quantize_error)?;
-                wire::pack_dibits(&dibits, out);
+                crate::bits::pack_dibits(&dibits, out);
             }
             Path::Rewrap => wire::pack(&wire::unpack(from, frame).info, to.has_fec(), out),
         }

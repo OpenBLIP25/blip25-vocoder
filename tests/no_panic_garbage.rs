@@ -33,7 +33,7 @@ fn decode_hard_garbage_all_rates() {
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
         let mut lcg = Lcg(0x00DE_C0DE_0001 + ri as u64);
         let mut rx = Vocoder::new(rate);
-        let n = rate.fec_frame_bytes();
+        let n = rate.frame_bytes();
 
         // Deterministic edge frames first, then a random stream through the
         // SAME stateful decoder (state carry-over is part of the surface).
@@ -148,7 +148,7 @@ fn decode_soft_garbage() {
 fn streaming_iterators_garbage() {
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
         let mut lcg = Lcg(0x57ea_0004 + ri as u64);
-        let n = rate.fec_frame_bytes();
+        let n = rate.frame_bytes();
 
         // decode_stream over random bytes with a trailing partial frame.
         let mut rx = Vocoder::new(rate);
@@ -219,7 +219,7 @@ fn live_streams_odd_chunks() {
     {
         let mut lcg = Lcg(0x11FE_1005 + ri as u64);
         let mut le = LiveEncoder::new(rate);
-        let n = rate.fec_frame_bytes();
+        let n = rate.frame_bytes();
         // ~4 frames total, in deliberately awkward chunk sizes.
         let chunks = [1usize, 3, 159, 160, 161, 17, 139];
         for &c in &chunks {
@@ -589,7 +589,7 @@ fn encode_hostile_pcm_per_frame() {
     // Per-frame primitive path: encode_pcm + flush_encode, all rates,
     // all hostile signals.
     for (ri, &rate) in ALL_RATES.iter().enumerate() {
-        let n = rate.fec_frame_bytes();
+        let n = rate.frame_bytes();
         for kind in 0..4 {
             let mut lcg = Lcg(0xE4C0_000B + (ri * 4 + kind) as u64);
             let mut tx = Vocoder::new(rate);
@@ -628,7 +628,7 @@ fn encode_hostile_pcm_whole_buffer() {
         let tx = Vocoder::new(rate);
         let pcm = hostile_pcm(kind, 160 * 3 + 40, &mut lcg); // trailing partial too
         let frames = tx.encode(&pcm);
-        let n = rate.fec_frame_bytes();
+        let n = rate.frame_bytes();
         assert!(
             frames.iter().all(|f| f.len() == n),
             "{rate:?} kind {kind}: frame length"

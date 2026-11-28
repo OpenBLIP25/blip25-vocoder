@@ -47,7 +47,7 @@ fn main() {
     out.extend(&pcm);
 
     for rate in RATES {
-        let frame_bytes = rate.fec_frame_bytes();
+        let frame_bytes = rate.frame_bytes();
         let src: Vec<&[u8]> = match rate {
             Rate::FullRate7200x4400 | Rate::FullRate4400x4400 => imbe.chunks_exact(11).collect(),
             _ => ambe.chunks_exact(7).collect(),

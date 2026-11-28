@@ -253,8 +253,8 @@ fn score(j: &Job) -> Option<Row> {
         Err(_) => return None,
     };
 
-    let in_bytes = j.src_rate.fec_frame_bytes();
-    let out_bytes = j.dst_rate.fec_frame_bytes();
+    let in_bytes = j.src_rate.frame_bytes();
+    let out_bytes = j.dst_rate.frame_bytes();
     let frames = input.len() / in_bytes;
     if frames == 0 || want.len() / out_bytes < frames {
         return None;

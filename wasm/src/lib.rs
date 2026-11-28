@@ -62,7 +62,7 @@ impl WasmDecoder {
     /// bitstream on this boundary.
     #[wasm_bindgen(getter, js_name = frameBytes)]
     pub fn frame_bytes(&self) -> usize {
-        self.rate.fec_frame_bytes()
+        self.rate.frame_bytes()
     }
 
     /// PCM samples produced per decoded frame (always 160 at 8 kHz / 20 ms).

@@ -40,7 +40,9 @@ fn frame_sizes_are_the_documented_ones() {
     assert_eq!(documented.map(|row| row.0), Rate::ALL);
     for (rate, bytes, vectors, soft_bits) in documented {
         assert_eq!(rate.frame_bytes(), bytes, "{rate}");
-        assert_eq!(rate.fec_frame_bytes(), bytes, "{rate}");
+        #[allow(deprecated)]
+        let old_name = rate.fec_frame_bytes();
+        assert_eq!(old_name, bytes, "{rate}");
         assert_eq!(rate.info_vector_count(), vectors, "{rate}");
         assert_eq!(rate.soft_frame_bits(), soft_bits, "{rate}");
         assert_eq!(rate.has_fec(), soft_bits.is_some(), "{rate}");
@@ -1022,9 +1024,9 @@ fn transcoder_reset_restores_the_cold_start_output() {
 fn dibits_pack_four_to_a_byte_first_symbol_in_the_top_bits() {
     let dibits = [0b11, 0b00, 0b10, 0b01, 0b01, 0b10, 0b00, 0b11];
     let mut bytes = [0xFFu8; 2];
-    wire::pack_dibits(&dibits, &mut bytes);
+    crate::bits::pack_dibits(&dibits, &mut bytes);
     assert_eq!(bytes, [0b1100_1001, 0b0110_0011]);
-    assert_eq!(wire::unpack_dibits::<8>(&bytes), dibits);
+    assert_eq!(crate::bits::unpack_dibits::<8>(&bytes), dibits);
 }
 
 #[test]

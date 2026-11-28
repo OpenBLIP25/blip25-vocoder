@@ -66,7 +66,7 @@ fn encode_is_bit_exact_at_every_rate() {
     let (mut c, pcm) = open(&gold);
     for rate in RATES {
         let frame_bytes = c.u16();
-        assert_eq!(frame_bytes, rate.fec_frame_bytes());
+        assert_eq!(frame_bytes, rate.frame_bytes());
         let n_wire = c.u32();
         let want = c.bytes(frame_bytes * n_wire);
 
@@ -96,7 +96,7 @@ fn decode_is_sample_exact_for_both_codecs() {
     // Skip the four encode blocks.
     for rate in RATES {
         let frame_bytes = c.u16();
-        assert_eq!(frame_bytes, rate.fec_frame_bytes());
+        assert_eq!(frame_bytes, rate.frame_bytes());
         let n = c.u32();
         let _ = c.bytes(frame_bytes * n);
     }
@@ -128,5 +128,5 @@ fn decode_is_sample_exact_for_both_codecs() {
 /// payload bits as the reference emitted them: IMBE fills the first 11 bytes of
 /// its 12-byte slot, AMBE+2 is 7 octets.
 fn to_wire(rate: Rate, payload: &[u8]) -> &[u8] {
-    &payload[..rate.fec_frame_bytes()]
+    &payload[..rate.frame_bytes()]
 }

@@ -117,6 +117,7 @@ impl Rate {
     /// carry no FEC.
     #[inline]
     #[must_use]
+    #[deprecated(since = "1.1.0", note = "renamed to `frame_bytes`")]
     pub const fn fec_frame_bytes(self) -> usize {
         self.frame_bytes()
     }

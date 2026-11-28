@@ -120,8 +120,8 @@ fn bit_errors(sources: &[Source]) -> Vec<(String, u64)> {
             let mut out = Vec::new();
             for s in probes(sources) {
                 let mut rx = Vocoder::new(rate);
-                let wire = corrupt(&s.wire[ri], rate.fec_frame_bytes(), &mut rng);
-                for f in wire.chunks_exact(rate.fec_frame_bytes()) {
+                let wire = corrupt(&s.wire[ri], rate.frame_bytes(), &mut rng);
+                for f in wire.chunks_exact(rate.frame_bytes()) {
                     out.extend(rx.decode_bits(f).expect("frame length"));
                 }
             }
@@ -139,7 +139,7 @@ fn status_ramp(sources: &[Source]) -> Vec<(String, u64)> {
             let mut out = Vec::new();
             for s in probes(sources) {
                 let mut rx = Vocoder::new(rate);
-                for (i, f) in s.wire[ri].chunks_exact(rate.fec_frame_bytes()).enumerate() {
+                for (i, f) in s.wire[ri].chunks_exact(rate.frame_bytes()).enumerate() {
                     let status = match i % 23 {
                         20..=22 => FrameStatus::LOST,
                         k => FrameStatus::new((k % 16) as u32, k == 19),
@@ -164,12 +164,12 @@ fn soft_decode(sources: &[Source], one_is_positive: bool) -> Vec<(String, u64)> 
         .iter()
         .map(|&(ri, rate)| {
             let mut rng = Lcg(0x2000 + ri as u64);
-            let n_llr = rate.fec_frame_bytes() * 8;
+            let n_llr = rate.frame_bytes() * 8;
             let mut out = Vec::new();
             for s in probes(sources) {
                 let mut rx = Vocoder::new(rate);
                 assert_eq!(rx.soft_frame_bits(), Some(n_llr));
-                for (i, f) in s.wire[ri].chunks_exact(rate.fec_frame_bytes()).enumerate() {
+                for (i, f) in s.wire[ri].chunks_exact(rate.frame_bytes()).enumerate() {
                     let wrong_one_in = if i % 7 == 6 { 6 } else { 40 };
                     let llrs: Vec<i8> = (0..n_llr)
                         .map(|b| {
@@ -209,7 +209,7 @@ fn garbage_frames() -> Vec<(String, u64)> {
         .map(|(ri, &rate)| {
             let mut rng = Lcg(0x3000 + ri as u64);
             let mut rx = Vocoder::new(rate);
-            let n = rate.fec_frame_bytes();
+            let n = rate.frame_bytes();
             let mut out = Vec::new();
             for i in 0..1500 {
                 let frame: Vec<u8> = match i % 50 {
@@ -316,7 +316,7 @@ fn transcode(sources: &[Source]) -> Vec<(String, u64)> {
                 continue;
             };
             let mut rng = Lcg(0x5000 + fi as u64);
-            let n = from.fec_frame_bytes();
+            let n = from.frame_bytes();
             let mut out = Vec::new();
             let mut feed = |tc: &mut Transcoder, wire: &[u8]| {
                 for f in wire.chunks_exact(n) {

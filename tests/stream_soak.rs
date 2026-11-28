@@ -81,7 +81,7 @@ fn soak_live_encoder(rate: Rate) {
             // Split each frame unevenly so the residue buffer is always in use.
             for chunk in [&pcm[..37], &pcm[37..]] {
                 for bits in enc.push(chunk) {
-                    assert_eq!(bits.expect("encode").len(), rate.fec_frame_bytes());
+                    assert_eq!(bits.expect("encode").len(), rate.frame_bytes());
                     frames_out += 1;
                 }
                 assert!(enc.pending_samples() < FRAME_SAMPLES);
@@ -106,7 +106,7 @@ fn next_frame(pool: &[Vec<u8>], lcg: &mut Lcg, out: &mut Vec<u8>) {
     let pick = lcg.below(pool.len() as u32 + 1) as usize;
     match pool.get(pick) {
         Some(frame) => out.extend_from_slice(frame),
-        None => out.extend(lcg.bytes(HALF.fec_frame_bytes())),
+        None => out.extend(lcg.bytes(HALF.frame_bytes())),
     }
 }
 
@@ -117,7 +117,7 @@ fn soak_decode_stream(pool: &[Vec<u8>]) {
 
     let mut voc = Vocoder::new(HALF);
     let mut lcg = Lcg(0xDEC_0DE);
-    let mut buf = Vec::with_capacity(CHUNK * HALF.fec_frame_bytes());
+    let mut buf = Vec::with_capacity(CHUNK * HALF.frame_bytes());
 
     let mut run = |voc: &mut Vocoder, frames: usize| {
         for _ in 0..frames / CHUNK {
@@ -163,7 +163,7 @@ fn soak_live_decoder(pool: &[Vec<u8>]) {
                 assert_eq!(pcm.expect("decode").len(), FRAME_SAMPLES);
                 frames_out += 1;
             }
-            assert!(dec.pending_bytes() < HALF.fec_frame_bytes());
+            assert!(dec.pending_bytes() < HALF.frame_bytes());
         }
     };
 

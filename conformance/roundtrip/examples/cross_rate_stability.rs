@@ -348,7 +348,7 @@ fn convert_full_to_half(src: &[Vec<u8>], blend: CrossRateBlend) -> (Vec<Vec<u8>>
             Ok(d) => out.push(pack_dibits(&d)),
             Err(_) => {
                 rejects += 1;
-                out.push(vec![0u8; HALF.fec_frame_bytes()]);
+                out.push(vec![0u8; HALF.frame_bytes()]);
             }
         }
     }
@@ -365,7 +365,7 @@ fn convert_half_to_full(src: &[Vec<u8>], blend: CrossRateBlend) -> (Vec<Vec<u8>>
             Ok(d) => out.push(pack_dibits(&d)),
             Err(_) => {
                 rejects += 1;
-                out.push(vec![0u8; FULL.fec_frame_bytes()]);
+                out.push(vec![0u8; FULL.frame_bytes()]);
             }
         }
     }

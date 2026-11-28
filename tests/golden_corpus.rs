@@ -97,7 +97,7 @@ fn encode_output_is_unchanged_at_every_rate() {
                     "{} @ {rate:?}: encoder output changed at byte {at} \
                      (frame {}), got {:#04x} want {:#04x}",
                     s.name,
-                    at / rate.fec_frame_bytes(),
+                    at / rate.frame_bytes(),
                     got[at],
                     s.wire[ri][at]
                 );
@@ -117,7 +117,7 @@ fn decode_output_is_unchanged_for_both_codecs() {
             let ri = RATES.iter().position(|r| r == rate).unwrap();
             let mut rx = Vocoder::new(*rate);
             let mut got: Vec<i16> = Vec::new();
-            for f in s.wire[ri].chunks_exact(rate.fec_frame_bytes()) {
+            for f in s.wire[ri].chunks_exact(rate.frame_bytes()) {
                 got.extend(rx.decode_bits(f).expect("frame length"));
             }
             assert_eq!(
@@ -158,7 +158,7 @@ fn soft_decode_of_clean_frames_matches_hard_decode() {
             let ri = RATES.iter().position(|&r| r == rate).unwrap();
             let mut rx = Vocoder::new(rate);
             let mut got: Vec<i16> = Vec::new();
-            for f in s.wire[ri].chunks_exact(rate.fec_frame_bytes()) {
+            for f in s.wire[ri].chunks_exact(rate.frame_bytes()) {
                 let soft: Vec<i8> = (0..f.len() * 8)
                     .map(|b| match (f[b / 8] >> (7 - b % 8)) & 1 {
                         1 => 90,

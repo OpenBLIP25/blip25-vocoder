@@ -103,7 +103,7 @@ fn main() {
             eprintln!("SKIP {stem}: {} absent", path.display());
             continue;
         };
-        let fb = HALF.fec_frame_bytes();
+        let fb = HALF.frame_bytes();
         let take = (frames * fb).min(bits.len() / fb * fb);
         let src = &bits[..take];
 
@@ -123,7 +123,7 @@ fn main() {
         // it -- the target to judge against.
         let refpath = root.join("r33/p25").join(format!("{stem}.bit"));
         if let Ok(rb) = std::fs::read(&refpath) {
-            let n = (take / fb) * FULL.fec_frame_bytes();
+            let n = (take / fb) * FULL.frame_bytes();
             if rb.len() >= n {
                 wav(
                     out,

@@ -99,7 +99,7 @@ fn full_params(frame: &[u8]) -> Option<(Vec<u16>, u8)> {
 fn levels_dbfs(rate: Rate, wire: &[u8]) -> Vec<f64> {
     let mut rx = Vocoder::new(rate);
     let mut out = Vec::new();
-    for f in wire.chunks_exact(rate.fec_frame_bytes()) {
+    for f in wire.chunks_exact(rate.frame_bytes()) {
         // A frame the decoder rejects contributes no samples, so it reads as the
         // silence floor rather than being dropped and shifting the alignment.
         let pcm = rx.decode_bits(f).unwrap_or_default();
@@ -130,7 +130,7 @@ fn our_conversion(chain: &[Rate], wire: &[u8]) -> (Vec<u8>, usize) {
         let mut tc = Transcoder::new(from, to).expect("chain leg is a supported direction");
         let erasure = to.erasure_frame();
         let mut out = Vec::new();
-        for f in cur.chunks_exact(from.fec_frame_bytes()) {
+        for f in cur.chunks_exact(from.frame_bytes()) {
             match tc.transcode(f) {
                 Ok(d) => out.extend(d),
                 Err(_) => {
@@ -393,8 +393,8 @@ fn score_hop(root: &Path, hop: &Hop, stem: &str) -> Option<Row> {
 
     let src_rate = hop.chain[0];
     let dst_rate = *hop.chain.last().expect("chain is non-empty");
-    let in_bytes = src_rate.fec_frame_bytes();
-    let out_bytes = dst_rate.fec_frame_bytes();
+    let in_bytes = src_rate.frame_bytes();
+    let out_bytes = dst_rate.frame_bytes();
     let frames = (src.len() / in_bytes).min(want.len() / out_bytes);
     if frames == 0 {
         return None;

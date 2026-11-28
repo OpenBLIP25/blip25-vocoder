@@ -60,7 +60,7 @@ cargo run --release --example vocoder_bench     # real-time factor on this machi
 | `HalfRate3600x2450` | 9 bytes | 72 | P25 Phase 2 voice as transmitted, FEC and interleave included |
 | `HalfRate2450x2450` | 7 bytes | none | Half-rate payload without FEC, in natural order: what P25 encrypts and what mbelib, DSD and MMDVM use |
 
-`Rate::fec_frame_bytes` gives the frame length and `Rate::erasure_frame` builds
+`Rate::frame_bytes` gives the frame length and `Rate::erasure_frame` builds
 a frame to decode in place of one the transport lost. For which format to
 store, see [`docs/wire_formats_and_storage.md`](./docs/wire_formats_and_storage.md).
 

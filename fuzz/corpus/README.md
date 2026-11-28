@@ -21,7 +21,7 @@ Each target reinterprets the raw libFuzzer byte string differently.
 ```
 
 * `sel` — **one** byte. `rate = RATES[sel % 4]`.
-* Payload is chunked at `rate.fec_frame_bytes()`; a short trailing chunk is
+* Payload is chunked at `rate.frame_bytes()`; a short trailing chunk is
   passed through and rejected as `WrongBitsLength`.
 * After the loop the target calls `reset()` and then `decode_bits(payload)` on
   the *whole* payload, so a single-frame seed also exercises the post-reset
@@ -84,7 +84,7 @@ swapped (`fuzz_targets/decode_soft.rs`):
 
 * **Two** selector bytes. `from = RATES[data[0] % 4]`, `to = RATES[data[1] % 4]`
   (same order as `decode_bits`).
-* Payload is chunked at `from.fec_frame_bytes()`.
+* Payload is chunked at `from.frame_bytes()`.
 * `Transcoder::new` accepts only these six pairs; anything else returns early
   and the seed does nothing:
   `FullRate7200x4400` ↔ `HalfRate3600x2450`, `FullRate7200x4400` ↔

@@ -94,7 +94,7 @@ fn main() {
         // Encode side: every wire byte this crate emits, at all four rates.
         for rate in RATES {
             let wire = encode_all(rate, pcm);
-            out.extend((rate.fec_frame_bytes() as u16).to_le_bytes());
+            out.extend((rate.frame_bytes() as u16).to_le_bytes());
             out.extend((wire.len() as u32).to_le_bytes());
             out.extend(&wire);
         }

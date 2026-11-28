@@ -124,6 +124,7 @@ impl Vocoder {
     /// covers the info-only rates too, whose frames carry no FEC.
     #[inline]
     #[must_use]
+    #[deprecated(since = "1.1.0", note = "renamed to `frame_bytes`")]
     pub fn fec_frame_bytes(&self) -> usize {
         self.frame_bytes()
     }

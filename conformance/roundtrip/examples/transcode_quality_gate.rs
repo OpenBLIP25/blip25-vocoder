@@ -65,8 +65,8 @@ fn main() {
         // the native half-rate wire, field by field.
         let mut tc = Transcoder::new(FULL, HALF).expect("direction");
         for (sf, nf) in wire_full
-            .chunks_exact(FULL.fec_frame_bytes())
-            .zip(wire_half.chunks_exact(HALF.fec_frame_bytes()))
+            .chunks_exact(FULL.frame_bytes())
+            .zip(wire_half.chunks_exact(HALF.frame_bytes()))
         {
             if let Ok(got) = tc.transcode(sf) {
                 let (g, w) = (fields_from_fec(&got), fields_from_fec(nf));

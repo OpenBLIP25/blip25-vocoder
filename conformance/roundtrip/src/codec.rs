@@ -20,7 +20,7 @@ pub fn encode_all(rate: Rate, pcm: &[i16]) -> Vec<u8> {
 /// Decode `wire` at `rate` with a fresh decoder.
 pub fn decode_all(rate: Rate, wire: &[u8]) -> Vec<i16> {
     let mut rx = Vocoder::new(rate);
-    wire.chunks_exact(rate.fec_frame_bytes())
+    wire.chunks_exact(rate.frame_bytes())
         .flat_map(|frame| rx.decode_bits(frame).expect("frame length"))
         .collect()
 }
@@ -33,7 +33,7 @@ pub fn transcode_all(from: Rate, to: Rate, wire: &[u8]) -> (Vec<u8>, usize) {
     let erasure = to.erasure_frame();
     let mut rejected = 0;
     let mut out = Vec::new();
-    for frame in wire.chunks_exact(from.fec_frame_bytes()) {
+    for frame in wire.chunks_exact(from.frame_bytes()) {
         match tc.transcode(frame) {
             Ok(converted) => out.extend(converted),
             Err(_) => {
