@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-28
+
 Codec output is unchanged from 1.0.0: the reference captures, the golden corpus
-and the drift snapshot all still match.
+and the drift snapshot all still match. Nothing in the public API was removed.
 
 ### Added
 
-- Encode and decode methods that write into a caller-supplied buffer, for
-  callers that must not allocate per frame.
+- Encode and decode methods that write into a caller-supplied buffer and
+  allocate nothing: `Vocoder::encode_into`, `decode_into`,
+  `decode_with_status_into`, `decode_soft_into`, `encode_info_into`,
+  `decode_info_into` and `flush_encode_into`; `Transcoder::transcode_into`;
+  `LiveEncoder::push_with` and `flush_with`; `LiveDecoder::push_with`;
+  `Rate::erasure_frame_into`. `MAX_FRAME_BYTES` and `MAX_INFO_VECTORS` size
+  the buffers, and `VocoderError::OutputTooSmall` reports one that is too
+  short.
+- `Rate::ALL`, `Rate::has_fec`, `Rate::frame_bytes`, `Vocoder::frame_bytes`
+  and `Display` for `Rate`.
 - `Display` and `std::error::Error` for `MbeParamsError`, the wire layers'
   `DecodeError` and `EncodeError`, and `ConvertError`.
 - `MbeParamsError::LengthMismatch`, returned by `MbeParams::new` when the
@@ -22,18 +32,21 @@ and the drift snapshot all still match.
   soft decode, info-vector decode, the wire layers alone, and rate conversion.
 - `tests/drift_snapshot.rs`, which pins output for bit errors, concealment,
   soft decode, garbage input, tones and rate conversion.
-- `tests/alloc_count.rs`, which pins the allocations per encoded and decoded
-  frame.
+- `tests/alloc_count.rs`, which pins the allocations per frame: one for each
+  method that returns a `Vec`, none for the caller-buffer methods.
 - Fuzz targets for the wire layers: `fullrate_frame`, `halfrate_frame`, `fec`.
 - `BLIP25_REQUIRE_GOLD=1` makes a missing reference capture a test failure
   where it is otherwise a skip.
+- CI runs the output tests on an AVX2 build (`-C target-cpu=x86-64-v3`) as well
+  as on ARM Linux, macOS and Windows.
 - The published crate now includes `CHANGELOG.md`, `PATENT_NOTICE.md` and
   `ATTRIBUTION.md`.
 
 ### Changed
 
-- Encoding and decoding are each about 28% faster (125 to 88 µs and 31 to 22 µs
-  per frame on the development machine), with identical output.
+- Encoding and decoding are each about 39% faster than 1.0.0 (125 to 77 µs and
+  31 to 19 µs per frame on the development machine), with identical output.
+  The FFT, the filter bank and the FEC decoders account for most of it.
 - The `encode` and `decode` cargo features no longer gate anything. The whole
   API is always built, and `--no-default-features` now compiles and passes its
   tests. Both names remain so that existing feature lists resolve.
@@ -42,6 +55,14 @@ and the drift snapshot all still match.
 - The fixture builders and the frame inspector moved from `examples/` to
   `conformance/roundtrip/examples/`. The conformance tools find the reference
   vectors through `--vectors <dir>` or `BLIP25_VECTORS`.
+- The engine's internal documentation was checked against the code line by
+  line and corrected, and misleading internal names were replaced. None of
+  this is visible in the public API.
+
+### Deprecated
+
+- `Rate::fec_frame_bytes` and `Vocoder::fec_frame_bytes`, renamed to
+  `frame_bytes`. The count always covered the two rates that carry no FEC.
 
 ### Fixed
 
@@ -98,5 +119,6 @@ The measurements behind each item are in
 - **The tone bridge's voicing does not match the reference** on 72% of tone
   frames, which caps tone frame exactness.
 
-[Unreleased]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/openBLIP25/blip25-vocoder/releases/tag/v1.0.0

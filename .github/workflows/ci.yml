@@ -69,10 +69,19 @@ jobs:
           - { name: linux-aarch64, os: ubuntu-24.04-arm }
           - { name: macos-aarch64, os: macos-latest }
           - { name: windows-x86_64, os: windows-latest }
+          # The same source compiled for AVX2 (the build README recommends for
+          # speed on x86): different vector code, same bytes out.
+          - name: linux-x86_64-v3
+            os: ubuntu-latest
+            rustflags: -D warnings -C target-cpu=x86-64-v3
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags || '-D warnings' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
       - run: cargo test --workspace --release
 
   msrv:

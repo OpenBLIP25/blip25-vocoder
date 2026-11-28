@@ -73,7 +73,7 @@ members = ["conformance/roundtrip", "conformance/no-std-guard"]
 
 # A release bumps `version` here and nowhere else.
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 # The library needs 1.82 (`Option::is_none_or`). 1.85 is declared because it is
 # the oldest toolchain CI builds with; lower it only together with the CI job.

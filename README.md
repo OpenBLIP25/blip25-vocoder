@@ -172,11 +172,24 @@ the fixtures.
 ## Performance
 
 On the development machine (x86-64, one core), `cargo bench` over the speech
-corpus measures about 87 µs per frame to encode and 22 µs per frame to decode,
-at every rate. A frame is 20 ms of audio, so that is roughly 230 and 900 times
-real time. The engine does not allocate. The `Vocoder` calls do: one `Vec` per
-decoded frame, and up to 18 small allocations per encoded frame at the two FEC
-rates. `tests/alloc_count.rs` pins the counts.
+corpus measures about 77 µs per frame to encode and 19 µs per frame to decode,
+at every rate. A frame is 20 ms of audio, so that is roughly 260 and 1,050
+times real time.
+
+The hot loops are plain Rust written so that the compiler vectorises them, so
+the build target decides which vector instructions are used. A default x86-64
+build is limited to SSE2. Building for AVX2 takes a further 15 to 20% off both
+figures and produces the same output, which CI checks:
+
+```bash
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+```
+
+64-bit ARM builds use NEON by default and need no flag.
+
+The engine does not allocate. The `Vocoder` methods that return a `Vec`
+allocate exactly that; the `_into` methods allocate nothing.
+`tests/alloc_count.rs` pins both.
 
 ## Further reading
 
