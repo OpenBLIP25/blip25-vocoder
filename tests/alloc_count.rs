@@ -18,7 +18,10 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use blip25_vocoder::vocoder::{Vocoder, FRAME_SAMPLES, MAX_FRAME_BYTES};
+use blip25_vocoder::vocoder::{
+    FrameStatus, LiveDecoder, LiveEncoder, Transcoder, Vocoder, FRAME_SAMPLES, MAX_FRAME_BYTES,
+    MAX_INFO_VECTORS,
+};
 use common::{load, RATES};
 
 /// Allocator calls per frame once the codec is warm. The owned-`Vec` methods
@@ -118,5 +121,137 @@ fn steady_state_allocations_per_frame_are_pinned() {
             "{rate:?}: worst allocations per frame for \
              [encode_pcm, decode_bits, encode_into, decode_into]"
         );
+    }
+}
+
+/// The largest count `f` reaches over `items`, after one uncounted warm-up
+/// call on the first item.
+fn worst<T: Copy>(items: &[T], mut f: impl FnMut(T)) -> usize {
+    f(items[0]);
+    items
+        .iter()
+        .map(|&item| allocations(|| f(item)).1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Every caller-buffer method not covered above, at every rate, over a slice of
+/// the corpus: the info-vector pair, decode with a channel status, soft
+/// decode, the encoder flush, the erasure frame, the streaming wrappers and
+/// every transcoding pair.
+#[test]
+fn the_remaining_caller_buffer_methods_allocate_nothing() {
+    let (sources, _) = load();
+    let source = &sources[0];
+    let frames: Vec<&[i16; FRAME_SAMPLES]> = source
+        .pcm
+        .chunks_exact(FRAME_SAMPLES)
+        .map(|f| f.try_into().unwrap())
+        .collect();
+
+    for (ri, rate) in RATES.into_iter().enumerate() {
+        let wire: Vec<&[u8]> = source.wire[ri].chunks_exact(rate.frame_bytes()).collect();
+        let mut pcm = [0i16; FRAME_SAMPLES];
+        let mut out = [0u8; MAX_FRAME_BYTES];
+        let mut counts = Vec::new();
+
+        let mut tx = Vocoder::new(rate);
+        let mut rx = Vocoder::new(rate);
+        let mut info = [0u16; MAX_INFO_VECTORS];
+        counts.push((
+            "encode_info_into + decode_info_into",
+            worst(&frames, |frame| {
+                let n = tx.encode_info_into(frame, &mut info).expect("size");
+                rx.decode_info_into(&info[..n], FrameStatus::CLEAN, &mut pcm)
+                    .expect("count");
+            }),
+        ));
+        counts.push((
+            "flush_encode_into",
+            allocations(|| tx.flush_encode_into(&mut out).expect("size")).1,
+        ));
+
+        let mut rx = Vocoder::new(rate);
+        let statuses = [
+            FrameStatus::CLEAN,
+            FrameStatus::new(3, false),
+            FrameStatus::LOST,
+        ];
+        let mut turn = 0;
+        counts.push((
+            "decode_with_status_into",
+            worst(&wire, |frame| {
+                turn += 1;
+                rx.decode_with_status_into(frame, statuses[turn % 3], &mut pcm)
+                    .expect("length");
+            }),
+        ));
+
+        if rate.has_fec() {
+            let mut rx = Vocoder::new(rate);
+            let mut llrs = vec![0i8; rate.frame_bytes() * 8];
+            counts.push((
+                "decode_soft_into",
+                worst(&wire, |frame| {
+                    for (b, llr) in llrs.iter_mut().enumerate() {
+                        let one = (frame[b / 8] >> (7 - b % 8)) & 1 == 1;
+                        // Mostly confident, with every 29th bit weakly wrong.
+                        *llr = match (one, b % 29 == 0) {
+                            (true, false) => 90,
+                            (false, false) => -90,
+                            (true, true) => -2,
+                            (false, true) => 2,
+                        };
+                    }
+                    rx.decode_soft_into(&llrs, &mut pcm).expect("llr count");
+                }),
+            ));
+        }
+
+        counts.push((
+            "erasure_frame_into",
+            allocations(|| rate.erasure_frame_into(&mut out).expect("size")).1,
+        ));
+
+        // The streaming wrappers, fed in pieces that do not line up with
+        // frames. Their buffers are allocated when they are built.
+        let mut enc = LiveEncoder::new(rate);
+        let mut dec = LiveDecoder::new(rate);
+        let mut seen = 0usize;
+        let pieces: Vec<&[i16]> = source.pcm.chunks(131).collect();
+        counts.push((
+            "LiveEncoder::push_with",
+            worst(&pieces, |piece| {
+                enc.push_with(piece, |frame| seen += frame.len())
+            }),
+        ));
+        counts.push((
+            "LiveEncoder::flush_with",
+            allocations(|| enc.flush_with(|frame| seen += frame.len())).1,
+        ));
+        let pieces: Vec<&[u8]> = source.wire[ri].chunks(7).collect();
+        counts.push((
+            "LiveDecoder::push_with",
+            worst(&pieces, |piece| {
+                dec.push_with(piece, |pcm| seen += pcm.len())
+            }),
+        ));
+        assert!(seen > 0);
+
+        for to in RATES {
+            let Ok(mut transcoder) = Transcoder::new(rate, to) else {
+                continue;
+            };
+            counts.push((
+                "transcode_into",
+                worst(&wire, |frame| {
+                    transcoder.transcode_into(frame, &mut out).expect("length");
+                }),
+            ));
+        }
+
+        for (method, n) in counts {
+            assert_eq!(n, INTO_API, "{rate:?}: {method} allocated");
+        }
     }
 }
