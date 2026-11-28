@@ -77,10 +77,8 @@ pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], mask: i16) {
         if (harmonics as i16) < 0x38 {
             let fillval = src[src[2] as usize + 7];
             let count = 0x38u32.wrapping_sub(harmonics as u32) & 0xffff;
-            let mut j = harmonics as usize + 8;
-            for _ in 0..count {
+            for j in (harmonics as usize + 8..).take(count as usize) {
                 dst[j] = fillval;
-                j += 1;
             }
         }
         dst[0x43] = 0;
@@ -444,7 +442,7 @@ pub(crate) fn build_tone_params(
 
         // step = (code << 20) / (byte-truncated (band+1) << 8), halved.
         let num = ((code as i32) as u32).wrapping_shl(20) as i32;
-        let den = high16(((band as i32 + 1) as u32).wrapping_shl(24) as i32) as i16;
+        let den = high16(((band as i32 + 1) as u32).wrapping_shl(24) as i32);
         cfg[6] = div32_half(num, den) as i16;
 
         let l = band.wrapping_add(1);

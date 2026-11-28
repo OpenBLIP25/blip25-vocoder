@@ -610,14 +610,10 @@ fn analyse_frame_spectrum(
 
     // Two 80-sample filter-bank inputs, 40 samples apart.
     let mut at = (0x72i16.wrapping_sub(advance)).wrapping_mul(2);
-    let mut out_w = sp::FB;
-    let mut exp_w = sp::FB_EXP;
-    for _ in 0..2 {
+    for half in 0..2 {
         copy16(work, &ring[at as i32 as usize..], 0x50);
-        let e = subband_filterbank(&mut sp[out_w..], work, 0xf, fb_win, 0x28);
-        sp[exp_w] = e as i16;
+        let e = subband_filterbank(&mut sp[sp::FB + 0x28 * half..], work, 0xf, fb_win, 0x28);
+        sp[sp::FB_EXP + half] = e as i16;
         at = at.wrapping_add(0x28);
-        out_w += 0x28;
-        exp_w += 1;
     }
 }

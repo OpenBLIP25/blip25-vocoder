@@ -386,7 +386,7 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, harmonic: i16, limit: i16) 
         return 1;
     }
 
-    let step = (q as u32).wrapping_neg() as i16;
+    let step = q.wrapping_neg() as i16;
 
     norm = norm.wrapping_add(shift32(0x4000_0000, step).wrapping_mul(-2));
     out[0] = high16(shift32(

@@ -23,7 +23,7 @@
 mod common;
 
 use blip25_vocoder::halfrate;
-use blip25_vocoder::vocoder::{FrameStatus, Rate, Transcoder, Vocoder, FRAME_SAMPLES};
+use blip25_vocoder::vocoder::{FrameStatus, Rate, Vocoder, FRAME_SAMPLES};
 use common::{fnv1a, load, pack_dibits, Lcg, Source, RATES};
 
 /// Scenario name and the hash of its output, as produced by the code at the
@@ -309,6 +309,8 @@ fn awkward_encode() -> Vec<(String, u64)> {
 /// the platform the snapshot was taken on.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn transcode(sources: &[Source]) -> Vec<(String, u64)> {
+    use blip25_vocoder::vocoder::Transcoder;
+
     let mut rows = Vec::new();
     for (fi, &from) in RATES.iter().enumerate() {
         for &to in &RATES {

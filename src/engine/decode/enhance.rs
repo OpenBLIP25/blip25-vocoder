@@ -346,7 +346,7 @@ fn enhancement_coeffs(
     let den = (high16((dif as i32).wrapping_mul(a).wrapping_mul(2)) as i32)
         .wrapping_mul(omega as i32)
         .wrapping_mul(2);
-    let nd = (norm_bsr_or_zero(den as i32) as u16 as u32) as i16;
+    let nd = (norm_bsr_or_zero(den) as u16 as u32) as i16;
     let recip = div32_half(
         0x3cd0_13a9,
         high16(((den as u32) << (nd as u32 & 0x1f)) as i32),
@@ -357,7 +357,7 @@ fn enhancement_coeffs(
         .wrapping_add(4);
 
     let pv = (sum as i32).wrapping_mul(recip as i32).wrapping_mul(2);
-    let nv = (norm_bsr_or_zero(pv as i32) as u16 as u32) as i16;
+    let nv = (norm_bsr_or_zero(pv) as u16 as u32) as i16;
     *v_exp = -nv;
     let mv = high16(((pv as u32) << (nv as u32 & 0x1f)) as i32);
     *v_mant = mv;
@@ -726,11 +726,9 @@ fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
     let first = n.wrapping_add(1);
     if first < 0x41 {
         let count = (0x41u32.wrapping_sub(n as u32 + 1) & 0xffff) as usize;
-        let mut at = 0x13 + first as usize;
-        for _ in 0..count {
+        for at in (0x13 + first as usize..).take(count) {
             acc = acc.saturating_add(0xfa3b_0000u32 as i32);
             state[at] = high16(acc);
-            at += 1;
         }
     }
 
@@ -773,8 +771,7 @@ fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
 /// Reference routine: `0x103179d0`.
 fn hilbert_diff(out: &mut [i16], src: &[i16], n: u16, taps: &[i16]) {
     if (n as i16) > 0 {
-        let mut base = 0x13usize;
-        for slot in &mut out[..n as usize] {
+        for (base, slot) in (0x13usize..).zip(&mut out[..n as usize]) {
             let mut acc = 0i32;
             for k in 0..10 {
                 let t = taps[k] as i32;
@@ -785,7 +782,6 @@ fn hilbert_diff(out: &mut [i16], src: &[i16], n: u16, taps: &[i16]) {
                     .wrapping_sub(lo.wrapping_mul(t).wrapping_mul(2));
             }
             *slot = (frac_at_exp(acc, 1) >> 16) as i16;
-            base += 1;
         }
     }
     let n = n as i16;

@@ -693,10 +693,8 @@ fn pick_best_band(out: &mut i16, count: i16, energy: &[i32], pairs: &[i16], spli
 fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     let mut s1: u32 = 0;
     if n > 1 {
-        let mut w = 1i32;
-        for &x in &v[1..n as u16 as usize] {
+        for (w, &x) in (1i32..).zip(&v[1..n as u16 as usize]) {
             let term = (x as i32).wrapping_mul(w);
-            w += 1;
             s1 = s1.wrapping_add(term.wrapping_mul(2) as u32);
         }
     }

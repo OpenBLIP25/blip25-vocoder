@@ -363,9 +363,9 @@ fn decoder_state_init_matches_spec() {
     // `first_emitted_sync_bit_is_zero_like_the_reference`.
     assert!(s.previous_sync());
     // All entries 1.0 (including index 0 which is the virtual M̃_0).
-    for i in 0..=L_MAX as usize + 1 {
-        assert_eq!(s.prev_m_linear[i], 1.0);
-    }
+    assert!(s.prev_m_linear[..=L_MAX as usize + 1]
+        .iter()
+        .all(|&m| m == 1.0));
 }
 
 #[test]
@@ -374,12 +374,10 @@ fn prev_m_at_clamps_for_indices_above_prev_l() {
     // index 9 must return prev_m_linear[9].
     let mut s = DecoderState::new();
     s.prev_l = 9;
-    for i in 0..=L_MAX as usize + 1 {
-        s.prev_m_linear[i] = 0.5; // placeholder
-    }
+    s.prev_m_linear[..=L_MAX as usize + 1].fill(0.5); // placeholder
     s.prev_m_linear[0] = 1.0;
-    for i in 1..=9 {
-        s.prev_m_linear[i] = i as f32; // 1.0, 2.0, …, 9.0
+    for (i, m) in s.prev_m_linear.iter_mut().enumerate().take(10).skip(1) {
+        *m = i as f32; // 1.0, 2.0, …, 9.0
     }
     assert_eq!(s.prev_m_at(0), 1.0);
     assert_eq!(s.prev_m_at(1), 1.0);
@@ -420,9 +418,7 @@ fn log_prediction_constant_prev_amplitude_subtracts_constant() {
     // Result: log_m[l] = T̃_l (same as unit case).
     let mut state = DecoderState::new();
     state.prev_l = 20;
-    for i in 0..=L_MAX as usize + 1 {
-        state.prev_m_linear[i] = 4.0;
-    }
+    state.prev_m_linear[..=L_MAX as usize + 1].fill(4.0);
     state.prev_m_linear[0] = 1.0; // M̃_0 is always 1
     let mut t = [0f32; L_MAX as usize];
     t[..15].fill(0.5);

@@ -332,7 +332,7 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
     }
 
     let l = log2_q(q, e);
-    let n = norm_bsr_or_zero(l as i32) as u16;
+    let n = norm_bsr_or_zero(l) as u16;
     let m = high16(l.wrapping_shl(n as u32 & 0x1f)) as i32;
     let s = ((0xfu32.wrapping_sub(n as u32) & 0xffff) as i32).wrapping_sub(5);
     let scaled = m.wrapping_mul(0xc0a8u32 as i32);
@@ -818,11 +818,7 @@ fn log_scaled_product(
         return 0xffff_8000;
     }
     let l = log2_q(m, *exp2);
-    let sl = if l == 0 {
-        0i16
-    } else {
-        norm_bsr(l as i32) as i16
-    };
+    let sl = if l == 0 { 0i16 } else { norm_bsr(l) as i16 };
     *exp2 = 0xfi16.wrapping_sub(sl);
     high16(((l as u32) << (sl as u32 & 0x1f)) as i32) as u16 as u32
 }

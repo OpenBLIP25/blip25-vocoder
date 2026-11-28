@@ -691,7 +691,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
         let u = (high16(t.wrapping_shl(n1 as u32 & 0x1f)) as i32)
             .wrapping_mul(c as i32)
             .wrapping_mul(2);
-        let n2 = norm_bsr_or_zero(u as i32) as u16;
+        let n2 = norm_bsr_or_zero(u) as u16;
         let e_m = ((0xfu32.wrapping_sub(n1 as u32) & 0xffff) as i32)
             .wrapping_add(0x10i32.wrapping_sub(n2 as i32));
 
@@ -700,7 +700,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
         let prod = (high16(c2.wrapping_shl(n4 as u32 & 0x1f)) as i32)
             .wrapping_mul(high16(a2.wrapping_shl(n3 as u32 & 0x1f)) as i32)
             .wrapping_mul(2);
-        let n5 = norm_bsr_or_zero(prod as i32) as u16;
+        let n5 = norm_bsr_or_zero(prod) as u16;
         let m = high16(u.wrapping_shl(n2 as u32 & 0x1f)) as i32;
 
         let mut e = ((n3 as u32).wrapping_neg().wrapping_sub(8) & 0xffff)
@@ -708,7 +708,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
             .wrapping_sub(n5 as u32) as i16;
 
         let kw = (k as i32).wrapping_mul(m).wrapping_mul(2);
-        let n6 = norm_bsr_or_zero(kw as i32) as u16;
+        let n6 = norm_bsr_or_zero(kw) as u16;
         let s = add_norm(
             high16(prod.wrapping_shl(n5 as u32 & 0x1f)),
             e,
@@ -719,7 +719,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
 
         let r = sqrt_norm(up16(s), &mut e);
         let n7 = if r != 0 {
-            norm_bsr_or_zero(r as i32) as u16
+            norm_bsr_or_zero(r) as u16
         } else {
             0
         };
