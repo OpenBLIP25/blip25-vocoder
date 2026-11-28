@@ -23,9 +23,9 @@ pub(crate) const S_VOICED: usize = 0x0c;
 pub(crate) const S_NOMINAL_N: usize = 0x170 / 2;
 
 /// `+0x172` — the voiced state's 0x38 per-harmonic phase terms (its words
-/// `0xad..0xe5`): the Hilbert-transformed log envelope that `spectral_slope`
+/// `0xad..0xe5`): the Hilbert-transformed log envelope that `envelope_phase_terms`
 /// writes for a speech frame, zero for any other.
-pub(crate) const S_SLOPE: usize = 0xb9;
+pub(crate) const S_PHASE_TERMS: usize = 0xb9;
 
 /// `+0x3e8` — the current frame's parameter block: what the frame decoder
 /// fills and what the second half-frame is synthesised from.

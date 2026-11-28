@@ -22,7 +22,7 @@ use crate::engine::decode::state::{
 };
 use crate::engine::decode::synth::dec_synth_subframe;
 use crate::engine::fixed::rand_step;
-use crate::engine::params::{frame_size_class, gain_for_rate, PARAM_WORDS};
+use crate::engine::params::{tone_code_class, tone_level, PARAM_WORDS};
 use crate::engine::vector::{copy16, fill16};
 
 /// Every constant table [`dec_synth`] forwards. `frame.blob` is the
@@ -46,10 +46,10 @@ pub(crate) struct DecTables<'a> {
 /// 2. Seed the two trackers: the spectral-energy estimate's exponent at
 ///    `+0x7c2` to −30 (its mantissa at `+0x7c0` stays zero) and the tracked
 ///    fundamental at `+0x7be` to `0x1c94`.
-/// 3. Call [`frame_size_class`] on 0x20 and discard the result, as the
+/// 3. Call [`tone_code_class`] on 0x20 and discard the result, as the
 ///    reference does. The call has no side effects.
 /// 4. Cache the tone that flag `0x4000` replays: tone code `0x20` at
-///    `+0x79c`, and at `+0x79e` its level, [`gain_for_rate`] at −10 dB.
+///    `+0x79c`, and at `+0x79e` its level, [`tone_level`] at −10 dB.
 /// 5. Initialise the hold and give-up parameter blocks at `+0x470` and `+0x4f8`
 ///    to a silence frame ([`init_param_block`]).
 /// 6. Prime the 0x54-word noise ring at `+0x64a` by stepping the generator
@@ -66,11 +66,11 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
     fill16(state, 0, 0x3f4);
     state[S_SHAPE_EXP] = -0x1e;
     state[S_TRACKED_W0] = 0x1c94;
-    let _ = frame_size_class(0x20);
+    let _ = tone_code_class(0x20);
     state[S_TONE_CODE] = 0x20;
     {
         let mut g: i16 = 0;
-        let _ = gain_for_rate(&mut g, 0x20, -10);
+        let _ = tone_level(&mut g, 0x20, -10);
         state[S_TONE_LEVEL] = g;
     }
     init_param_block(&mut state[S_HOLD_PARAMS..]);

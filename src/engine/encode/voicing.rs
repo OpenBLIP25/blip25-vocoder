@@ -3,7 +3,7 @@
 //! band voicing levels.
 
 use crate::engine::bfp::{
-    add_norm, compare_scaled, div_norm, mant_exp_gt, norm_sum64, one_minus_ratio,
+    add_norm, div_norm, mant_exp_gt, mant_exp_lt, norm_sum64, one_minus_ratio,
 };
 use crate::engine::encode::pitch::{pick_pitch_by_band_ratio, pitch_track_frame};
 use crate::engine::fixed::{
@@ -127,8 +127,8 @@ pub(crate) fn pitch_voicing_frame(
             .wrapping_mul(0x550a)
             .wrapping_sub(0x0b00_0000)
             >> 16) as i16;
-        if compare_scaled(level, 7, aux[0x29], aux[0x39])
-            && compare_scaled(aux[0x2b], aux[0x3b], aux[0x29], aux[0x39])
+        if mant_exp_lt(level, 7, aux[0x29], aux[0x39])
+            && mant_exp_lt(aux[0x2b], aux[0x3b], aux[0x29], aux[0x39])
             && st[0x31c] < 0x199a
         {
             let t = ((st[0x31b] as i32)
@@ -152,9 +152,9 @@ pub(crate) fn pitch_voicing_frame(
             .wrapping_mul(0x550a)
             .wrapping_sub(0x0d00_0000)
             >> 16) as i16;
-        if compare_scaled(l, 7, aux[0x29], aux[0x39])
+        if mant_exp_lt(l, 7, aux[0x29], aux[0x39])
             && aux[0x7d] < 0x1c00
-            && compare_scaled(aux[0x2b], aux[0x3b], aux[0x29], aux[0x39])
+            && mant_exp_lt(aux[0x2b], aux[0x3b], aux[0x29], aux[0x39])
             && (st[0x48d] as u16) as u8 & 0x7f == 0
             && (st[0x48f] as u16) as u8 & 0x7f == 0
             && (aux[0x24] as i32).wrapping_sub(aux[0x9d] as i32) > 0x1600

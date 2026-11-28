@@ -25,7 +25,7 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 /// This is the voiced counterpart of the noise synthesiser. The voiced
 /// harmonics are turned into one pitch cycle by an inverse FFT
 /// ([`build_voiced_spectrum`]), and that cycle is laid down once per pitch
-/// period ([`synth_harmonic_span`]) at onsets placed along a pitch track that
+/// period ([`lay_pitch_cycle`]) at onsets placed along a pitch track that
 /// runs linearly from the previous fundamental to the current one. Two such
 /// passes are made — one from the *previous* call's cycle, faded out, and one
 /// from the *current* block's, faded in — in a 168-slot 32-bit scratch that
@@ -43,7 +43,7 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 ///    of pitch-cycle onsets that fall inside the half-frame.
 /// 3. The scratch's first half is loaded with the saved overlap. If the
 ///    previous block had a voiced band and there is at least one onset,
-///    [`synth_harmonic_bank`] lays that many cycles of the *previous* call's
+///    [`lay_pitch_cycles`] lays that many cycles of the *previous* call's
 ///    wavetable. [`ramp_mix`] fades the result **out** into `acc`.
 /// 4. The scratch is cleared. [`build_voiced_spectrum`] first collects the
 ///    harmonics tagged 2 (pulsed), from harmonic index
@@ -55,7 +55,7 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 ///    phase, start and slope are doubled by [`octave_up_track`]; when it
 ///    doubled its target, they are halved. The wavetable is rebuilt from the
 ///    harmonics tagged 1, one cycle is laid at the onset carried over from
-///    the last call, and [`synth_harmonic_bank`] lays the onsets inside this
+///    the last call, and [`lay_pitch_cycles`] lays the onsets inside this
 ///    half-frame.
 /// 6. The whole onsets are subtracted from the phase accumulator, [`mac_ramp`]
 ///    fades the scratch **in** to `acc`, the scratch from sample `n` on
@@ -136,7 +136,7 @@ pub(crate) fn synthesise_voiced_subframe(
 
     if prev_voiced != 0 && ((refined >> 16) as i16) > 0 {
         let exp = state[0xe5] as u16 as i32;
-        synth_harmonic_bank(
+        lay_pitch_cycles(
             &mut buf,
             &mut last_pos,
             &mut last_exp,
@@ -183,7 +183,7 @@ pub(crate) fn synthesise_voiced_subframe(
         let v = (((cur[7] as i32) << 16) >> 8).wrapping_add((nsig - 0x10) << 16);
         let sh2 = norm_bsr_or_zero(v) as u16;
         let exp = state[0xe5] as u16 as i32;
-        synth_harmonic_span(
+        lay_pitch_cycle(
             &mut buf,
             high16(v.wrapping_shl(sh2 as u32)),
             (0x0fu16.wrapping_sub(sh2)) as i16,
@@ -233,7 +233,7 @@ pub(crate) fn synthesise_voiced_subframe(
             );
         }
         let exp = state[0xe5] as u16 as i32;
-        synth_harmonic_span(
+        lay_pitch_cycle(
             &mut buf,
             state[0xaa],
             state[0xab],
@@ -243,7 +243,7 @@ pub(crate) fn synthesise_voiced_subframe(
             cos_tbl,
         );
         if count > 0 {
-            synth_harmonic_bank(
+            lay_pitch_cycles(
                 &mut buf,
                 &mut last_pos,
                 &mut last_exp,
@@ -611,7 +611,7 @@ fn build_voiced_spectrum(
 ///
 /// [`solve_quad_ramp`] first solves for the sample position of every onset,
 /// producing a block-floating (mantissa, exponent) pair each; each pair is
-/// then handed to [`synth_harmonic_span`], which writes one tapered cycle of
+/// then handed to [`lay_pitch_cycle`], which writes one tapered cycle of
 /// `table` into `dst` at the fundamental `step` and block exponent `exp`.
 /// `x0`, `a`, `k` and `c` are the phase accumulator, the track's start, its
 /// slope and the half-frame length, as [`solve_quad_ramp`] takes them. The
@@ -624,7 +624,7 @@ fn build_voiced_spectrum(
 /// callees divide unguarded).
 ///
 /// Reference routine: `0x10319330`.
-fn synth_harmonic_bank(
+fn lay_pitch_cycles(
     dst: &mut [i32],
     last_pos: &mut i16,
     last_exp: &mut i16,
@@ -644,7 +644,7 @@ fn synth_harmonic_bank(
 
     if (count as i16) > 0 {
         for i in 0..(count as usize) {
-            synth_harmonic_span(dst, pos[i], pexp[i], step, table, exp, cos_tbl);
+            lay_pitch_cycle(dst, pos[i], pexp[i], step, table, exp, cos_tbl);
         }
     }
 
@@ -757,7 +757,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
 /// end is clamped to sample `0xa6` (166) and the whole span is abandoned if
 /// its fall would end at or before sample 0.
 ///
-/// The span is then written in three [`synth_harmonic`] calls sharing one
+/// The span is then written in three [`add_wavetable_run`] calls sharing one
 /// phase accumulator and one cursor: a 16-sample rise with taper step `+1`,
 /// the body with taper step `0`, and the fall to `end + 16` with taper step
 /// `-1`. The taper phases are the two residuals scaled to Q16 samples
@@ -775,7 +775,7 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
 /// Domain: `step` non-zero (the reciprocal divide faults).
 ///
 /// Reference routine: `0x10319c80`.
-fn synth_harmonic_span(
+fn lay_pitch_cycle(
     dst: &mut [i32],
     pos: i16,
     pos_exp: i16,
@@ -833,7 +833,7 @@ fn synth_harmonic_span(
     let n_rise = (start as u16).wrapping_sub(cur).wrapping_add(0x10);
     if (n_rise as i16) > 0 {
         cur = cur.wrapping_add(n_rise);
-        synth_harmonic(
+        add_wavetable_run(
             &mut phase,
             table,
             step,
@@ -850,7 +850,7 @@ fn synth_harmonic_span(
     let n_body = (e as u16).wrapping_sub(cur).wrapping_add(1);
     if (n_body as i16) > 0 {
         cur = cur.wrapping_add(n_body);
-        synth_harmonic(
+        add_wavetable_run(
             &mut phase,
             table,
             step,
@@ -865,7 +865,7 @@ fn synth_harmonic_span(
     }
 
     let n_fall = last.wrapping_sub(cur).wrapping_add(1);
-    synth_harmonic(
+    add_wavetable_run(
         &mut phase,
         table,
         step,
@@ -897,7 +897,7 @@ fn synth_harmonic_span(
 /// the running sum: `0x7fffffff + (v < 0)`.
 ///
 /// Reference routine: `0x10319e30`.
-fn synth_harmonic(
+fn add_wavetable_run(
     phase: &mut i32,
     table: &[i16],
     step: i16,

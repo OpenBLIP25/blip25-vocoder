@@ -12,9 +12,9 @@ use crate::engine::fixed::{
 };
 use crate::engine::math::log2_q;
 use crate::engine::params::{
-    band_count_for_mode, copy_params_padded, expand_dibits, frame_size_class,
-    fundamental_from_log2, gather_dibits, pitch_config_init, set_pitch_params,
-    split_voiced_freq_code, triads_capped, voicing_pattern,
+    build_tone_params, copy_params_padded, expand_dibits, fundamental_from_log2, gather_dibits,
+    set_pitch_params, split_offset_code, tone_code_class, tone_slot, triads_capped,
+    voicing_pattern,
 };
 use crate::engine::vector::fill16;
 
@@ -86,7 +86,7 @@ pub(crate) struct PackTables<'a> {
 ///    `cfg[1]` — two *consecutive* words, one per half-frame. With the slot
 ///    base at 1 these are tracker words 2 and 1: the linear phase offsets of
 ///    the two half-frames before the newest. Word 7 is what the AMBE joint
-///    code ([`split_voiced_freq_code`]) quantises into the pitch field, so
+///    code ([`split_offset_code`]) quantises into the pitch field, so
 ///    this is where the envelope tracker reaches the payload.
 ///
 /// 2. **Slot analysis — only for `class == 1`.** [`slot_analysis`] runs
@@ -118,7 +118,7 @@ pub(crate) struct PackTables<'a> {
 ///
 /// 4. **Amplitudes**, skipped entirely for `class == 3` (a tone frame: its
 ///    AMBE payload is already complete, and on IMBE its magnitudes come from
-///    [`pitch_config_init`]). [`slot_amplitudes`] fills
+///    [`build_tone_params`]). [`slot_amplitudes`] fills
 ///    half-frame 0's harmonic amplitude vector in `blk0`: from the spectrum
 ///    for a speech frame, from `template` for a background-level one. `blk1`
 ///    is never amplitude-coded. The reference can also hand each half-frame's
@@ -137,7 +137,7 @@ pub(crate) struct PackTables<'a> {
 ///
 /// `unit` is the tone id the caller took from the tone tracker, `0xff` when
 /// the frame is not a tone. The AMBE path writes it into `blk0[1]` and the
-/// payload; the IMBE path hands it to [`pitch_config_init`] and tests it
+/// payload; the IMBE path hands it to [`build_tone_params`] and tests it
 /// twice (`== 0x20`, the default tone, forces the fundamental; `> 0x7a`, any
 /// tone that is not a single tone, selects the two-group voicing mask).
 /// `peaks` is the tone's amplitude pair, `tone_flag` and `allow_high` are
@@ -306,7 +306,7 @@ pub(crate) fn pack_frame(
 ///
 /// 2. **Frame class.** `frame_class` is stored in both parameter blocks and
 ///    `cur[1]` is invalidated to `0xff`. Only class 3 (tone) runs
-///    [`pitch_config_init`] over the two tone amplitudes in `peaks`, which
+///    [`build_tone_params`] over the two tone amplitudes in `peaks`, which
 ///    sets `cur[1]` again if it accepts the tone id; if the tone flag is set
 ///    and the id is exactly `0x20`, the fundamental `cur[6]` is then forced
 ///    to `0x563b`.
@@ -320,7 +320,7 @@ pub(crate) fn pack_frame(
 ///
 /// 4. **Voicing.** Two paths.
 ///    * *All-voiced / two-group*: reached only for a class-3 frame whose
-///      `cur[1]` was set by `pitch_config_init`. With no tone flag, or a
+///      `cur[1]` was set by `build_tone_params`. With no tone flag, or a
 ///      tone id above `0x7a`, the mask is the union of two
 ///      [`two_group_mask`] searches with table bases 0 and 1; otherwise it is
 ///      the all-ones mask `(1 << nbits) - 1`. The code is `mask + 0x38`, i.e.
@@ -384,7 +384,7 @@ fn encode_frame_params(
     cur[0] = frame_class;
     cur[1] = 0xff;
     if frame_class == 3 {
-        pitch_config_init(cur, tone, peaks[0], peaks[1], 1, tbl);
+        build_tone_params(cur, tone, peaks[0], peaks[1], 1, tbl);
         if tone_flag != 0 && tone == 0x20 {
             cur[6] = 0x563b;
         }
@@ -457,7 +457,7 @@ fn encode_frame_params(
 ///
 /// `cfg` is the tone frame's parameter block: `cfg[1]` the tone id,
 /// `cfg[6]` the fundamental. The harmonic count `L` comes from
-/// [`frame_size_class`] feeding [`band_count_for_mode`] (plus one). The first
+/// [`tone_code_class`] feeding [`tone_slot`] (plus one). The first
 /// selection walks the partition table `parts` (`0x10381920`) — six rows of
 /// eight group widths, one row per `groups` value in `3..=8`, each row
 /// summing to exactly 8 — starting from the offset
@@ -472,15 +472,15 @@ fn encode_frame_params(
 /// rather than wrapping.
 ///
 /// Domain: `3 <= groups <= 8`, otherwise the table index leaves the six rows.
-/// Note that [`band_count_for_mode`]'s own table path indexes the cosine table
+/// Note that [`tone_slot`]'s own table path indexes the cosine table
 /// from word 300 and, for the frame classes this function can reach, runs past
 /// its 512 words into the adjacent image data — so `cos_tbl` must be a window
 /// wide enough to cover `300 + tbl_base + 2·cfg[1]`.
 ///
 /// Reference routine: `0x10316b10`.
 fn two_group_mask(cfg: &[i16], groups: i16, tbl_base: i16, cos_tbl: &[i16], parts: &[i16]) -> u16 {
-    let cls = frame_size_class(cfg[1]);
-    let l = (band_count_for_mode(cls as i32, cfg[1], tbl_base, cos_tbl) as u16).wrapping_add(1);
+    let cls = tone_code_class(cfg[1]);
+    let l = (tone_slot(cls as i32, cfg[1], tbl_base, cos_tbl) as u16).wrapping_add(1);
 
     let start = high16(
         ((((l as u32) << 4) as u16 as i16 as i32)
@@ -627,7 +627,7 @@ const AMBE_RATE_TABLE: [u16; 7] = [49, 48, 47, 46, 45, 45, 45];
 ///      three 16-word blocks of `weights` (speech frames only; any other
 ///      class is declared unvoiced) and writes the expanded dibit map into
 ///      word 4 of *both* parameter blocks;
-///    * [`split_voiced_freq_code`] tries to put a joint code of the two
+///    * [`split_offset_code`] tries to put a joint code of the two
 ///      blocks' word 7 in the pitch field, which it does only when neither
 ///      block has a voiced band and at least one has a band in the third
 ///      voicing state. If it declines, the pitch field is
@@ -702,7 +702,7 @@ fn pack_pitch_and_voicing(
     let mut code = rate;
     let (fa, fb) = (prev[7], cur[7]);
     let bits = cfg[5] as u32;
-    let split = split_voiced_freq_code(&mut code, prev, cur, fa, fb, bits, 1);
+    let split = split_offset_code(&mut code, prev, cur, fa, fb, bits, 1);
     if split == 0 {
         let mut w0 = cur[6];
         let mut l = cur[2];

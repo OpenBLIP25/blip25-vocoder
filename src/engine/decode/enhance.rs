@@ -698,7 +698,7 @@ pub(crate) fn track_w0_if_voiced(state: u16, obs: i16, flags: u32) -> u16 {
 /// the size of its destination.
 ///
 /// Reference routine: `0x103178a0`.
-pub(crate) fn spectral_slope(out: &mut [i16], src: &[i16], n: i16, taps: &[i16]) {
+pub(crate) fn envelope_phase_terms(out: &mut [i16], src: &[i16], n: i16, taps: &[i16]) {
     let mut scratch = [0i16; 0x68];
     build_spectrum_history(&mut scratch, src, n);
     hilbert_diff(out, &scratch, n as u16, taps);

@@ -7,10 +7,9 @@
 //! sample (`0x80000 / w0` is the pitch period), and a *tone code* `c` in
 //! `5..=0x7a` is a single tone at `c / 256` cycles per sample, 31.25 Hz per
 //! step at 8 kHz. Codes `0x80..=0xa3` are two-frequency tones looked up in a
-//! table, and `0xff` in word 1 means the frame is not a tone. Several names
-//! here predate that reading: `rate` parameters, [`frame_size_class`],
-//! [`band_count_for_mode`], [`gain_for_rate`] and [`pitch_config_init`] all
-//! deal in tone codes.
+//! table, and `0xff` in word 1 means the frame is not a tone.
+//! [`tone_code_class`], [`tone_slot`], [`tone_level`] and
+//! [`build_tone_params`] all take such a code.
 
 use crate::engine::bfp::{div32, div32_half, div_norm, scale_ceil16};
 use crate::engine::fixed::{high16, norm_scan, read_i32, shift32, shl16, up16};
@@ -21,9 +20,9 @@ use crate::engine::vector::{copy16, fill16};
 /// Frame class (1 = speech, 2 = silence, 3 = tone).
 pub(crate) const P_CLASS: usize = 0;
 
-/// Tone code: the tone a class-3 block describes ([`pitch_config_init`] stores
+/// Tone code: the tone a class-3 block describes ([`build_tone_params`] stores
 /// it here); `0xff` in a block that is not a tone.
-pub(crate) const P_TAG: usize = 1;
+pub(crate) const P_TONE_CODE: usize = 1;
 
 /// Harmonic count *L*.
 pub(crate) const P_L: usize = 2;
@@ -36,7 +35,7 @@ pub(crate) const P_VOICE: usize = 4;
 /// Fundamental `w0`, in units of `2^-19` cycles per sample.
 pub(crate) const P_W0: usize = 6;
 
-/// The offset word that [`split_voiced_freq_code`] quantises for a block with
+/// The offset word that [`split_offset_code`] quantises for a block with
 /// a third-state band, and zeroes otherwise.
 pub(crate) const P_OFFS: usize = 7;
 
@@ -100,11 +99,11 @@ pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], mask: i16) {
 /// [`copy_params_spectrum`], and word 0x42 after them; words 0x40 and 0x41
 /// are cleared rather than copied. The decoder uses it to hand a block to the
 /// synthesiser and to save to and restore from the hold and give-up blocks.
-/// (The name calls those two words a phase accumulator; nothing in this module
-/// establishes what they hold.)
+/// Nothing in this module establishes what those two words hold; the decoder
+/// keeps a slow level tracker in word 0x41 of its previous-frame block.
 ///
 /// Reference routine: `0x1030c8b0`.
-pub(crate) fn copy_params_reset_phase(dst: &mut [i16], src: &[i16]) {
+pub(crate) fn copy_params_clear_40_41(dst: &mut [i16], src: &[i16]) {
     // The tail words 0x40..=0x42 are disjoint from the 0..0x40 that
     // `copy_params_spectrum` writes, so the order of the two halves is free.
     dst[0x40] = 0;
@@ -136,8 +135,8 @@ pub(crate) fn copy_params_spectrum(dst: &mut [i16], src: &[i16]) {
 ///
 /// Reference routine: `0x1030cdb0`.
 #[inline(never)]
-pub(crate) fn frame_size_class(x: i16) -> i8 {
-    let u = x as u16;
+pub(crate) fn tone_code_class(code: i16) -> i8 {
+    let u = code as u16;
     if u.wrapping_sub(5) < 0x76 {
         return 0;
     }
@@ -150,13 +149,13 @@ pub(crate) fn frame_size_class(x: i16) -> i8 {
     3 + (u.wrapping_sub(0xa0) > 3) as i8
 }
 
-/// The harmonic slot (a zero-based index, not a count) at which tone code `a`
-/// puts a peak, `mode` being the code's class from [`frame_size_class`].
+/// The harmonic slot (a zero-based index, not a count) at which tone code
+/// `code` puts a peak, `class` being the code's class from [`tone_code_class`].
 ///
-/// Class 0 computes it: `ceil(a · 0xa000 · 2^-19) - 1`, i.e.
-/// `ceil(a / 12.8) - 1`, floored at 0; `b` is ignored. Classes 1..3 read blob
-/// word `300 + b + 2·a` and subtract one: such a code names a pair of slots,
-/// and `b` (0 or 1) picks which. Since `a` is at least `0x80` there, the pairs
+/// Class 0 computes it: `ceil(code · 0xa000 · 2^-19) - 1`, i.e.
+/// `ceil(code / 12.8) - 1`, floored at 0; `b` is ignored. Classes 1..3 read
+/// blob word `300 + b + 2·code` and subtract one: such a code names a pair of
+/// slots, and `b` (0 or 1) picks which. Since `code` is at least `0x80` there, the pairs
 /// actually occupy words 556..628, between [`T_STEP`] and [`T_DEV`]; the base
 /// of 300 lies inside the cosine table. Any other class returns 0.
 ///
@@ -164,16 +163,16 @@ pub(crate) fn frame_size_class(x: i16) -> i8 {
 /// zero-extended.
 ///
 /// Reference routine: `0x1030cd50`.
-pub(crate) fn band_count_for_mode(mode: i32, a: i16, b: i16, cos_tbl: &[i16]) -> u32 {
-    if mode == 0 {
-        let r = scale_ceil16((a as i32).wrapping_mul(0xa000), 0xc).wrapping_sub(0x10000);
+pub(crate) fn tone_slot(class: i32, code: i16, b: i16, cos_tbl: &[i16]) -> u32 {
+    if class == 0 {
+        let r = scale_ceil16((code as i32).wrapping_mul(0xa000), 0xc).wrapping_sub(0x10000);
         if r < 0 {
             return 0;
         }
         return (r >> 16) as u16 as u32;
     }
-    if (mode as u32).wrapping_sub(1) < 3 {
-        let idx = 300 + b as i32 + (a as i32) * 2;
+    if (class as u32).wrapping_sub(1) < 3 {
+        let idx = 300 + b as i32 + (code as i32) * 2;
         return cos_tbl[idx as usize].wrapping_sub(1) as u16 as u32;
     }
     0
@@ -302,13 +301,13 @@ pub(crate) fn set_pitch_params(cfg: &mut [i16], period: i16) {
 
 /// Level word for tone code `code` at `db` decibels.
 ///
-/// `code` is classified as by [`frame_size_class`]. Class 0 (`5..=0x7a`)
+/// `code` is classified as by [`tone_code_class`]. Class 0 (`5..=0x7a`)
 /// writes [`db_to_gain`] of `db`; classes 1..3 (`0x80..=0xa3`) write that less
 /// `0x800`. Both return 1. Anything else writes 0 and returns 0: such a code
 /// is not a tone.
 ///
 /// Reference routine: `0x1030d3c0`.
-pub(crate) fn gain_for_rate(out: &mut i16, code: u16, db: i16) -> i32 {
+pub(crate) fn tone_level(out: &mut i16, code: u16, db: i16) -> i32 {
     let class: i16 = if code.wrapping_sub(5) < 0x76 {
         0
     } else if code.wrapping_sub(0x80) < 0x10 {
@@ -333,31 +332,31 @@ pub(crate) fn gain_for_rate(out: &mut i16, code: u16, db: i16) -> i32 {
 
 /// Mean of the two entries of `arr` at the slots a tone code names.
 ///
-/// `rate` is the tone code. It is classified with [`frame_size_class`] and
-/// [`band_count_for_mode`] gives its two slot indices. The result is
+/// `code` is the tone code. It is classified with [`tone_code_class`] and
+/// [`tone_slot`] gives its two slot indices. The result is
 /// `floor((arr[hi] + arr[lo]) / 2)`: both
 /// terms are promoted to Q31 and halved before the add, so the sum is exact
 /// and cannot overflow, and its high word is returned sign-extended to `i32`.
 ///
 /// `tbl` is the constant blob based at `0x1037f978` (see
-/// [`pitch_config_init`]). For class 0 the two indices coincide; for class 4 —
-/// an out-of-range `rate` — both are 0, so the answer is `arr[0]`.
+/// [`build_tone_params`]). For class 0 the two indices coincide; for class 4 —
+/// an out-of-range `code` — both are 0, so the answer is `arr[0]`.
 ///
 /// Reference routine: `0x10312030`.
-pub(crate) fn band_pair_mean(arr: &[i16], rate: i16, tbl: &[i16]) -> i32 {
-    let cls = frame_size_class(rate) as i16 as i32;
-    let i_lo = band_count_for_mode(cls, rate, 0, tbl) as u16 as i16;
-    let i_hi = band_count_for_mode(cls, rate, 1, tbl) as u16 as i16;
+pub(crate) fn band_pair_mean(arr: &[i16], code: i16, tbl: &[i16]) -> i32 {
+    let cls = tone_code_class(code) as i16 as i32;
+    let i_lo = tone_slot(cls, code, 0, tbl) as u16 as i16;
+    let i_hi = tone_slot(cls, code, 1, tbl) as u16 as i16;
     let a = up16(arr[i_hi as usize]) >> 1;
     let b = up16(arr[i_lo as usize]) >> 1;
     a.wrapping_add(b) >> 16
 }
 
 /// Word offset, from the base of the constant blob at `0x1037f978`, of the
-/// fundamental table [`pitch_config_init`] reads: 36 words, indexed by the
+/// fundamental table [`build_tone_params`] reads: 36 words, indexed by the
 /// tone code less `0x80`. The blob runs: the 512-word cosine table, eight
 /// other words, this table at 520..556, the 36 slot pairs
-/// [`band_count_for_mode`] reads at 556..628, then [`T_DEV`] at 628..664.
+/// [`tone_slot`] reads at 556..628, then [`T_DEV`] at 628..664.
 /// Callers must pass it as one slice.
 const T_STEP: usize = (0x1037_fd88 - 0x1037_f978) / 2; // 520
 
@@ -368,7 +367,7 @@ const T_DEV: usize = (0x1037_fe60 - 0x1037_f978) / 2; //  628
 /// Build the parameter block of a tone frame from its tone code, with one or
 /// two spectral peaks.
 ///
-/// `rate` is the tone code that [`frame_size_class`] classifies:
+/// `code` is the tone code that [`tone_code_class`] classifies:
 /// class 0 (`5..=0x7a`) is the single-peak arithmetic case, classes 1..3
 /// (`0x80..=0xa3`) are the two-peak table-driven cases, and anything else is
 /// rejected with a return of 4 before `cfg` is touched.
@@ -382,13 +381,13 @@ const T_DEV: usize = (0x1037_fe60 - 0x1037_f978) / 2; //  628
 /// | 2 | harmonic count: the top peak's slot + 1, clamped to `[9, 56]` |
 /// | 3 | the peak slot (class 0) or the two slots packed `lower<<8 \| upper` |
 /// | 4,5 | the dword 1: the lowest band voiced, the rest unvoiced |
-/// | 6 | fundamental: `rate · 2^11 / (slot + 1)` for class 0, which puts harmonic `slot + 1` on the tone; else from [`T_STEP`] |
+/// | 6 | fundamental: `code · 2^11 / (slot + 1)` for class 0, which puts harmonic `slot + 1` on the tone; else from [`T_STEP`] |
 /// | 7 | 0 |
 /// | 8.. | 56 magnitudes, pre-filled with the floor `-0x4fff` |
 ///
 /// Each peak is written at its own slot. Class 0 has one peak, of level `hi`
 /// (`lo` is unused), clamped to `[-0x5000, 0x77ff]`. Classes 1..3 have two,
-/// at the slots [`band_count_for_mode`] names, of levels `lo` and `hi` clamped
+/// at the slots [`tone_slot`] names, of levels `lo` and `hi` clamped
 /// to `[-0x5000, 0x6fff]`.
 ///
 /// With `apply != 0` the magnitudes are additionally shaped: [`spread_peak`]
@@ -398,18 +397,18 @@ const T_DEV: usize = (0x1037_fe60 - 0x1037_f978) / 2; //  628
 /// `dev` comes from [`T_DEV`].
 ///
 /// `tbl` is the constant blob based at `0x1037f978`; at least 664 words are
-/// touched. Returns 0 on success, 4 for an out-of-range `rate`.
+/// touched. Returns 0 on success, 4 for an out-of-range `code`.
 ///
 /// Reference routine: `0x1030ce40`.
-pub(crate) fn pitch_config_init(
+pub(crate) fn build_tone_params(
     cfg: &mut [i16],
-    rate: i16,
+    code: i16,
     lo: i16,
     hi: i16,
     apply: i16,
     tbl: &[i16],
 ) -> u32 {
-    let u = rate as u16;
+    let u = code as u16;
     let cls: i16 = if u.wrapping_sub(5) < 0x76 {
         0
     } else if u.wrapping_sub(0x80) < 0x10 {
@@ -439,12 +438,12 @@ pub(crate) fn pitch_config_init(
     };
 
     if cls == 0 {
-        let band = band_count_for_mode(0, rate, 0, tbl) as u16 as i16;
-        cfg[1] = rate;
+        let band = tone_slot(0, code, 0, tbl) as u16 as i16;
+        cfg[1] = code;
         cfg[3] = band;
 
-        // step = (rate << 20) / (byte-truncated (band+1) << 8), halved.
-        let num = ((rate as i32) as u32).wrapping_shl(20) as i32;
+        // step = (code << 20) / (byte-truncated (band+1) << 8), halved.
+        let num = ((code as i32) as u32).wrapping_shl(20) as i32;
         let den = high16(((band as i32 + 1) as u32).wrapping_shl(24) as i32) as i16;
         cfg[6] = div32_half(num, den) as i16;
 
@@ -459,10 +458,10 @@ pub(crate) fn pitch_config_init(
         return 0;
     }
 
-    let b_lo = band_count_for_mode(cls as i32, rate, 0, tbl) as u16 as i16;
-    let b_hi = band_count_for_mode(cls as i32, rate, 1, tbl) as u16 as i16;
-    cfg[1] = rate;
-    let k = rate.wrapping_sub(0x80) as usize;
+    let b_lo = tone_slot(cls as i32, code, 0, tbl) as u16 as i16;
+    let b_hi = tone_slot(cls as i32, code, 1, tbl) as u16 as i16;
+    cfg[1] = code;
+    let k = code.wrapping_sub(0x80) as usize;
     cfg[3] = ((b_lo as u16 as u32) << 8).wrapping_add(b_hi as u16 as u32) as i16;
     cfg[6] = tbl[T_STEP + k];
 
@@ -559,7 +558,7 @@ fn spread_peak(arr: &mut [i16], peak: i16, level: i16, dec: i16) {
 }
 
 /// `x - 0x5000`, saturating: formed as `up16(x) + 0xb0000000` with the high
-/// word kept. This is the level at which [`pitch_config_init`] starts the
+/// word kept. This is the level at which [`build_tone_params`] starts the
 /// skirt below a peak.
 #[inline]
 fn minus_1p25(x: i16) -> i16 {
@@ -637,10 +636,10 @@ fn quantise_uniform(index: &mut i16, l: i16, w: i16, cap: i16, enable: i16) -> i
 /// the field that otherwise carries the pitch.
 ///
 /// `a` and `b` are two parameter blocks, each with its dibit voicing map at
-/// word 4 ([`P_VOICE`]) and its offset at word 7 ([`P_OFFS`]). Despite the
-/// function's name, the low dibit bit (`0x55555555`) is the *voiced* flag, as
-/// everywhere else in the engine; the high bit (`0xaaaaaaaa`) is the third
-/// voicing state, and it is the third-state bands this routine serves.
+/// word 4 ([`P_VOICE`]) and its offset at word 7 ([`P_OFFS`]). The low dibit
+/// bit (`0x55555555`) is the *voiced* flag, as everywhere else in the engine;
+/// the high bit (`0xaaaaaaaa`) is the third voicing state, and it is the
+/// third-state bands this routine serves.
 ///
 /// The gate rejects outright — zeroing both word 7s and returning 0 — if
 /// either block has a voiced band, if `b[0] != 1` while `enable` is set, or if
@@ -656,7 +655,7 @@ fn quantise_uniform(index: &mut i16, l: i16, w: i16, cap: i16, enable: i16) -> i
 /// `enable` is the direction. Clear (the decoder): each part of `*code` is an
 /// index that [`quantise_uniform`] turns into a reconstruction level, written
 /// to the block's word 7. Set (the encoder): [`quantise_uniform`] quantises
-/// `freq_a` / `freq_b` — the callers pass the blocks' own word 7 — to an
+/// `offs_a` / `offs_b` — the callers pass the blocks' own word 7 — to an
 /// index, writes the reconstruction back to word 7, and in the both-blocks
 /// case the two indices are recombined into `*code` as `r + q·n`, clamped to
 /// `[0, (0x3c << (bits − 6)) − 1]`.
@@ -668,12 +667,12 @@ fn quantise_uniform(index: &mut i16, l: i16, w: i16, cap: i16, enable: i16) -> i
 /// count `2^bits` is a signed 16-bit word.
 ///
 /// Reference routine: `0x103132b0`.
-pub(crate) fn split_voiced_freq_code(
+pub(crate) fn split_offset_code(
     code: &mut i16,
     a: &mut [i16],
     b: &mut [i16],
-    freq_a: i16,
-    freq_b: i16,
+    offs_a: i16,
+    offs_b: i16,
     bits: u32,
     enable: i32,
 ) -> i32 {
@@ -708,14 +707,14 @@ pub(crate) fn split_voiced_freq_code(
         if b_third {
             a[7] = 0;
             let n = shl16(1, bits) as i16;
-            b[7] = quantise_uniform(code, n, freq_b, cap, enable as i16) as i16;
+            b[7] = quantise_uniform(code, n, offs_b, cap, enable as i16) as i16;
         }
         return 1;
     }
     if !b_third {
         b[7] = 0;
         let n = shl16(1, bits) as i16;
-        a[7] = quantise_uniform(code, n, freq_a, cap, enable as i16) as i16;
+        a[7] = quantise_uniform(code, n, offs_a, cap, enable as i16) as i16;
         return 1;
     }
 
@@ -744,8 +743,8 @@ pub(crate) fn split_voiced_freq_code(
         }
     }
 
-    a[7] = quantise_uniform(&mut r, ni, freq_a, cap, enable as i16) as i16;
-    b[7] = quantise_uniform(&mut q, ni, freq_b, cap, enable as i16) as i16;
+    a[7] = quantise_uniform(&mut r, ni, offs_a, cap, enable as i16) as i16;
+    b[7] = quantise_uniform(&mut q, ni, offs_b, cap, enable as i16) as i16;
 
     if on {
         let v = r.wrapping_add(q.wrapping_mul(ni));

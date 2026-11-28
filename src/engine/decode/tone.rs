@@ -12,9 +12,7 @@ use crate::engine::fixed::{
     high16, norm_bsr_or_zero, popcount_low, read_i32, shift32, shift32_wide, up16,
 };
 use crate::engine::math::pow2_vector;
-use crate::engine::params::{
-    band_count_for_mode, copy_params_spectrum, frame_size_class, pitch_config_init,
-};
+use crate::engine::params::{build_tone_params, copy_params_spectrum, tone_code_class, tone_slot};
 use crate::engine::vector::fill16;
 
 /// Decode a tone (signalling) frame from the payload bits and build the
@@ -36,17 +34,17 @@ use crate::engine::vector::fill16;
 /// an integrity check: copy 0 is taken as the value, and the frame is rejected
 /// if the **high nibble** of copy 1 differs from copy 0 at all, or if the
 /// total Hamming distance from copy 0 over all later copies reaches 6. A
-/// rejected frame passes `-1` as the tone code, which [`pitch_config_init`]
+/// rejected frame passes `-1` as the tone code, which [`build_tone_params`]
 /// refuses.
 ///
 /// The 7-bit amplitude `v` becomes the level
 /// `((2·v - 17) · 0x78f2 · 256) >> 16` — about 242 per code, i.e. 0.118 as a
 /// Q11 base-2 log magnitude — and is used for both peaks of a dual tone.
 ///
-/// On success (`pitch_config_init` returning 0) the freshly built block is
+/// On success (`build_tone_params` returning 0) the freshly built block is
 /// also copied into `synth`, the first half-frame's block, by
 /// [`copy_params_spectrum`], so both half-frames play the same spectrum.
-/// Returns the `pitch_config_init` status: 0 accepted, 4 rejected.
+/// Returns the `build_tone_params` status: 0 accepted, 4 rejected.
 ///
 /// `bits`/`pos` are the payload and its bit cursor, `alloc` the bit-allocation
 /// descriptor, and `tbl` the constant blob based at `0x1037f978`.
@@ -95,7 +93,7 @@ pub(crate) fn decode_tone_frame(
     let r = ((v << 17).wrapping_sub(0x0010_0001) >> 16) as i16;
     let level = (((r as i32).wrapping_mul(0x0078_f200)) >> 16) as i16;
 
-    let st = pitch_config_init(cfg, tone, level, level, 0, tbl) as u16 as i16;
+    let st = build_tone_params(cfg, tone, level, level, 0, tbl) as u16 as i16;
     if st == 0 {
         copy_params_spectrum(synth, cfg);
     }
@@ -141,7 +139,7 @@ pub(crate) fn decode_tone_frame(
 ///
 /// On acceptance `p[0]` becomes 3 (tone frame), `p[1]` the code, and `p[3]`
 /// either the single harmonic index or the packed pair
-/// `slot(b = 0) << 8 | slot(b = 1)` of [`band_count_for_mode`]. `p[1]` is
+/// `slot(b = 0) << 8 | slot(b = 1)` of [`tone_slot`]. `p[1]` is
 /// pre-set to `0xff` (no tone) on every call.
 ///
 /// `prev_code` is the previous frame's tone code. `hist` is the caller's
@@ -149,7 +147,7 @@ pub(crate) fn decode_tone_frame(
 /// pitch code in the high byte, the voicing field narrowed to a byte in the
 /// low — which is the pattern the codeword search matches, and `hist[0..2]`
 /// are the two frames before it. `cos_tbl` is the blob
-/// [`band_count_for_mode`] reads and `codewords` the table
+/// [`tone_slot`] reads and `codewords` the table
 /// [`nearest_codeword`] searches.
 ///
 /// Domain: `1 <= p[2] <= 56`. To match the reference `p[2]` must also exceed
@@ -210,7 +208,7 @@ pub(crate) fn detect_tone_frame(
             0x7fdf
         } else {
             let mut t = 0x7eb8;
-            if peak_i <= 1 && peak_i == band_count_for_mode(0, prev_code, 0, cos_tbl) as i16 {
+            if peak_i <= 1 && peak_i == tone_slot(0, prev_code, 0, cos_tbl) as i16 {
                 t = 0x7f5c;
             }
             t
@@ -279,7 +277,7 @@ pub(crate) fn detect_tone_frame(
             if accept {
                 p[1] = code;
                 p[0] = 3;
-                p[3] = band_count_for_mode(0, code, 0, cos_tbl) as u16 as i16;
+                p[3] = tone_slot(0, code, 0, cos_tbl) as u16 as i16;
             }
             return;
         }
@@ -304,13 +302,13 @@ pub(crate) fn detect_tone_frame(
         return;
     }
 
-    let leg_a = band_count_for_mode(1, code, 0, cos_tbl) as u16 as i16;
+    let leg_a = tone_slot(1, code, 0, cos_tbl) as u16 as i16;
     let e_a = if voiced_dibit(p, leg_a) == 1 {
         ((lin[leg_a as usize] as i32) << 16) >> 1
     } else {
         0
     };
-    let leg_b = band_count_for_mode(1, code, 1, cos_tbl) as u16 as i16;
+    let leg_b = tone_slot(1, code, 1, cos_tbl) as u16 as i16;
     let e_b = if voiced_dibit(p, leg_b) == 1 {
         ((lin[leg_b as usize] as i32) << 16) >> 1
     } else {
@@ -416,8 +414,8 @@ fn nearest_codeword(
 /// Force a tone block's linear magnitudes to a pure tone. The synthesiser
 /// applies this to a tone block on an IMBE stream.
 ///
-/// The block's word 1 carries a *tone code*. [`frame_size_class`] classifies
-/// it and [`band_count_for_mode`] is asked twice, with `b = 0` and `b = 1`,
+/// The block's word 1 carries a *tone code*. [`tone_code_class`] classifies
+/// it and [`tone_slot`] is asked twice, with `b = 0` and `b = 1`,
 /// for the pair of harmonic indices that carry the tone — for codes
 /// `0x80..=0xa3` those come straight out of the two-word-per-code table at
 /// `0x1037fdd0` (word `300 + 2·code` of `cos_tbl`), for the single-tone codes
@@ -443,9 +441,9 @@ fn nearest_codeword(
 /// Reference routine: `0x1030c970`.
 pub(crate) fn tone_frame_fixup(p: &mut [i16], cos_tbl: &[i16]) {
     let code = p[1];
-    let class = frame_size_class(code) as i32;
-    let ia = band_count_for_mode(class, code, 0, cos_tbl) as u16 as i16;
-    let ib = band_count_for_mode(class, code, 1, cos_tbl) as u16 as i16;
+    let class = tone_code_class(code) as i32;
+    let ia = tone_slot(class, code, 0, cos_tbl) as u16 as i16;
+    let ib = tone_slot(class, code, 1, cos_tbl) as u16 as i16;
 
     let n = p[2];
     let mut i: i16 = 0;
@@ -480,7 +478,7 @@ pub(crate) fn tone_frame_fixup(p: &mut [i16], cos_tbl: &[i16]) {
 /// code and `[3]` the harmonic index that carries the tone. `prev` is the
 /// block synthesised before it (the hold block), of which `[0]` (class),
 /// `[1]` (tone code) and `[3]` (harmonic index) are read. Nothing happens
-/// unless both codes are single-tone codes ([`frame_size_class`] 0) and `prev`
+/// unless both codes are single-tone codes ([`tone_code_class`] 0) and `prev`
 /// is a tone block (class 3).
 ///
 /// If the previous index is within one of ours *and* our code is below
@@ -501,13 +499,13 @@ pub(crate) fn tone_frame_fixup(p: &mut [i16], cos_tbl: &[i16]) {
 ///
 /// Reference routine: `0x1030ca70`.
 pub(crate) fn retune_tone_from_prev(params: &mut [i16], tags: &mut [i16], prev: &[i16]) {
-    if frame_size_class(params[1]) != 0 {
+    if tone_code_class(params[1]) != 0 {
         return;
     }
     if prev[0] != 3 {
         return;
     }
-    if frame_size_class(prev[1]) != 0 {
+    if tone_code_class(prev[1]) != 0 {
         return;
     }
 

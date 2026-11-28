@@ -2,7 +2,7 @@
 //! input history, the eight-band spectrum over time built from its output,
 //! and the activity gate and weights that spectrum is summed with.
 
-use crate::engine::bfp::{add_norm, compare_scaled, mant_exp_gt, sqrt_to_exp};
+use crate::engine::bfp::{add_norm, mant_exp_gt, mant_exp_lt, sqrt_to_exp};
 use crate::engine::encode::front_end::apply_sym_window;
 use crate::engine::encode::tracker::frame_tracker_step;
 use crate::engine::fft::rfft_forward;
@@ -880,7 +880,7 @@ fn subband_row_weight(
 /// Otherwise the remainder is multiplied by about 0.667 (high word by
 /// `0xaac0`, low word by `0x5560 >> 15`), shifted down by 9 and
 /// exponentiated with [`pow2_frac`]; the result is renormalised and raised to
-/// `0x51eb · 2^-6` (0.01) if it is below that ([`compare_scaled`]).
+/// `0x51eb · 2^-6` (0.01) if it is below that ([`mant_exp_lt`]).
 ///
 /// Returns the exponent; the mantissa is written to `out`.
 ///
@@ -904,7 +904,7 @@ fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
     let nrm = if m == 0 { 0u16 } else { norm_scan(m) as u16 };
     let e = exp.wrapping_sub(nrm as i16);
     let mant = ((m.wrapping_shl(nrm as u32 & 0x1f)) >> 16) as i16;
-    if compare_scaled(mant, e, 0x51eb, -6) {
+    if mant_exp_lt(mant, e, 0x51eb, -6) {
         *out = 0x51eb;
         return -6;
     }
