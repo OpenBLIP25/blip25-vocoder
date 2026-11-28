@@ -2,6 +2,7 @@
 //! samples, run twice per half-frame by the front end.
 use crate::engine::bfp::div_norm;
 use crate::engine::fixed::{high16, norm_scan_or_zero, norm_shift_mant, shift32};
+use crate::engine::tables;
 use crate::engine::vector::{normalise_to_exp, snap};
 
 /// The encoder's critically sampled analysis filter bank: a
@@ -10,9 +11,10 @@ use crate::engine::vector::{normalise_to_exp, snap};
 ///
 /// `x` holds `2n` input samples at block exponent `exp` and is overwritten as
 /// working storage. `window` holds the Q15 fold taps, of which the first `n`
-/// are read. `tbl` is the 160-entry Q15 cosine table at `0x1037ff40`,
-/// `T[m] = round(32767·cos(2π(m + ½)/160))`. The `n` sub-band amplitudes are
-/// written to `out` on one common block exponent, which is returned.
+/// are read. The `n` sub-band amplitudes are written to `out` on one common
+/// block exponent, which is returned. `T` below is the 160-entry Q15 cosine
+/// table at `0x1037ff40` ([`tables::DCT160`]),
+/// `T[m] = round(32767·cos(2π(m + ½)/160))`.
 ///
 /// **Stage 1 — fold.** The `2n` input words are renormalised, then folded to
 /// `n` values:
@@ -48,7 +50,7 @@ use crate::engine::vector::{normalise_to_exp, snap};
 ///
 /// Domain: `n == 40` and `window`/`x` of 80 words, which is the only size the
 /// codec uses; the function asserts it, because stage 2 is driven by index
-/// tables built for 40 bins ([`fb40_indices`]). The reference's loop is
+/// tables built for 40 bins ([`fb40_coefficients`]). The reference's loop is
 /// general for even `n <= 40`.
 ///
 /// Reference routine: `0x1031cb10`.
@@ -58,7 +60,6 @@ pub(crate) fn subband_filterbank(
     exp: i32,
     window: &[i16],
     n: i32,
-    tbl: &[i16],
 ) -> i32 {
     let ns = n as i16;
     let halfn = (ns >> 1) as u16; // n/2 pairs in the fold and in each bin sum
@@ -105,27 +106,23 @@ pub(crate) fn subband_filterbank(
     // --- stage 2: DCT-IV --------------------------------------------------
     // The codec only ever runs this at 40 bins. At that size the reference's
     // phase walk through the cosine table depends on nothing but the bin
-    // number, so its indices are tabulated (`FB40_ASC` / `FB40_DESC`) and each
-    // bin is two 20-tap dot products: one over the ascending input, one over
-    // the descending.
+    // number, so the coefficient each tap meets in each bin is tabulated
+    // (`FB40_ASC` / `FB40_DESC`) and every bin is two 20-tap dot products: one
+    // over the ascending input, one over the descending.
+    //
+    // The sums are taken tap by tap across all forty bins at once (see
+    // `SplitSums`); each is exact in 64 bits.
     assert_eq!(ns, 0x28, "subband_filterbank: only the 40-bin size exists");
-    let mut bin_exp = [0i16; 64];
-    let mut ascending = [0i32; 20];
-    let mut descending = [0i32; 20];
-    for j in 0..20 {
-        ascending[j] = x[j] as i32;
-        descending[j] = x[39 - j] as i32;
+    let mut asc = SplitSums::new();
+    let mut desc = SplitSums::new();
+    for tap in 0..20 {
+        asc.add_scaled(&FB40_ASC[tap], x[tap]);
+        desc.add_scaled(&FB40_DESC[tap], x[39 - tap]);
     }
+    let mut bin_exp = [0i16; 64];
     for bin in 0..40 {
-        // An `i16 * i16` product fits `i32` and twenty of them fit `i64`, so
-        // the sums are exact; the doubling and the per-bin sign pattern are
-        // applied once at the end.
-        let mut asc = 0i64;
-        let mut desc = 0i64;
-        for j in 0..20 {
-            asc += (ascending[j] * tbl[FB40_ASC[bin][j] as usize] as i32) as i64;
-            desc += (descending[j] * tbl[FB40_DESC[bin][j] as usize] as i32) as i64;
-        }
+        // The doubling and the per-bin sign pattern are applied once here.
+        let (asc, desc) = (asc.total(bin), desc.total(bin));
         let acc = 2 * match bin & 3 {
             0 => asc - desc,
             1 => asc + desc,
@@ -160,16 +157,56 @@ pub(crate) fn subband_filterbank(
     -0x20
 }
 
-/// Cosine-table indices for [`subband_filterbank`]'s DCT-IV at 40 bins,
-/// `[bin][tap]`: for the ascending-input taps when `desc` is false, for the
+/// Forty running sums of `i16 * i16` products, built up one input word at a
+/// time across all forty at once.
+///
+/// Each sum is exact. It is kept as the sum of the products' high halves and
+/// the sum of their low halves, which twenty products leave far inside 32
+/// bits, and the two are joined in 64 bits by [`Self::total`]. That keeps
+/// everything in the accumulation loop 32 bits wide, so it compiles to vector
+/// instructions; a bank of running 64-bit sums does not.
+struct SplitSums {
+    high: [i32; 40],
+    low: [i32; 40],
+}
+
+impl SplitSums {
+    fn new() -> Self {
+        Self {
+            high: [0; 40],
+            low: [0; 40],
+        }
+    }
+
+    /// Add `coef[bin] * x` to the sum for every bin.
+    #[inline(always)]
+    fn add_scaled(&mut self, coef: &[i16; 40], x: i16) {
+        let x = x as i32;
+        let sums = self.high.iter_mut().zip(&mut self.low);
+        for ((high, low), &c) in sums.zip(coef) {
+            let product = c as i32 * x;
+            *high += product >> 16;
+            *low += product & 0xffff;
+        }
+    }
+
+    /// The sum for `bin`.
+    fn total(&self, bin: usize) -> i64 {
+        ((self.high[bin] as i64) << 16) + self.low[bin] as i64
+    }
+}
+
+/// Cosine coefficients for [`subband_filterbank`]'s DCT-IV at 40 bins,
+/// `[tap][bin]`: for the ascending-input taps when `desc` is false, for the
 /// descending-input taps when it is true.
 ///
-/// The reference steps two alternating phase registers modulo 160, each
-/// wrapped by a single conditional subtraction. This runs the same recurrence
-/// at compile time, so the table is the reference's own index sequence rather
-/// than a closed formula for it.
-const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
-    let mut t = [[0u8; 20]; 40];
+/// The reference steps two alternating phase registers modulo 160 through
+/// [`tables::DCT160`], each wrapped by a single conditional subtraction. This
+/// runs the same recurrence at compile time, so the table holds the entries
+/// the reference's own index sequence reaches rather than a closed formula
+/// for them.
+const fn fb40_coefficients(desc: bool) -> [[i16; 40]; 20] {
+    let mut t = [[0i16; 40]; 20];
     let mut inc: i16 = 0x29;
     let mut k: i16 = 0;
     let mut cur: i16 = 0x14;
@@ -184,8 +221,8 @@ const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
             };
             let step = inc + 2 * pos;
             let mut a = cur;
-            let mut j = 0usize;
-            while j < 20 {
+            let mut tap = 0usize;
+            while tap < 20 {
                 let a2 = if a + 0x78 > 0x9f { a - 0x28 } else { a + 0x78 };
                 let nxt = if a2 + step > 0x9f {
                     a2 + step - 0xa0
@@ -193,9 +230,9 @@ const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
                     a2 + step
                 };
                 assert!(a >= 0 && a < 0xa0 && a2 >= 0 && a2 < 0xa0);
-                t[bin][j] = if desc { a2 as u8 } else { a as u8 };
+                t[tap][bin] = tables::DCT160[if desc { a2 } else { a } as usize];
                 a = nxt;
-                j += 1;
+                tap += 1;
             }
             bin += 1;
             cur = next;
@@ -207,8 +244,8 @@ const fn fb40_indices(desc: bool) -> [[u8; 20]; 40] {
     t
 }
 
-/// [`fb40_indices`] for the ascending-input taps.
-static FB40_ASC: [[u8; 20]; 40] = fb40_indices(false);
+/// [`fb40_coefficients`] for the ascending-input taps.
+static FB40_ASC: [[i16; 40]; 20] = fb40_coefficients(false);
 
-/// [`fb40_indices`] for the descending-input taps.
-static FB40_DESC: [[u8; 20]; 40] = fb40_indices(true);
+/// [`fb40_coefficients`] for the descending-input taps.
+static FB40_DESC: [[i16; 40]; 20] = fb40_coefficients(true);

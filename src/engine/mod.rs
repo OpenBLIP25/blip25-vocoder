@@ -418,7 +418,6 @@ fn enc_front_tables() -> FrontEndTables<'static> {
         subband_win: &tables::SUBBAND_WINDOW,
         cos: &tables::COS512,
         fb_win: &tables::FB_WINDOW,
-        fb_tbl: &tables::DCT160,
         tone: ToneTables {
             class: &R[0..16],
             lin_lo_a: &R[16..20],

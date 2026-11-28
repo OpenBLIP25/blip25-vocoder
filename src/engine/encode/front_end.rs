@@ -36,8 +36,6 @@ pub(crate) struct FrontEndTables<'a> {
     pub cos: &'a [i16],
     /// `0x10380080` — the Q15 fold taps of the 40-band filter bank.
     pub fb_win: &'a [i16],
-    /// `0x1037ff40` — the 160-entry cosine table of that filter bank's DCT-IV.
-    pub fb_tbl: &'a [i16],
     /// `0x10381ba8` — the signalling-tone class and frequency tables.
     pub tone: ToneTables<'a>,
 }
@@ -185,9 +183,7 @@ pub(crate) fn front_end(
         );
 
         // 5a. spectral envelope, band voicing and the two filter-bank taps.
-        analyse_frame_spectrum(
-            sp, half, ring, &mut work, nsamp, trk, t.cos, t.fb_win, t.fb_tbl,
-        );
+        analyse_frame_spectrum(sp, half, ring, &mut work, nsamp, trk, t.cos, t.fb_win);
     }
 
     // 5b. signalling-tone classification over the new spectrum.
@@ -565,7 +561,6 @@ fn analyse_frame_spectrum(
     cfg: &[i16],
     cos_tbl: &[i16],
     fb_win: &[i16],
-    fb_tbl: &[i16],
 ) {
     // Both exponents are formed in 16 bits and zero-extended into the call.
     let power_exp = sp[sp::EXP] as u16 as i32;
@@ -615,7 +610,7 @@ fn analyse_frame_spectrum(
     let mut exp_w = sp::FB_EXP;
     for _ in 0..2 {
         copy16(work, &ring[at as i32 as usize..], 0x50);
-        let e = subband_filterbank(&mut sp[out_w..], work, 0xf, fb_win, 0x28, fb_tbl);
+        let e = subband_filterbank(&mut sp[out_w..], work, 0xf, fb_win, 0x28);
         sp[exp_w] = e as i16;
         at = at.wrapping_add(0x28);
         out_w += 0x28;

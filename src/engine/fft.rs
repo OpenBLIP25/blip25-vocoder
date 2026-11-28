@@ -64,55 +64,89 @@ pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
     exp_in.wrapping_sub(acc as i32)
 }
 
-/// In-place bit-reversal permutation for an FFT of `size`
-/// points.
+/// In-place bit-reversal permutation for an FFT of `size` points.
 ///
-/// The swap lists are stored as *incremental* index deltas, after a leading
-/// count: two running cursors start at the base of the buffer, each entry
-/// advances them by its delta pair, and the two words at the resulting
-/// positions are exchanged — then both cursors step one further and a second
-/// exchange is made. Data is interleaved `(real, imag)`, which is why swaps
-/// come in adjacent pairs.
+/// Each entry of the size's swap list exchanges two complex points, that is
+/// two adjacent `(real, imag)` word pairs.
 ///
-/// Sizes 8, 16, 32 and 64 select their own table; anything else — including
-/// 4, for which no table exists — falls to the 128-point table, which needs a
+/// Sizes 8, 16, 32 and 64 select their own list; anything else — including
+/// 4, for which no list exists — falls to the 128-point one, which needs a
 /// 256-word buffer.
 ///
 /// Reference routine: `0x1031a870`.
 fn bit_reverse(buf: &mut [i16], size: i16) {
-    let tbl: &[i16] = match size {
-        8 => &tables::BITREV8,
-        16 => &tables::BITREV16,
-        32 => &tables::BITREV32,
-        64 => &tables::BITREV64,
-        _ => &tables::BITREV128,
+    let swaps: &[[u8; 2]] = match size {
+        8 => &SWAPS8,
+        16 => &SWAPS16,
+        32 => &SWAPS32,
+        64 => &SWAPS64,
+        _ => &SWAPS128,
     };
-    if tbl[0] <= 0 {
-        return;
-    }
-    let (mut pa, mut pb) = (0isize, 0isize);
-    for k in 0..tbl[0] as u16 as usize {
-        let ia = pa + tbl[1 + 2 * k] as isize;
-        pa = ia + 1;
-        let ib = pb + tbl[2 + 2 * k] as isize;
-        pb = ib + 1;
-        buf.swap(ia as usize, ib as usize);
-        buf.swap(pa as usize, pb as usize);
+    for &[a, b] in swaps {
+        let (a, b) = (a as usize, b as usize);
+        buf.swap(a, b);
+        buf.swap(a + 1, b + 1);
     }
 }
 
-/// Twiddles regrouped per FFT pass so [`radix2_pass`] reads them
-/// contiguously: the pass of span `S` (2, 4, .. 64) owns `[S-2 .. 2S-2)`,
-/// entry `k` being `tables::COS512[k * 256/S]` (cos) or
-/// `tables::COS512[128 + k * 256/S]` (sin).
-const fn stage_twiddles(sin: bool) -> [i16; 126] {
-    let mut t = [0i16; 126];
+/// The swap list of one bit-reversal table as absolute word offsets.
+///
+/// The reference stores each list as a count followed by *incremental* index
+/// deltas: two running cursors start at the base of the buffer, each entry
+/// advances them by its delta pair, the words there are exchanged, and both
+/// cursors then step one further for a second exchange. That walk is done
+/// here, at compile time; an entry is the pair of cursor positions for the
+/// first exchange, the second being one word on from each.
+const fn swap_list<const N: usize>(deltas: &[i16]) -> [[u8; 2]; N] {
+    assert!(deltas[0] as usize == N);
+    let mut swaps = [[0u8; 2]; N];
+    let (mut a, mut b) = (0i32, 0i32);
+    let mut k = 0;
+    while k < N {
+        a += deltas[1 + 2 * k] as i32;
+        b += deltas[2 + 2 * k] as i32;
+        assert!(0 <= a && a < 255 && 0 <= b && b < 255);
+        swaps[k] = [a as u8, b as u8];
+        a += 1;
+        b += 1;
+        k += 1;
+    }
+    swaps
+}
+
+static SWAPS8: [[u8; 2]; 2] = swap_list(&tables::BITREV8);
+static SWAPS16: [[u8; 2]; 6] = swap_list(&tables::BITREV16);
+static SWAPS32: [[u8; 2]; 12] = swap_list(&tables::BITREV32);
+static SWAPS64: [[u8; 2]; 28] = swap_list(&tables::BITREV64);
+static SWAPS128: [[u8; 2]; 56] = swap_list(&tables::BITREV128);
+
+/// Words in each rotor table: two per point, for spans 2, 4, .. 128.
+const ROTOR_WORDS: usize = 2 * (2 + 4 + 8 + 16 + 32 + 64 + 128);
+
+/// Twiddles regrouped so that every pass reads its own contiguously, each
+/// stored as the pair of 16-bit factors that produce one output of the
+/// rotation as a sum of two adjacent products:
+///
+/// ```text
+/// t = re*c + im*(-s)     real table holds (c, -s)
+/// u = re*s + im*c        imaginary table holds (s, c)
+/// ```
+///
+/// Span `S` owns words `[2S-4 .. 4S-4)`; its point `k` has
+/// `c = COS512[k * 256/S]` and `s = COS512[128 + k * 256/S]`. Spans 2..=64
+/// serve [`radix2_pass`] and the first half of spans 8..=128 serves
+/// [`fft_butterfly_pass`]. No entry of `COS512` is `-32768`, so `-s` fits.
+const fn stage_rotors(imag: bool) -> [i16; ROTOR_WORDS] {
+    let mut t = [0i16; ROTOR_WORDS];
     let mut span = 2usize;
-    while span <= 64 {
+    while span <= 128 {
         let stride = 256 / span;
         let mut k = 0;
         while k < span {
-            t[span - 2 + k] = tables::COS512[k * stride + if sin { 128 } else { 0 }];
+            let c = tables::COS512[k * stride];
+            let s = tables::COS512[128 + k * stride];
+            let at = 2 * (span - 2 + k);
+            (t[at], t[at + 1]) = if imag { (s, c) } else { (c, -s) };
             k += 1;
         }
         span *= 2;
@@ -120,32 +154,33 @@ const fn stage_twiddles(sin: bool) -> [i16; 126] {
     t
 }
 
-static STAGE_COS: [i16; 126] = stage_twiddles(false);
+static ROTOR_RE: [i16; ROTOR_WORDS] = stage_rotors(false);
 
-static STAGE_SIN: [i16; 126] = stage_twiddles(true);
+static ROTOR_IM: [i16; ROTOR_WORDS] = stage_rotors(true);
 
-/// Lane-expanded twiddles for the two shortest passes (span 2 and 4), where a
-/// group is too short for the butterfly loop to vectorise. Lane `l` of a group
-/// is word `l` of its even half; `.0[l]` multiplies the odd half's word `l`
-/// and `.1[l]` its partner `l ^ 1`: `(c, -s)` on real lanes, `(c, s)` on
-/// imaginary ones.
-const fn lane_twiddles<const L: usize>() -> ([i32; L], [i32; L]) {
-    let span = L / 2;
-    let (mut a, mut b) = ([0i32; L], [0i32; L]);
-    let mut l = 0;
-    while l < L {
-        let c = STAGE_COS[span - 2 + l / 2] as i32;
-        let s = STAGE_SIN[span - 2 + l / 2] as i32;
-        a[l] = c;
-        b[l] = if l & 1 == 0 { -s } else { s };
-        l += 1;
-    }
-    (a, b)
+/// The real and imaginary factor pairs for `count` points of the pass of
+/// `span`, starting at point `first`.
+fn rotors(span: usize, first: usize, count: usize) -> (&'static [i16], &'static [i16]) {
+    let at = 2 * (span - 2 + first);
+    (&ROTOR_RE[at..at + 2 * count], &ROTOR_IM[at..at + 2 * count])
 }
 
-static LANES2: ([i32; 4], [i32; 4]) = lane_twiddles::<4>();
+/// The whole of one short pass (`L / 2` points) as fixed-size arrays, for
+/// [`radix2_lanes`].
+const fn lane_rotors<const L: usize>(imag: bool) -> [i16; L] {
+    let src = if imag { &ROTOR_IM } else { &ROTOR_RE };
+    let mut t = [0i16; L];
+    let mut l = 0;
+    while l < L {
+        t[l] = src[L - 4 + l];
+        l += 1;
+    }
+    t
+}
 
-static LANES4: ([i32; 8], [i32; 8]) = lane_twiddles::<8>();
+static LANES2: ([i16; 4], [i16; 4]) = (lane_rotors(false), lane_rotors(true));
+
+static LANES4: ([i16; 8], [i16; 8]) = (lane_rotors(false), lane_rotors(true));
 
 /// One twiddled FFT pass over the whole buffer, in its scaled or plain form.
 ///
@@ -161,52 +196,68 @@ static LANES4: ([i32; 8], [i32; 8]) = lane_twiddles::<8>();
 /// differ only in which 16 bits of the 32-bit result they keep: `SH = 16` is
 /// the scaled pass (bits 16..=31, halving the block), `SH = 15` the plain one
 /// (bits 15..=30, wrapping if the block has no headroom). Spans 2 and 4 are
-/// handed to [`radix2_lanes`].
+/// handed to [`radix2_lanes`], longer ones group by group to
+/// [`radix2_group`].
 #[inline(always)]
 fn radix2_pass<const SH: u32>(data: &mut [i16], span: usize) {
     match span {
         2 => radix2_lanes::<SH, 4>(data, &LANES2.0, &LANES2.1),
         4 => radix2_lanes::<SH, 8>(data, &LANES4.0, &LANES4.1),
         _ => {
-            let cos = &STAGE_COS[span - 2..2 * span - 2];
-            let sin = &STAGE_SIN[span - 2..2 * span - 2];
+            let (rotor_re, rotor_im) = rotors(span, 0, span);
             for group in data.chunks_exact_mut(4 * span) {
                 let (even, odd) = group.split_at_mut(2 * span);
-                for (((e, o), &c), &s) in even
-                    .chunks_exact_mut(2)
-                    .zip(odd.chunks_exact_mut(2))
-                    .zip(cos)
-                    .zip(sin)
-                {
-                    let (c, s) = (c as i32, s as i32);
-                    let (re, im) = (o[0] as i32, o[1] as i32);
-                    let t = c.wrapping_mul(re).wrapping_sub(s.wrapping_mul(im));
-                    let u = c.wrapping_mul(im).wrapping_add(s.wrapping_mul(re));
-                    let half_re = (e[0] as i32) << 15;
-                    let half_im = (e[1] as i32) << 15;
-                    e[0] = (half_re.wrapping_add(t) >> SH) as i16;
-                    o[0] = (half_re.wrapping_sub(t) >> SH) as i16;
-                    e[1] = (half_im.wrapping_add(u) >> SH) as i16;
-                    o[1] = (half_im.wrapping_sub(u) >> SH) as i16;
-                }
+                radix2_group::<SH>(even, odd, rotor_re, rotor_im);
             }
         }
     }
 }
 
+/// One group of [`radix2_pass`]: `even` and `odd` are its two halves and the
+/// rotor slices the factor pairs for the pass (see [`stage_rotors`]). The
+/// rotation is `c*re + (-s)*im`, identical to `c*re - s*im` modulo 2^32.
+///
+/// Deliberately not inlined. As a function of its own, the two `&mut` halves
+/// are known not to overlap and the loop vectorises unconditionally. Inlined
+/// into the loop over groups, the compiler instead guards the vector code
+/// with an overlap test taken across *all* groups, where the even and odd
+/// halves interleave, so the test always fails and every butterfly runs
+/// through the scalar fallback.
+#[inline(never)]
+fn radix2_group<const SH: u32>(
+    even: &mut [i16],
+    odd: &mut [i16],
+    rotor_re: &[i16],
+    rotor_im: &[i16],
+) {
+    let rotors = rotor_re.chunks_exact(2).zip(rotor_im.chunks_exact(2));
+    let points = even.chunks_exact_mut(2).zip(odd.chunks_exact_mut(2));
+    for ((e, o), (rr, ri)) in points.zip(rotors) {
+        let (re, im) = (o[0] as i32, o[1] as i32);
+        let t = (re * rr[0] as i32).wrapping_add(im * rr[1] as i32);
+        let u = (re * ri[0] as i32).wrapping_add(im * ri[1] as i32);
+        let half_re = (e[0] as i32) << 15;
+        let half_im = (e[1] as i32) << 15;
+        e[0] = (half_re.wrapping_add(t) >> SH) as i16;
+        o[0] = (half_re.wrapping_sub(t) >> SH) as i16;
+        e[1] = (half_im.wrapping_add(u) >> SH) as i16;
+        o[1] = (half_im.wrapping_sub(u) >> SH) as i16;
+    }
+}
+
 /// [`radix2_pass`] for the two shortest spans, where a group is too short for
-/// the pairwise loop to vectorise. The same butterflies are written lane-wise
-/// over fixed-size groups of `L` words per half, with `c*re - s*im` formed as
-/// `c*re + (-s)*im` — identical modulo 2^32.
+/// the loop in [`radix2_group`] to vectorise. The same butterflies are written
+/// over fixed-size groups of `L` words per half, `rr` and `ri` being the
+/// pass's whole rotor tables.
 #[inline(always)]
-fn radix2_lanes<const SH: u32, const L: usize>(data: &mut [i16], cc: &[i32; L], ss: &[i32; L]) {
+fn radix2_lanes<const SH: u32, const L: usize>(data: &mut [i16], rr: &[i16; L], ri: &[i16; L]) {
     for group in data.chunks_exact_mut(2 * L) {
         let (even, odd) = group.split_at_mut(L);
         let mut rotated = [0i32; L];
-        for l in 0..L {
-            rotated[l] = cc[l]
-                .wrapping_mul(odd[l] as i32)
-                .wrapping_add(ss[l].wrapping_mul(odd[l ^ 1] as i32));
+        for k in 0..L / 2 {
+            let (re, im) = (odd[2 * k] as i32, odd[2 * k + 1] as i32);
+            rotated[2 * k] = (re * rr[2 * k] as i32).wrapping_add(im * rr[2 * k + 1] as i32);
+            rotated[2 * k + 1] = (re * ri[2 * k] as i32).wrapping_add(im * ri[2 * k + 1] as i32);
         }
         for l in 0..L {
             let half = (even[l] as i32) << 15;
@@ -322,7 +373,7 @@ pub(crate) fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16
 /// 2. runs the half-sum/half-difference butterfly over the interior with
 ///    [`butterfly_a`] (forward) or [`butterfly_b`] (inverse);
 /// 3. applies the twiddled conjugate-symmetric merge [`fft_butterfly_pass`]
-///    with stride `0x200 >> log2n`;
+///    (a twiddle stride of `0x200 >> log2n` in the reference);
 /// 4. halves the centre bin `buf[N/2]` and negates-and-halves its imaginary
 ///    partner, the negation saturating.
 ///
@@ -339,7 +390,6 @@ pub(crate) fn inverse_real_fft(buf: &mut [i16], exp: i32, log2n: i32, first: i16
 fn fft_merge_stage(buf: &mut [i16], count: i32, log2n: i16, variant: i16, stage_flag: i16) -> i32 {
     let size = (1u16 << (log2n as u32 & 0x1f)) as i16;
     let n = ((size >> 2).wrapping_sub(1)) as u16;
-    let stride = ((0x200i32 >> (log2n as u32 & 0x1f)) as u16) as i16;
     let sz = size as usize;
 
     if stage_flag == 0 {
@@ -371,7 +421,7 @@ fn fft_merge_stage(buf: &mut [i16], count: i32, log2n: i16, variant: i16, stage_
             butterfly_b(&mut front[2..], back, p2_start, n);
         }
     }
-    fft_butterfly_pass(buf, 2, sz - 2, stride, n);
+    fft_butterfly_pass(buf, 2, sz - 2, n);
 
     buf[half] = (((buf[half] as i32) << 16) >> 17) as i16;
     let x = (buf[half + 1] as i32) << 16;
@@ -388,43 +438,53 @@ fn fft_merge_stage(buf: &mut [i16], count: i32, log2n: i16, variant: i16, stage_
 ///
 /// Point `a` walks forwards from word `a_off` and point `b` walks backwards
 /// from word `b_off` through the same buffer, two words (one complex value)
-/// at a time for `n` butterflies, with the twiddle index advancing by
-/// `stride` per butterfly. `b` is rotated by the twiddle and combined with
+/// at a time for `n` butterflies. `b` is rotated by the twiddle and combined with
 /// half of `a`: the real parts become `a.re/2 ± rot.re`, and the imaginary
 /// parts `rot.im + a.im/2` for `a` but `rot.im - a.im/2` for `b` — note the
 /// reversed sign on `b`'s imaginary output, which is what makes this the
 /// conjugate-symmetric merge stage of a real FFT rather than a plain radix-2
 /// butterfly. Each result keeps bits 16..=31 of the 32-bit sum.
 ///
-/// Twiddles come from [`tables::COS512`], the sine being read 128 entries
-/// further on. Indices used are `k*stride` for `k = 1..=n`, so `n * stride`
-/// must stay below 384. `n` is read as signed; a non-positive count does
-/// nothing.
+/// Butterfly `k` (1-based) is rotated by `k / (n + 1)` of a quarter turn. For
+/// the `N`-point real transform `n + 1` is `N/4`, so these are `COS512`
+/// entries `k * 512/N` and the same 128 further on, which is the stride the
+/// reference steps by; they are read here as points `1..=n` of the rotor
+/// table for span `N/2` (see [`stage_rotors`]), where they sit contiguously.
+/// `n + 1` must therefore be a power of two from 2 to 64. `n` is read as
+/// signed; a non-positive count does nothing.
 ///
 /// Reference routine: `0x1031a060`.
-fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, stride: i16, n: u16) {
+fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, n: u16) {
     if (n as i16) <= 0 {
         return;
     }
     let n = n as usize;
-    let stride = stride as usize;
+    let (rotor_re, rotor_im) = rotors(2 * (n + 1), 1, n);
     // The forward run `[a_off, a_off + 2n)` and the backward run ending at
     // `b_off + 2` never meet, so the buffer splits cleanly between them.
     let (front, back) = buf.split_at_mut(b_off + 2 - 2 * n);
-    let cos = tables::COS512[stride..].iter().step_by(stride);
-    let sin = tables::COS512[128 + stride..].iter().step_by(stride);
-    for (((a, b), &c), &s) in front[a_off..a_off + 2 * n]
-        .chunks_exact_mut(2)
-        .zip(back[..2 * n].rchunks_exact_mut(2))
-        .zip(cos)
-        .zip(sin)
-    {
-        let (c, s) = (c as i32, s as i32);
+    merge_rotate(
+        &mut front[a_off..a_off + 2 * n],
+        &mut back[..2 * n],
+        rotor_re,
+        rotor_im,
+    );
+}
+
+/// The butterflies of [`fft_butterfly_pass`]: `fwd` is walked forwards and
+/// `back` backwards, a complex point at a time. Kept out of line for the same
+/// reason as [`radix2_group`]: as separate `&mut` arguments the two runs are
+/// known to be disjoint, which is what lets the loop vectorise.
+#[inline(never)]
+fn merge_rotate(fwd: &mut [i16], back: &mut [i16], rotor_re: &[i16], rotor_im: &[i16]) {
+    let rotors = rotor_re.chunks_exact(2).zip(rotor_im.chunks_exact(2));
+    let points = fwd.chunks_exact_mut(2).zip(back.rchunks_exact_mut(2));
+    for ((a, b), (rr, ri)) in points.zip(rotors) {
         let (b_re, b_im) = (b[0] as i32, b[1] as i32);
         let half_re = (a[0] as i32) << 15;
         let half_im = (a[1] as i32) << 15;
-        let rot_re = c.wrapping_mul(b_re).wrapping_sub(s.wrapping_mul(b_im));
-        let rot_im = s.wrapping_mul(b_re).wrapping_add(c.wrapping_mul(b_im));
+        let rot_re = (b_re * rr[0] as i32).wrapping_add(b_im * rr[1] as i32);
+        let rot_im = (b_re * ri[0] as i32).wrapping_add(b_im * ri[1] as i32);
         a[0] = (half_re.wrapping_add(rot_re) >> 16) as i16;
         b[0] = (half_re.wrapping_sub(rot_re) >> 16) as i16;
         a[1] = (half_im.wrapping_add(rot_im) >> 16) as i16;
