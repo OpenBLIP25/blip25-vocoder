@@ -2,19 +2,19 @@
 //! unvoiced synthesisers, and filter the sum into PCM.
 
 use crate::engine::decode::enhance::{
-    enhance_spectrum, expand_log_mags, refine_mags, spectral_slope, track_w0_if_voiced,
+    enhance_spectrum, envelope_phase_terms, expand_log_mags, refine_mags, track_w0_if_voiced,
     weight_harmonics_by_freq_sq,
 };
 use crate::engine::decode::noise::synthesise_noise_subframe;
 use crate::engine::decode::state::{
-    S_ALLOC, S_GIVEUP_PARAMS, S_HISTORY, S_HOLD_PARAMS, S_NOISE, S_RESON, S_SHAPE_EXP,
-    S_SHAPE_MANT, S_SLOPE, S_TRACKED_W0, S_VOICED,
+    S_ALLOC, S_GIVEUP_PARAMS, S_HISTORY, S_HOLD_PARAMS, S_NOISE, S_PHASE_TERMS, S_RESON,
+    S_SHAPE_EXP, S_SHAPE_MANT, S_TRACKED_W0, S_VOICED,
 };
 use crate::engine::decode::tone::{retune_tone_from_prev, tone_frame_fixup};
 use crate::engine::decode::voiced::synthesise_voiced_subframe;
 use crate::engine::decode::voicing::voicing_setup;
 use crate::engine::fixed::{mul_q15, read_i32, write_i32};
-use crate::engine::params::{copy_params_reset_phase, TAG_WORDS};
+use crate::engine::params::{copy_params_clear_40_41, TAG_WORDS};
 use crate::engine::vector::{fill16, round_block_i32};
 
 /// Synthesise one half-frame of PCM from a decoded parameter block.
@@ -27,8 +27,8 @@ use crate::engine::vector::{fill16, round_block_i32};
 ///    (the frame was not decoded, so the block is a copy of the hold or
 ///    give-up block, which has already been through this step):
 ///    * frame class 1 writes the Hilbert transform of the log magnitudes
-///      into the voiced state's per-harmonic phase terms at [`S_SLOPE`]
-///      ([`spectral_slope`]); every other class zeroes those 0x38 words;
+///      into the voiced state's per-harmonic phase terms at [`S_PHASE_TERMS`]
+///      ([`envelope_phase_terms`]); every other class zeroes those 0x38 words;
 ///    * [`expand_log_mags`] turns the coded log magnitudes into linear
 ///      amplitudes with a common block exponent in word `0x42`;
 ///    * class 1 additionally runs [`enhance_spectrum`], which enhances the
@@ -56,7 +56,7 @@ use crate::engine::vector::{fill16, round_block_i32};
 ///    accumulator with its state at [`S_RESON`], and [`round_block_i32`]
 ///    takes it from block exponent `0x11` to `i16` at exponent `0xf`: a left
 ///    shift by two, rounding, and the high word, all saturating.
-/// 6. The block becomes the hold block ([`copy_params_reset_phase`] into
+/// 6. The block becomes the hold block ([`copy_params_clear_40_41`] into
 ///    [`S_HOLD_PARAMS`]), which the next call treats as the previous
 ///    half-frame.
 ///
@@ -90,9 +90,14 @@ pub(crate) fn dec_synth_subframe(
 ) {
     if state[S_HISTORY] as u16 & 1 == 0 {
         if params[0] == 1 {
-            spectral_slope(&mut state[S_SLOPE..], &params[8..], params[2], hilbert);
+            envelope_phase_terms(
+                &mut state[S_PHASE_TERMS..],
+                &params[8..],
+                params[2],
+                hilbert,
+            );
         } else {
-            fill16(&mut state[S_SLOPE..], 0, 0x38);
+            fill16(&mut state[S_PHASE_TERMS..], 0, 0x38);
         }
 
         {
@@ -118,7 +123,7 @@ pub(crate) fn dec_synth_subframe(
         }
 
         if params[0] == 2 {
-            copy_params_reset_phase(&mut state[S_GIVEUP_PARAMS..], params);
+            copy_params_clear_40_41(&mut state[S_GIVEUP_PARAMS..], params);
         }
     }
 
@@ -187,7 +192,7 @@ pub(crate) fn dec_synth_subframe(
 
     params[0x40] = 0;
     params[0x41] = 0;
-    copy_params_reset_phase(&mut state[S_HOLD_PARAMS..], params);
+    copy_params_clear_40_41(&mut state[S_HOLD_PARAMS..], params);
 }
 
 /// The output high-pass: a DC blocker followed by a second-order section,

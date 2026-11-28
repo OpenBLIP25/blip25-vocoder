@@ -2,7 +2,7 @@
 //! noise-floor tracker, the long-term and background level smoothers it
 //! drives, and the activity classification built on them.
 
-use crate::engine::bfp::{add_norm, compare_scaled, div32_half, div_norm, norm_sum64, sub_norm};
+use crate::engine::bfp::{add_norm, div32_half, div_norm, mant_exp_lt, norm_sum64, sub_norm};
 use crate::engine::fixed::{
     high16, norm_bsr, norm_bsr_or_zero, norm_scan, norm_scan_or_zero, popcount_bits, read_i32,
     sar64, shift32, shl64, shl_sat, up16, write_i32,
@@ -374,7 +374,7 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
 /// * startup counter at state `0x138` below 8: [`startup_floor_mean`] makes
 ///   the floor the running mean of the log energies seen so far;
 /// * otherwise, if the log energy is below the floor plus the tracking step
-///   ([`compare_scaled`]): [`blend_toward`] moves the floor towards it;
+///   ([`mant_exp_lt`]): [`blend_toward`] moves the floor towards it;
 /// * otherwise the band stands above its floor, and the floor is held while
 ///   the band's countdown at state `0xd2` runs. [`track_level_ar`] follows
 ///   the minimum of the log energy meanwhile; when the countdown reaches
@@ -525,7 +525,7 @@ fn noise_floor_tracker(
             floor_e = e;
             min_m = c as u16;
             min_e = ag as u16;
-        } else if compare_scaled(log_m, log_e, thr as i16, thr_e) {
+        } else if mant_exp_lt(log_m, log_e, thr as i16, thr_e) {
             let mut oa = min_m as i16;
             let mut ob = min_e as i16;
             let mut v = floor_m as i16;
@@ -751,8 +751,7 @@ fn blend_toward(
     let v = *val;
     let ev = *exp;
 
-    if compare_scaled(x, x_exp as i16, v, ev as i16) && compare_scaled(x, x_exp as i16, -0x7000, 5)
-    {
+    if mant_exp_lt(x, x_exp as i16, v, ev as i16) && mant_exp_lt(x, x_exp as i16, -0x7000, 5) {
         ca = 0x4000;
         cb = 0x4000;
         ea = x_exp;
@@ -1090,9 +1089,9 @@ fn track_level_ar(
     let mut e_hi: i16 = 0;
     let hi = add_norm(thr, 7, m, e, &mut e_hi);
 
-    let (out_m, out_e) = if !compare_scaled(new, new_exp, lo, e_lo) {
+    let (out_m, out_e) = if !mant_exp_lt(new, new_exp, lo, e_lo) {
         let mut r = m;
-        if compare_scaled(new, new_exp, hi, e_hi) {
+        if mant_exp_lt(new, new_exp, hi, e_hi) {
             let a = (m as i32).wrapping_mul(0xe666u32 as i32);
             let na = norm_bsr_or_zero(a) as u16;
             let ea = e.wrapping_sub(na as i16);

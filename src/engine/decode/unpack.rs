@@ -17,7 +17,7 @@ use crate::engine::decode::voicing::{
 use crate::engine::fixed::{read_i32, shl16, write_i32};
 use crate::engine::params::{
     copy_params_padded, expand_dibits, fundamental_from_log2, gather_dibits, set_pitch_params,
-    split_voiced_freq_code, triads_capped, voicing_pattern, P_CLASS, P_L, P_OFFS, P_TAG, P_VOICE,
+    split_offset_code, triads_capped, voicing_pattern, P_CLASS, P_L, P_OFFS, P_TONE_CODE, P_VOICE,
     P_W0,
 };
 use crate::engine::vector::copy16;
@@ -58,7 +58,7 @@ use crate::engine::vector::copy16;
 /// 2. `b0` bits: an index into the pre-baked voicing patterns
 ///    ([`voicing_from_table`]), which writes the dibit words of *both* blocks.
 ///    Class 2 clears them instead;
-/// 3. [`split_voiced_freq_code`] accepts when neither block has a voiced band
+/// 3. [`split_offset_code`] accepts when neither block has a voiced band
 ///    (low dibit bit) and at least one has a pulsed band (high dibit bit).
 ///    Such a frame needs no pitch, and the pitch code is taken apart into
 ///    the two blocks' word 7, which places their pulses; both blocks are
@@ -134,8 +134,8 @@ pub(crate) fn decode_frame_ambe(
     if class <= 2 {
         synth[P_CLASS] = class;
         cur[P_CLASS] = class;
-        synth[P_TAG] = 0xff;
-        cur[P_TAG] = 0xff;
+        synth[P_TONE_CODE] = 0xff;
+        cur[P_TONE_CODE] = 0xff;
 
         frame_bit_permute(bits, &alloc[..], 1);
 
@@ -157,9 +157,9 @@ pub(crate) fn decode_frame_ambe(
             write_i32(cur, P_VOICE, m_cur as i32);
         }
 
-        // With `enable == 0`, as here, `split_voiced_freq_code` only reads
+        // With `enable == 0`, as here, `split_offset_code` only reads
         // the code, so the pitch conversion below sees the field as read.
-        let split = split_voiced_freq_code(&mut lag, synth, cur, 0, 0, alloc[5] as u16 as u32, 0);
+        let split = split_offset_code(&mut lag, synth, cur, 0, 0, alloc[5] as u16 as u32, 0);
 
         if split != 0 {
             // The two writes into `synth` have no effect: `first_half_params`
@@ -311,8 +311,8 @@ pub(crate) fn decode_frame_imbe(
 
     synth[P_CLASS] = 1;
     cur[P_CLASS] = 1;
-    synth[P_TAG] = 0xff;
-    cur[P_TAG] = 0xff;
+    synth[P_TONE_CODE] = 0xff;
+    cur[P_TONE_CODE] = 0xff;
 
     let widen = (alloc[5] as i32).wrapping_sub(6);
     set_pitch_params(cur, shl16(coarse, widen as u32) as i16);
@@ -425,7 +425,7 @@ pub(crate) fn decode_frame_imbe(
     suppress_spectral_peaks(cur, prev, ctrl[C_ERR_TOTAL], ctrl[C_ERROR_RATE]);
 
     {
-        let prev_code = prev[P_TAG];
+        let prev_code = prev[P_TONE_CODE];
         let mut hist = [0i16; 3];
         hist.copy_from_slice(&prev[PREV_TONE_HIST..PREV_TONE_HIST + 3]);
         detect_tone_frame(cur, prev_code, &hist, blob, codewords);

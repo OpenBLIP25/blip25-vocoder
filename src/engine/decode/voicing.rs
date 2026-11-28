@@ -9,7 +9,7 @@ use crate::engine::bfp::div32_half;
 use crate::engine::fixed::{high16, norm_scan_or_zero, read_i32, shift32, shl_sat, write_i32};
 use crate::engine::math::{log2_q, log2_q11};
 use crate::engine::params::{
-    expand_dibits, frame_size_class, gather_dibits, triads_capped, voicing_pattern,
+    expand_dibits, gather_dibits, tone_code_class, triads_capped, voicing_pattern,
 };
 use crate::engine::vector::fill16;
 
@@ -395,7 +395,7 @@ pub(crate) fn voicing_from_table(
 /// | 2 | all-unvoiced |
 /// | 3 | a tone: all-unvoiced, then one or two harmonics tagged voiced |
 ///
-/// In class 3 the tone code `cfg[1]`, classified by [`frame_size_class`],
+/// In class 3 the tone code `cfg[1]`, classified by [`tone_code_class`],
 /// decides how `cfg[3]` is read: class 0 (a single tone) uses it as one
 /// harmonic index, classes 1–3 (dual tones) as a packed pair of byte indices
 /// (`cfg[3] >> 8` and `cfg[3] & 0xff`). Class 4 sets nothing. Any other
@@ -413,7 +413,7 @@ pub(crate) fn voicing_setup(cfg: &[i16], dst: &mut [i16]) {
         }
         3 => {
             fill16(dst, 0, 0x38);
-            let class = frame_size_class(cfg[1]) as i32;
+            let class = tone_code_class(cfg[1]) as i32;
             if class == 0 {
                 dst[cfg[3] as usize] = 1;
             } else if ((class - 1) as u32) < 3 {

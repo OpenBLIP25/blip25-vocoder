@@ -25,7 +25,7 @@ use crate::engine::encode::state::{
     trk, ENC_STATE_WORDS, S_AGC, S_PITCH_CAND, S_TONE_TRK, S_TRACKERS,
 };
 use crate::engine::fixed::{high16, write_i32};
-use crate::engine::params::gain_for_rate;
+use crate::engine::params::tone_level;
 use crate::engine::vector::fill16;
 
 /// Bring the encoder state to its power-on values and install the mode's bit
@@ -55,7 +55,7 @@ use crate::engine::vector::fill16;
 /// | `0x978 .. 0xabc` | seeds inside the level and noise trackers (below) |
 /// | `0x1170` \[`0x8b8`\] | the sub-band stage's seven segment exponents, `-15` each |
 /// | `0x122e` \[`0x917`\] | `0x2000`, in the last word of the sub-band block; no routine ported here reads it |
-/// | `0x1372` \[`0x9b9`\] | tone tracker: the amplitude word for the default tone at `-10` dB ([`gain_for_rate`]) |
+/// | `0x1372` \[`0x9b9`\] | tone tracker: the amplitude word for the default tone at `-10` dB ([`tone_level`]) |
 /// | `0x1374` \[`0x9ba`\] | tone tracker: the default tone id, `0x20` (the single tone at spectrum bin 32) |
 /// | `0x137e` \[`0x9bf`\] | tone tracker: the two half-frame amplitude pairs and the two smoothed detector levels, `0xb001` each |
 /// | `0x16a2` \[`0xb51`\] | the AGC parameter set ([`set_agc_defaults`]) |
@@ -81,7 +81,7 @@ use crate::engine::vector::fill16;
 /// * `0xc0`, the high-band activity flag (`S_HIGH_BAND_ACTIVE`), and `0xc1`,
 ///   its vote register, zero.
 ///
-/// The reference also calls `frame_size_class` with `0x20` on this path and
+/// The reference also calls `tone_code_class` with `0x20` on this path and
 /// discards the result. That function is pure, so the call is omitted.
 ///
 /// `st` must be at least [`ENC_STATE_WORDS`] words.
@@ -130,7 +130,7 @@ pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
         st[0x917] = 0x2000;
 
         st[S_TONE_TRK + trk::FORCED_ID] = 0x20;
-        gain_for_rate(&mut st[S_TONE_TRK + trk::FORCED_AMP], 0x20, -10);
+        tone_level(&mut st[S_TONE_TRK + trk::FORCED_AMP], 0x20, -10);
         st[S_TONE_TRK] = 0;
         write_i32(st, S_TONE_TRK + trk::AMPS, 0xb001_b001u32 as i32);
         write_i32(st, S_TONE_TRK + trk::AMPS + 2, 0xb001_b001u32 as i32);

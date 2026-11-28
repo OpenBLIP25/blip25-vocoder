@@ -9,8 +9,7 @@ use crate::engine::decode::state::{
 };
 use crate::engine::decode::unpack::{decode_frame_ambe, decode_frame_imbe};
 use crate::engine::params::{
-    band_count_for_mode, copy_params_reset_phase, frame_size_class, pitch_config_init,
-    tone_seq_track,
+    build_tone_params, copy_params_clear_40_41, tone_code_class, tone_seq_track, tone_slot,
 };
 
 /// Frame decoded; `cur` holds ordinary speech parameters.
@@ -98,7 +97,7 @@ pub(crate) struct FrameTables<'a> {
 ///    (`S_TONE_CODE`, `S_TONE_LEVEL`) is used; otherwise, if the tracker
 ///    substituted, the substituted code is used at the mean of the two
 ///    magnitudes of `cur` that the code names. Either way the frame is
-///    rebuilt as a tone: [`pitch_config_init`] lays the tone's parameters
+///    rebuilt as a tone: [`build_tone_params`] lays the tone's parameters
 ///    into `cur`, and success — a return of **0** — makes this a tone frame,
 ///    reported as [`R_TONE`]. A code it rejects (return 4) falls through to
 ///    the ordinary disposition. This stage runs whatever stage 2 did.
@@ -133,7 +132,7 @@ pub(crate) struct FrameTables<'a> {
 ///   `allow_high`, which changes nothing there.
 /// * **The two slot lookups are the same lookup** in the reachable domain.
 ///   [`tone_seq_track`] only ever substitutes code 20 or 21, a single-tone
-///   code, for which [`band_count_for_mode`] ignores its third argument — so
+///   code, for which [`tone_slot`] ignores its third argument — so
 ///   the mean is of a word with itself. The distinction would only appear for
 ///   a dual-tone code in `0x80..=0xa3`, which the tracker cannot produce.
 ///
@@ -201,20 +200,20 @@ pub(crate) fn decode_frame_params(
     } else if substituted != 0 {
         // A tone code names two harmonic slots (the same one twice for a
         // single tone); the tone takes the mean of `cur`'s levels there.
-        let unit = sym;
-        let cls = frame_size_class(unit) as i32;
-        let hi = band_count_for_mode(cls, unit, 1, t.blob) as u16 as i16;
-        let lo = band_count_for_mode(cls, unit, 0, t.blob) as u16 as i16;
+        let code = sym;
+        let cls = tone_code_class(code) as i32;
+        let hi = tone_slot(cls, code, 1, t.blob) as u16 as i16;
+        let lo = tone_slot(cls, code, 0, t.blob) as u16 as i16;
         let a = cur[(8 + hi as i32) as usize] as i32;
         let b = cur[(8 + lo as i32) as usize] as i32;
-        Some((unit, ((b + a) >> 1) as i16))
+        Some((code, ((b + a) >> 1) as i16))
     } else {
         None
     };
 
-    if let Some((unit, level)) = tone_cfg {
-        if pitch_config_init(cur, unit, level, level, 0, t.blob) == 0 {
-            copy_params_reset_phase(synth, cur);
+    if let Some((code, level)) = tone_cfg {
+        if build_tone_params(cur, code, level, level, 0, t.blob) == 0 {
+            copy_params_clear_40_41(synth, cur);
             return finish_decoded(state, R_TONE);
         }
     }
@@ -260,8 +259,8 @@ pub(crate) fn decode_frame_params(
 /// Copy the parameter block at `state[at..]` into `cur`, hand `cur` on to
 /// `synth`, and record the failure in the frame-history register.
 fn state_copy(cur: &mut [i16], synth: &mut [i16], state: &mut [i16], at: usize) {
-    copy_params_reset_phase(cur, &state[at..]);
-    copy_params_reset_phase(synth, cur);
+    copy_params_clear_40_41(cur, &state[at..]);
+    copy_params_clear_40_41(synth, cur);
     state[S_HISTORY] |= 1;
 }
 

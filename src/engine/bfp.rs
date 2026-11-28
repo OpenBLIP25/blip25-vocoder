@@ -307,7 +307,7 @@ pub(crate) fn sqrt_to_exp(x: i32, exp: i16, target: i16) -> i32 {
 /// collapses to its sign (the reference spells this as `m / 0x8001 + (m >> 31)`,
 /// which is 0 for a positive mantissa and -1 for a negative one).
 ///
-/// [`compare_scaled`] is the same comparison in the other direction (strict
+/// [`mant_exp_lt`] is the same comparison in the other direction (strict
 /// less-than); equal values make both return `false`.
 ///
 /// The `d > -1` test inside the first arm is dead in the reference too: `d` has
@@ -355,7 +355,7 @@ pub(crate) fn mant_exp_gt(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
 /// first arm is carried over as well.
 ///
 /// Reference routine: `0x1030a4f0`.
-pub(crate) fn compare_scaled(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
+pub(crate) fn mant_exp_lt(m1: i16, e1: i16, m2: i16, e2: i16) -> bool {
     let a = m1 as i32;
     let a_hi = a.wrapping_mul(0x10000);
     let mut exp_a = e2;

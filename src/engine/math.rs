@@ -312,7 +312,7 @@ pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u1
 /// Clamp a level in dB to `[-60, +3]` and map it linearly to a 16-bit gain
 /// word: `(clamped * 0x1542c00 + 0x6bca01ff) >> 16`, i.e. about
 /// `340.17 * dB + 27594`. The mapping is affine in dB, so the word is a
-/// log-domain gain, not a linear amplitude. Used by `gain_for_rate`.
+/// log-domain gain, not a linear amplitude. Used by `tone_level`.
 ///
 /// Reference routine: `0x1030ce00`.
 pub(crate) fn db_to_gain(db: i16) -> i16 {
