@@ -10,8 +10,8 @@ use crate::engine::tables;
 use crate::engine::vector::{copy16, fill16, shift_copy16};
 
 /// Per-coefficient scale of the five higher-order block-mean coefficients that
-/// [`code_higher_order_coeffs`] quantises. Monotonically decreasing: the later
-/// coefficients carry less energy and get a proportionally smaller quantiser.
+/// [`code_higher_order_coeffs`] quantises. The values decrease, so the later
+/// coefficients get a proportionally narrower quantiser span.
 ///
 /// Reference data: `0x103813f0`.
 const HOC_SCALE: [i16; 5] = [20316, 13173, 11010, 9503, 8651];
@@ -412,14 +412,15 @@ pub(crate) fn quantize_codebook64(x: &mut i16) -> i16 {
     best_i
 }
 
-/// Forward harmonic cosine transform, in place: the first `min(count, n)`
+/// Forward cosine transform (a DCT-II), in place: the first `min(count, n)`
 /// coefficients of an `n`-point vector.
 ///
 /// The `n` input words are copied to a scratch buffer. Output `k` is
-/// `sum_i x[i] · cos(phase_k + i · step_k)`, where `step_k = k · RECIP_N[n]`
+/// `sum_i x[i] · cos(phase_k + i · step_k)`, i.e. `cos(π·k·(i + ½)/n)`:
+/// angles are 16-bit fractions of a turn, `step_k = k · RECIP_N[n]`
 /// (`1/n` in Q15) and `phase_k = step_k/2 + 0x40` is the half-sample offset
-/// plus rounding; an angle indexes the 512-entry cosine table by its bits
-/// 7..16. The sum is accumulated in 64 bits, block-normalised, scaled by
+/// plus rounding; an angle indexes the 512-entry cosine table by its nine bits
+/// 7..=15. The sum is accumulated in 64 bits, block-normalised, scaled by
 /// `1/n` ([`tables::RECIP_N`]) and rounded to 16 bits. Words of `buf` past the
 /// outputs are left alone.
 ///
@@ -427,7 +428,7 @@ pub(crate) fn quantize_codebook64(x: &mut i16) -> i16 {
 /// the reference's scratch buffer is 56 words and `RECIP_N` ends there.
 ///
 /// Reference routine: `0x1031f9e0`.
-pub(crate) fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16]) {
+pub(crate) fn harmonic_dct(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16]) {
     let mut local = [0i16; 64];
     let ni = n as i16;
     copy16(&mut local, buf, ni);
@@ -473,7 +474,7 @@ pub(crate) fn harmonic_dft(buf: &mut [i16], n: u16, count: i16, cos_tbl: &[i16])
 /// buf[k] = round16( 2 · sum_i c[i] · cos(0x40 + i·step_k) )
 /// ```
 ///
-/// with the angle indexing the 512-entry cosine table by its bits 7..16 and
+/// with the angle indexing the 512-entry cosine table by its bits 7..=15 and
 /// `step_k = RECIP_N[n]/2 + k·RECIP_N[n]` accumulated in **16 bits**, so it
 /// wraps; that wrap is the frequency folding of the transform and is
 /// load-bearing. [`tables::RECIP_N`] (`0x103820e8`) is `trunc(32768/n)`,
@@ -518,7 +519,7 @@ pub(crate) fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]
 /// Transform `count` consecutive `n`-word blocks and collect each one's DC
 /// coefficient.
 ///
-/// Walks `src` in blocks of `n` words, runs [`harmonic_dft`] in place over
+/// Walks `src` in blocks of `n` words, runs [`harmonic_dct`] in place over
 /// each block with both its length and its output count set to `n`, and copies
 /// the block's first (DC) output word into `dst`. **`src` is rewritten in
 /// place** — every block is replaced by its own transform — so a caller that
@@ -531,7 +532,7 @@ pub(crate) fn harmonic_idct(buf: &mut [i16], n: i16, count: i16, cos_tbl: &[i16]
 /// table).
 ///
 /// Reference routine: `0x10311870`.
-pub(crate) fn block_dft_dc(
+pub(crate) fn block_dct_dc(
     dst: &mut [i16],
     src: &mut [i16],
     count: u16,
@@ -541,7 +542,7 @@ pub(crate) fn block_dft_dc(
     let mut off: i32 = 0;
     if (count as i16) > 0 {
         for slot in &mut dst[..count as usize] {
-            harmonic_dft(&mut src[off as usize..], n as u16, n as i16, cos_tbl);
+            harmonic_dct(&mut src[off as usize..], n as u16, n as i16, cos_tbl);
             *slot = src[off as usize];
             off = off.wrapping_add(n as u16 as i16 as i32);
         }
@@ -549,7 +550,7 @@ pub(crate) fn block_dft_dc(
     off
 }
 
-/// Inverse of [`block_dft_dc`]: walk `count` consecutive `n`-word blocks,
+/// Inverse of [`block_dct_dc`]: walk `count` consecutive `n`-word blocks,
 /// seeding each one's DC term from `src` and expanding it in place.
 ///
 /// For block `i` the routine writes `src[i]` into word 0 and then runs
@@ -592,7 +593,7 @@ pub(crate) fn expand_rows_idct(
 /// `±0x7fff`, forms the prediction residual of the log-magnitude vector (`a`
 /// the magnitudes, `b` the prediction). It is then cut into four consecutive
 /// blocks whose lengths come from `lens`; each block is run through
-/// [`harmonic_dft`] asking for 6 outputs, of which the first two — the block's
+/// [`harmonic_dct`] asking for 6 outputs, of which the first two — the block's
 /// DC and first cosine coefficient — are copied to `out`, and the block's tail
 /// from index 6 on is zeroed. The block's coefficients 2..6 stay in `scratch`
 /// for the caller.
@@ -600,7 +601,7 @@ pub(crate) fn expand_rows_idct(
 /// The eight copied values are read as four `(dc, c1)` pairs and rotated:
 /// `dc' = dc + c1·√2`, `c1' = dc - c1·√2`, with `0xb504` as `√2` in Q15 and
 /// both results saturating symmetrically ([`sat15`]). A final 8-point
-/// [`harmonic_dft`] over the rotated vector produces the PRBA coefficients
+/// [`harmonic_dct`] over the rotated vector produces the PRBA coefficients
 /// that the vector quantisers search.
 ///
 /// Domain: exactly four `lens`, each in `6..=56` (the transform's reciprocal
@@ -632,7 +633,7 @@ pub(crate) fn prba_transform(
     let mut off = 0usize;
     for k in 0..4usize {
         let len = lens[k];
-        harmonic_dft(&mut scratch[off..], len, 6, cos_tbl);
+        harmonic_dct(&mut scratch[off..], len, 6, cos_tbl);
         out[2 * k] = scratch[off];
         out[2 * k + 1] = scratch[off + 1];
         fill16(&mut scratch[off + 6..], 0, (len as i16).wrapping_sub(6));
@@ -646,7 +647,7 @@ pub(crate) fn prba_transform(
         out[2 * k + 1] = sat15(q.wrapping_sub(p) >> 15);
     }
 
-    harmonic_dft(out, 8, 8, cos_tbl);
+    harmonic_dct(out, 8, 8, cos_tbl);
 }
 
 /// Rebuild the `l` log2 spectral magnitudes from the decoded PRBA vector, the
@@ -667,9 +668,9 @@ pub(crate) fn prba_transform(
 ///    magnitudes, written back into `mags`.
 /// 4. **Gain restoration.** The frame's mean is removed and the coded gain put
 ///    back: `offset = gain − log2(l) − Σ block_len[i]·prba[2i] / l`, with the
-///    logarithm in Q5 ([`log2_at_q`]) and the division by [`div32_half`], and
-///    every magnitude becomes `sat(mags[i] + offset)` through [`shl_sat`] on
-///    the halved Q31 forms.
+///    logarithm at exponent 5, ten fractional bits ([`log2_at_q`]), and the
+///    division by [`div32_half`], and every magnitude becomes
+///    `sat(mags[i] + offset)` through [`shl_sat`] on the halved Q31 forms.
 ///
 /// `prba` and `mags` are modified in place; `out` receives the final `l` words.
 ///

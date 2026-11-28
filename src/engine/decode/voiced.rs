@@ -4,7 +4,7 @@
 //! are cross-faded.
 
 use crate::engine::bfp::{
-    add_norm, add_recip_split, ceil_and_residual, div_norm, frac_at_exp, ratio_q15, sqrt_norm,
+    add_norm, add_recip_split, ceil_and_residual, div_norm, frac_at_exp, ratio_round, sqrt_norm,
     sub_norm,
 };
 use crate::engine::fft::inverse_real_fft;
@@ -71,7 +71,7 @@ use crate::engine::vector::{fill16, norm_exp_max_tagged};
 /// rewritten the pair in the state meanwhile.
 ///
 /// Domain: `n` in `1..=84`; `cur[6]` and `prev[6]` non-zero (both
-/// [`ratio_q15`] and [`pitch_advance`] divide by them unguarded).
+/// [`ratio_round`] and [`pitch_advance`] divide by them unguarded).
 ///
 /// Reference routine: `0x10318b00`.
 pub(crate) fn synthesise_voiced_subframe(
@@ -151,7 +151,7 @@ pub(crate) fn synthesise_voiced_subframe(
     // `-(w0 << 5)`. The reference guards this negate against saturation,
     // which an `i16` operand can never trigger.
     let w_prev = ((cur[6] as i32) << 5).wrapping_neg();
-    let kmin = ratio_q15(kmin_freq, cur[6]) as u16 as i16;
+    let kmin = ratio_round(kmin_freq, cur[6]) as u16 as i16;
     let voiced_cnt = {
         let (head, tail) = state.split_at_mut(0xe5);
         let (ex, spec) = tail.split_at_mut(1);

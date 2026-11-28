@@ -12,7 +12,7 @@
 /// A non-negative count shifts left, wrapping, with the count taken modulo 32
 /// as x86 does. A negative count shifts right arithmetically, and anything
 /// below −30 is a full sign fill. Callers pass unclamped exponent differences,
-/// so every one of those cases is reached.
+/// so none of those cases can be assumed away.
 #[inline]
 pub fn shift32(v: i32, count: i16) -> i32 {
     if count >= 0 {
@@ -79,11 +79,11 @@ pub fn shl16(v: u16, count: u32) -> u16 {
 
 /// Scale a 32-bit accumulator by a Q15 factor without a 64-bit product.
 ///
-/// The accumulator is split into halves, as the reference does: the low half
-/// contributes `(lo * c) >> 15` and the high half `hi * c * 2`. For a factor
-/// that fits 16 bits this is the 64-bit product shifted down by 15, less the
-/// rounding the split loses; the split is kept because that loss is part of the
-/// codec's arithmetic.
+/// The accumulator is split into halves, as the reference does: the unsigned
+/// low half contributes `(lo * c) >> 15` and the signed high half
+/// `hi * c * 2`. For a factor in the `i16` range the split loses nothing: the
+/// result is exactly `(v * c) >> 15` taken in 64 bits and truncated to 32. A
+/// wider factor overflows the low-half product, which wraps.
 #[inline]
 pub fn mul_q15(v: i32, c: i32) -> i32 {
     let low = (v as u16 as i32).wrapping_mul(c) >> 15;
@@ -200,7 +200,9 @@ pub(crate) fn shl_sat(x: i32, s: i16) -> i32 {
 
 /// The right-shift half of [`shift32`]: arithmetic shift right by `-n` for a
 /// *negative* count `n`, with anything below −30 a full sign fill. The count
-/// `-n` is masked to five bits as x86 does; callers pass only negative `n`.
+/// `-n` is masked to five bits as x86 does, so `n >= 0` is not a left shift
+/// here; the three call sites, all in `bfp`, test the sign first and pass only
+/// negative `n`.
 #[inline(never)]
 pub(crate) fn shr_neg(x: i32, n: i16) -> i32 {
     if n < -0x1e {
@@ -236,8 +238,8 @@ pub(crate) fn shift32_wide(v: i32, s: i32) -> i32 {
 /// arithmetically, and in both directions the count is `|s| & 63`. That is the
 /// difference from [`shift64_signed`], where a count of 64..=255 clears the
 /// value or leaves only its sign: here such a count wraps round, and the
-/// `>= 64` arms can never be taken. The callers pass small counts and consume
-/// only the low 32 bits of the result.
+/// `>= 64` arms can never be taken. The one caller passes a [`norm64`] count
+/// and keeps only the low 32 bits of the result.
 pub(crate) fn shift64_masked(v: i64, s: i16) -> i64 {
     let c = (s as i32).unsigned_abs() & 0x3f;
     if s < 0 {
@@ -310,7 +312,9 @@ pub(crate) fn mul_round(a: i16, b: i16) -> i16 {
 /// then cleared and the sign put back, so a negative value rounds towards
 /// zero rather than down. A shifted value of `0x80000000` takes `0x7fffffff`
 /// as its magnitude and so returns `-0x7fff0000`. The return is the signed
-/// result as a bit pattern, with the 16-bit value in its high word.
+/// result as a bit pattern, with the 16-bit value in its high word. (The
+/// `0x7fffffff` return inside the negative arm cannot be reached: the
+/// magnitude there never has bit 31 set. It is the reference's.)
 ///
 /// Reference routine: `0x1030b3d0`.
 pub(crate) fn shift_trunc_mag16(x: i32, sh: i16) -> u32 {
@@ -384,7 +388,7 @@ pub(crate) fn norm64(lo: u32, hi: u32) -> i32 {
 /// [`norm64`] gives the shift and the value is moved by it, left when positive
 /// and right when negative, which puts the top significant bit at bit 30 of
 /// the **low** word. Returns `(shift, low_word)`; [`norm_shift_mant`] is the
-/// same step returning the Q15 mantissa first.
+/// same step returning `(high half of that word, shift)`.
 pub(crate) fn norm64_align(lo: u32, hi: u32) -> (i16, i32) {
     let s = norm64(lo, hi) as i16;
     let v = ((hi as u64) << 32 | lo as u64) as i64;
@@ -483,9 +487,9 @@ pub(crate) fn popcount_bits(mut x: u32, n: u16) -> i32 {
 
 /// Advance a 16-bit LCG in place.
 ///
-/// Multiplier 0xAD, increment 0x3619, wrapping at 16 bits. Used to drive the
-/// unvoiced (noise) branch of synthesis, which is why decoded noise is
-/// reproducible frame-to-frame rather than truly random.
+/// Multiplier 0xAD, increment 0x3619, wrapping at 16 bits. The decoder steps
+/// it to fill its noise buffer, at reset and during noise synthesis, so decoded
+/// noise is a fixed sequence rather than random.
 ///
 /// Reference routine: `0x1030b2b0`.
 #[inline(never)]

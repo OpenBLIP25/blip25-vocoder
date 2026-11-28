@@ -14,7 +14,7 @@ pub(crate) mod tone;
 pub(crate) mod unpack;
 pub(crate) mod voiced;
 pub(crate) mod voicing;
-use crate::engine::bitpack::init_bit_alloc_and_agc;
+use crate::engine::bitpack::init_bit_alloc_and_prev_params;
 use crate::engine::decode::frame::{decode_frame_params, FrameTables};
 use crate::engine::decode::state::{
     S_ALLOC, S_CTRL, S_FRAME_PARAMS, S_GIVEUP_PARAMS, S_HOLD_PARAMS, S_LEVEL, S_NOISE, S_NOMINAL_N,
@@ -56,7 +56,7 @@ pub(crate) struct DecTables<'a> {
 ///    that is why a decode is reproducible.
 /// 7. Build the bit-allocation descriptor at `+0x7a0` for `mode` (0 = IMBE,
 ///    anything else AMBE half rate) and reset the previous-frame block at
-///    `+0x580` ([`init_bit_alloc_and_agc`]).
+///    `+0x580` ([`init_bit_alloc_and_prev_params`]).
 ///
 /// `state` must be at least `0x3f4` words long.
 ///
@@ -84,7 +84,7 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
 
     let (lo, hi) = state.split_at_mut(S_ALLOC);
     let alloc: &mut [i16; 13] = (&mut hi[..13]).try_into().unwrap();
-    let _ = init_bit_alloc_and_agc(mode, alloc, &mut lo[S_PREV_PARAMS..]);
+    let _ = init_bit_alloc_and_prev_params(mode, alloc, &mut lo[S_PREV_PARAMS..]);
 }
 
 /// Initialise a parameter block to the silence frame that the hold and give-up

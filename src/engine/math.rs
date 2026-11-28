@@ -91,8 +91,9 @@ pub(crate) fn log2_q11(x: i16) -> i32 {
 /// Fourth root of a block-floating-point value.
 ///
 /// `x` is a 32-bit mantissa at exponent `*exp`. It is normalised to a
-/// mantissa `m` in [0.5, 1), a cubic polynomial approximates `m^(1/4)`, and
-/// the result is renormalised. The exponent is then divided by four, rounding
+/// mantissa `m` in [0.5, 1), a quartic polynomial approximates `m^(1/4) / 2`
+/// (the halving is paid back by one count of exponent), and the result is
+/// renormalised. The exponent is then divided by four, rounding
 /// up, and the remainder is paid for by multiplying the mantissa by one of the
 /// factors `2^(-3/4)`, `2^(-1/2)`, `2^(-1/4)` taken from `tbl[1..=3]`. `tbl`
 /// must be [`ROOT4_FIXUP`]. Returns the root's mantissa in the high word, with
@@ -171,14 +172,13 @@ fn fourth_root_at_exp(x: u32, exp: i16, target_exp: i16) -> i32 {
 /// chosen as `(exp + 3) >> 2` — a quarter of the input exponent, rounded up,
 /// which is the exponent a fourth root of the largest representable input
 /// needs — before any element is converted, so every root is produced
-/// pre-aligned to it by [`fourth_root_at_exp`] rather than being rescaled afterwards.
-/// Once the vector is filled it is renormalised as a block
+/// pre-aligned to it by [`fourth_root_at_exp`] rather than being rescaled
+/// afterwards. Once the vector is filled it is renormalised as a block
 /// ([`normalise_to_exp_inplace`]) and the shift credited to that exponent,
 /// which is returned.
 ///
-/// Domain: `n >= 0`. The conversion loop skips a non-positive count; the
-/// reference's renormalisation that follows does not, so there a negative
-/// count runs off the end of `dst`. No caller supplies one.
+/// A non-positive `n` converts nothing and returns `(exp + 3) >> 2`. The one
+/// caller passes 129.
 ///
 /// Reference routine: `0x10313d40`.
 pub(crate) fn fourth_root_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16) -> u16 {
@@ -199,14 +199,16 @@ pub(crate) fn fourth_root_vector(dst: &mut [i16], src: &[i16], exp: i16, n: i16)
 ///
 /// The integer part of `x` (its high 16 bits) plus one is written to `exp`, and
 /// the fractional part drives a degree-5 polynomial, the series of
-/// `2^f = e^(f ln 2)`, whose coefficients are the scaled powers of `ln 2`:
-/// `0x58b9 = 22713 ≈ ln2 * 2^15`, `0x3d7f ≈ (ln2)^2/2`, and so on. The result
-/// is `2^frac / 2` in Q31, hence the `+ 0x40000000` and the exponent bias of
-/// one.
+/// `2^f = e^(f ln 2)`, whose coefficients are the terms `(ln 2)^k / k!`, each
+/// pre-scaled by a power of two that the stage's shift takes out again:
+/// `0x58b9 = 22713 ≈ ln2 · 2^15`, `0x3d7f ≈ (ln2)^2/2 · 2^16`, and so on. The
+/// result is `2^frac / 2` in Q31, hence the `+ 0x40000000` and the exponent
+/// bias of one.
 ///
-/// Every stage truncates its accumulator (`& 0xffffe000`, `& 0xffffc000`,
-/// `& 0xffff8000`), shedding progressively fewer bits as the term shrinks; that
-/// truncation is part of the result, not a rounding artefact.
+/// Every stage rounds its product to 16 bits before the next coefficient is
+/// added: `+ 0x8000`, then a shift and mask (`>> 3 & 0xffffe000`,
+/// `>> 2 & 0xffffc000`, `>> 1 & 0xffff8000`) that between them always clear
+/// the product's low 16 bits. That rounding is part of the result.
 ///
 /// Reference routine: `0x1030a7a0`.
 pub(crate) fn pow2_frac(x: i32, exp: &mut i16) -> i32 {
@@ -324,15 +326,17 @@ pub(crate) fn db_to_gain(db: i16) -> i16 {
     (v.wrapping_mul(0x0154_2c00).wrapping_add(0x6bca_01ff) >> 16) as i16
 }
 
-/// Interpolated lookup into the 512-entry cosine table, indexed by a Q15
-/// argument.
+/// Interpolated lookup into the 512-entry cosine table: `cos(2π · x / 32768)`,
+/// the argument being a fraction of a turn (the table holds one full period).
 ///
 /// The magnitude of `x` is used (cosine is even). `|x| / 64` is the table
 /// position: its integer part indexes the table and the remaining six bits,
 /// as a 16-bit fraction, interpolate linearly to the next entry (whose index
 /// wraps mod 512). Returns the Q15 result sign-extended to an `i32`. `table`
-/// must be the 512 `i16` at `0x1037f978` ([`tables::COS512`]); the one input
-/// `x = -0x8000` has position 512 and reads the word after them.
+/// starts with the 512 `i16` at `0x1037f978` ([`tables::COS512`]). The one
+/// input `x = -0x8000` has position 512 and reads the word after them, so the
+/// slice must extend that far; the decoder, the only caller, passes the whole
+/// blob ([`tables::BLOB`]).
 ///
 /// Reference routine: `0x1030a5a0`.
 pub(crate) fn cos_lookup(x: i16, table: &[i16]) -> i32 {

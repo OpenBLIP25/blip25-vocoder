@@ -17,7 +17,7 @@ pub(crate) mod tone;
 pub(crate) mod tracker;
 pub(crate) mod voicing;
 use crate::engine::bfp::div32_half;
-use crate::engine::bitpack::init_bit_alloc_and_agc;
+use crate::engine::bitpack::init_bit_alloc_and_prev_params;
 use crate::engine::encode::frame::frame_tail;
 use crate::engine::encode::front_end::{front_end, FrontEndTables};
 use crate::engine::encode::pack::PackTables;
@@ -32,7 +32,7 @@ use crate::engine::vector::fill16;
 /// allocation.
 ///
 /// The counterpart of `dec_init`. `mode` selects the codec (0 = IMBE, anything
-/// else = AMBE half-rate) and is only read by [`init_bit_alloc_and_agc`], which
+/// else = AMBE half-rate) and is only read by [`init_bit_alloc_and_prev_params`], which
 /// runs unconditionally as the last step and fills the bit-allocation
 /// descriptor at `+0x138a` and the block at `+0xabc`. Everything else is
 /// guarded by `reset`: with `reset == 0` the analysis history is preserved, so
@@ -138,7 +138,7 @@ pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
     // at +0xabc.
     let (lo, hi) = st.split_at_mut(0x9c5);
     let alloc: &mut [i16; 13] = (&mut hi[..13]).try_into().unwrap();
-    init_bit_alloc_and_agc(mode, alloc, &mut lo[0x55e..]);
+    init_bit_alloc_and_prev_params(mode, alloc, &mut lo[0x55e..]);
 }
 
 /// Install the default AGC parameter set at `+0x16a2` ([`S_AGC`]).

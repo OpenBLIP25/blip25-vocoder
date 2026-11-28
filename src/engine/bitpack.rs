@@ -157,10 +157,13 @@ pub(crate) fn imbe_bit_alloc(t: &mut [i16; 13]) {
 
 /// Fill the AMBE frame's bit-allocation descriptor for sub-mode `mode`.
 ///
-/// Same 13-word layout as [`imbe_bit_alloc`], with word 0 set to 1. The field
-/// widths `b0..b8` are 5, 7, 5, 9, 7, 5, 4, 4, 3 for sub-mode 0, the 49 payload
-/// bits of AMBE half rate. `mode` is clamped to `0..=4` and stored in word 3;
-/// sub-modes 1 to 4 trim the last fields, giving totals of 48, 47, 46 and 45.
+/// Same 13-word layout as [`imbe_bit_alloc`], with word 0 set to 1. The nine
+/// widths in words 4..13 are 5, 7, 5, 9, 7, 5, 4, 4, 3 for sub-mode 0, the 49
+/// payload bits of AMBE half rate. As in the IMBE descriptor the voicing width
+/// (5) comes first and the pitch width (7) second; the gain (5), the two PRBA
+/// vectors (9, 7) and the four block codebooks (5, 4, 4, 3) follow. `mode` is
+/// clamped to `0..=4` and stored in word 3; sub-modes 1 to 4 trim the last
+/// fields, giving totals of 48, 47, 46 and 45.
 ///
 /// Reference routine: `0x1030bc70`.
 pub(crate) fn ambe_bit_alloc(t: &mut [i16; 13], mode: i16) {
@@ -200,7 +203,8 @@ pub(crate) fn ambe_bit_alloc(t: &mut [i16; 13], mode: i16) {
     }
 }
 
-/// Install a stream's bit-allocation descriptor and reset the block in `agc`.
+/// Install a stream's bit-allocation descriptor and reset its previous-frame
+/// parameter block.
 ///
 /// Called from both `dec_init` and `enc_init`. `mode == 0` selects IMBE
 /// ([`imbe_bit_alloc`], 88 payload bits); any other value selects AMBE half
@@ -208,15 +212,19 @@ pub(crate) fn ambe_bit_alloc(t: &mut [i16; 13], mode: i16) {
 /// here, so the reduced 48- to 45-bit variants are not reachable through
 /// `init`.
 ///
-/// `agc` is reset by [`init_agc_config`] unconditionally, before the branch.
-/// Despite the parameter's name, in the decoder it is the previous-frame
-/// parameter block.
+/// `prev` is each side's previous-frame parameter block (`+0x580` in the
+/// decoder state, `+0xabc` in the encoder's); [`init_prev_params`] resets it
+/// unconditionally, before the branch.
 ///
 /// Always returns 0.
 ///
 /// Reference routine: `0x1030b8e0`.
-pub(crate) fn init_bit_alloc_and_agc(mode: i16, alloc: &mut [i16; 13], agc: &mut [i16]) -> i32 {
-    init_agc_config(agc);
+pub(crate) fn init_bit_alloc_and_prev_params(
+    mode: i16,
+    alloc: &mut [i16; 13],
+    prev: &mut [i16],
+) -> i32 {
+    init_prev_params(prev);
     if mode == 0 {
         imbe_bit_alloc(alloc);
     } else {
@@ -225,17 +233,17 @@ pub(crate) fn init_bit_alloc_and_agc(mode: i16, alloc: &mut [i16; 13], agc: &mut
     0
 }
 
-/// Write the power-on contents of the 146-byte block that
-/// [`init_bit_alloc_and_agc`] resets.
+/// Write the power-on contents of the previous-frame parameter block, 146
+/// bytes with the words that trail it.
 ///
-/// Read as a parameter block it is a speech frame with no history: class 1, tag
-/// `0xff`, `L = 15`, cleared voicing, `w0 = 0x4027`, word 7 zero and 56 zero
+/// It is a speech frame with no history: class 1, tone code `0xff` (none),
+/// `L = 15`, every band unvoiced, `w0 = 0x4027`, word 7 zero and 56 zero
 /// magnitudes. Words 0x40 and 0x41 are `0x3333` and `0x3800`, and the seven
-/// words after them — word 0x42 and the trackers that trail the block — are
-/// zero. `st` is the block viewed as `i16` and must be at least 73 words long.
+/// words after them, 0x42..=0x48, are zero. `st` must be at least 73 words
+/// long.
 ///
 /// Reference routine: `0x1030bd40`.
-fn init_agc_config(st: &mut [i16]) {
+fn init_prev_params(st: &mut [i16]) {
     write_i32(st, 0, 0x00ff_0001);
     write_i32(st, 2, 0x0000_000f);
     write_i32(st, 4, 0);
@@ -249,14 +257,16 @@ fn init_agc_config(st: &mut [i16]) {
 
 /// Interleave or de-interleave an AMBE frame's fields, in place.
 ///
-/// `buf` holds the frame one bit per `i16`. In *field order* the nine fields
-/// are concatenated as `b1, b0, b2, b3, b4, b5, b6, b7, b8` — note `b1` leads,
-/// not `b0` — each most significant bit first. *Channel order* is two passes
-/// over that image: first the leading 4 bits of `b1`, `b0`, `b2`, `b4` and `b5`
-/// (8 of `b3`), the leading 3 of `b6` and `b7` and the first of `b8`, in image
-/// order, 35 bits in all; then the remainders, in the order `b0, b2, b1, b4,
-/// b3, b5, b6, b7, b8`. Every field's most significant bits therefore sit at
-/// the front of the channel stream, where the transport's stronger FEC is.
+/// `buf` holds the frame one bit per `i16`. Below, `b0..b8` name the nine
+/// widths in *descriptor* order, `cfg[4..13]`, so `b0` is the voicing field
+/// and `b1` the pitch. In *field order* the fields are concatenated as
+/// `b1, b0, b2, b3, b4, b5, b6, b7, b8` — pitch first, then voicing, gain and
+/// the six spectral fields — each most significant bit first. *Channel order*
+/// is two passes over that image: first the leading 4 bits of `b1`, `b0`,
+/// `b2`, `b4` and `b5` (8 of `b3`), the leading 3 of `b6` and `b7` and the
+/// first of `b8`, in image order, 35 bits in all; then the remainders, in the
+/// order `b0, b2, b1, b4, b3, b5, b6, b7, b8`. Every field's most significant
+/// bits therefore sit at the front of the channel stream.
 ///
 /// `store == 0` turns field order into channel order, the encoder's direction;
 /// `store != 0` turns channel order back into field order, the decoder's.
@@ -266,8 +276,7 @@ fn init_agc_config(st: &mut [i16]) {
 /// `b0..b8`.
 ///
 /// Domain: the AMBE allocations (49, 48, 47, 46, 45 bits). The IMBE descriptor
-/// (`12, 8, 6, 62` and five zeros) does not fit the fixed 35-bit first pass,
-/// and the reference reads uninitialised stack on it.
+/// (`12, 8, 6, 62` and five zeros) does not fit the fixed 35-bit first pass.
 ///
 /// Reference routine: `0x10312cb0`.
 pub(crate) fn frame_bit_permute(buf: &mut [i16], cfg: &[i16], store: i16) {
@@ -539,7 +548,8 @@ fn copy_seg(chan: &mut [i16], o: i32, scratch: &mut [i16], s: i32, n: i16, store
 /// [`interleave_imbe_frame`] with `store = true`: channel order in, field order
 /// out.
 ///
-/// This is the direction the IMBE *decoder* applies to a received frame. The opposite direction is [`imbe_interleave`].
+/// This is the direction the IMBE *decoder* applies to a received frame. The
+/// opposite direction is [`imbe_interleave`].
 ///
 /// Reference routine: `0x10312fa0`.
 pub(crate) fn imbe_deinterleave(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
@@ -549,7 +559,8 @@ pub(crate) fn imbe_deinterleave(chan: &mut [i16], nharm: i16, hbits: &[i16], all
 /// [`interleave_imbe_frame`] with `store = false`: field order in, channel
 /// order out.
 ///
-/// This is the direction the IMBE *encoder* applies to a finished frame. The opposite direction is [`imbe_deinterleave`].
+/// This is the direction the IMBE *encoder* applies to a finished frame. The
+/// opposite direction is [`imbe_deinterleave`].
 ///
 /// Reference routine: `0x10312fc0`.
 pub(crate) fn imbe_interleave(chan: &mut [i16], nharm: i16, hbits: &[i16], alloc: &[i16]) {
