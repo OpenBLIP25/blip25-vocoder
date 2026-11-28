@@ -1,8 +1,8 @@
 //! The encoder: 8 kHz PCM in, payload bits out.
 //!
-//! [`enc_frame`] is the per-half-frame entry point: [`front_end`] analyses
-//! 10 ms of audio, and on the second half of a frame [`frame`] classifies the
-//! frame and packs its parameters.
+//! [`enc_frame`] is the per-half-frame entry point: [`front_end()`] analyses
+//! 10 ms of audio, and on the second half of a frame [`frame_tail`]
+//! classifies the frame and packs its parameters.
 
 pub(crate) mod envelope;
 pub(crate) mod filterbank;
@@ -44,39 +44,44 @@ use crate::engine::vector::fill16;
 ///
 /// | offset | contents |
 /// |---|---|
-/// | `0x630` \[`0x318`\] | `0x2aab, 0x147b, 0x147b` — `S_PITCH_TARGET` and the two words after it |
-/// | `0x63a` \[`0x31d`\] | the five pitch candidates, `0x1000` each |
-/// | `0x644` \[`0x322`\] | the five pitch-candidate errors, `0x7fff` each |
-/// | `0x64e` \[`0x327`\] | five 8-word rows of `3` (`S_BANDS`) |
-/// | `0x69e` \[`0x34f`\] | five 8-word rows of `1` (`S_BAND_MAGS`) |
-/// | `0x6ee` \[`0x377`\] | five exponents of `-30`, one per row |
+/// | `0x630` \[`0x318`\] | `0x2aab, 0x147b, 0x147b` — words 2..5 of the pitch-continuity tracker: the smoothed pitch (`S_PITCH_TARGET`), the long-term mean and the prediction |
+/// | `0x63a` \[`0x31d`\] | the five-slot pitch history, `0x1000` each |
+/// | `0x644` \[`0x322`\] | the five matching voicing ratios, `0x7fff` each |
+/// | `0x64e` \[`0x327`\] | five 8-word rows of `3`: the band voicing measures (`S_BANDS`) |
+/// | `0x69e` \[`0x34f`\] | five 8-word rows of `1`: the band energies (`S_BAND_MAGS`) |
+/// | `0x6ee` \[`0x377`\] | their five exponents of `-30`, one per row |
 /// | `0x70a` \[`0x385`\] | three exponents of `-30` (envelope tracker words 9..12) |
-/// | `0x710` \[`0x388`\] | three 8-word rows of `0x7fff` (`S_ENERGIES`) |
+/// | `0x710` \[`0x388`\] | three 8-word rows of `0x7fff`: the band match scores (`S_BAND_MATCH`); their three exponents stay zero |
 /// | `0x978 .. 0xabc` | seeds inside the level and noise trackers (below) |
 /// | `0x1170` \[`0x8b8`\] | the sub-band stage's seven segment exponents, `-15` each |
-/// | `0x122e` \[`0x917`\] | `0x2000` |
-/// | `0x1372` \[`0x9b9`\] | tone tracker: the gain for channel-unit length `0x20` at `-10` dB |
-/// | `0x1374` \[`0x9ba`\] | tone tracker: the channel-unit length, `0x20` |
-/// | `0x137e` \[`0x9bf`\] | tone tracker: six amplitude words of `0xb001` |
+/// | `0x122e` \[`0x917`\] | `0x2000`, in the last word of the sub-band block; no routine ported here reads it |
+/// | `0x1372` \[`0x9b9`\] | tone tracker: the amplitude word for the default tone at `-10` dB ([`gain_for_rate`]) |
+/// | `0x1374` \[`0x9ba`\] | tone tracker: the default tone id, `0x20` (the single tone at spectrum bin 32) |
+/// | `0x137e` \[`0x9bf`\] | tone tracker: the two half-frame amplitude pairs and the two smoothed detector levels, `0xb001` each |
 /// | `0x16a2` \[`0xb51`\] | the AGC parameter set ([`set_agc_defaults`]) |
 ///
 /// The tracker seeds, given as word indices into the [`S_TRACKERS`] block
 /// (`+0x938`):
 ///
-/// * `0x20` = `0xa000`, `0x21` = `0xf`, `0x24` = `0xe201`, `0x26` = `0`,
-///   `0x27` = `300`, `0x28` = `0xd301`;
-/// * `0x29 .. 0x39`, the sixteen band levels: the descending ramp `0xa401,
-///   0xa001, 0x9c01, 0x9801, 0x9401, 0x9001` followed by ten of `0x8c01`, with
-///   their sixteen exponents of `5` at `0x39 .. 0x49`;
-/// * three more sixteen-word vectors: `0x7fff` at `0x49`, `5` at `0x59` and
-///   `300` at `0x69`;
-/// * `0x9d` = `0xe200`, and the energy threshold at `0x9e`/`0x9f` =
-///   `20000` at exponent `-16`;
-/// * `0xa0 .. 0xb0`, sixteen band energies of zero, with their exponents of
-///   `-30` at `0xb0 .. 0xc0`;
-/// * `0xc0` (the tone classifier's enable word) and the word after it, zero.
+/// * `0x20`/`0x21` = `0xfa000` as one 32-bit word, the background-floor
+///   latch; `0x24` = `0xe201`, the long-term level; `0x26` = `0`, the
+///   classification gate, and `0x27` = `300`, the floor hold length (nothing
+///   in the encoder writes either of these two after reset); `0x28` =
+///   `0xd301`, the background level;
+/// * `0x29 .. 0x39`, the sixteen band noise floors: the descending ramp
+///   `0xa401, 0xa001, 0x9c01, 0x9801, 0x9401, 0x9001` followed by ten of
+///   `0x8c01`, with their sixteen exponents of `5` at `0x39 .. 0x49`;
+/// * the sixteen running minima, `0x7fff` at `0x49` with exponents of `5` at
+///   `0x59`, and the sixteen hold countdowns, `300` at `0x69`;
+/// * `0x9d` = `0xe200`, the mean-level word, and the wideband energy tracker
+///   at `0x9e`/`0x9f` = `20000` at exponent `-16`;
+/// * `0xa0 .. 0xb0`, sixteen band-energy trackers of zero (only the upper
+///   eight are ever updated), with their exponents of `-30` at
+///   `0xb0 .. 0xc0`;
+/// * `0xc0`, the high-band activity flag (`S_HIGH_BAND_ACTIVE`), and `0xc1`,
+///   its vote register, zero.
 ///
-/// The reference also calls [`frame_size_class`] with `0x20` on this path and
+/// The reference also calls `frame_size_class` with `0x20` on this path and
 /// discards the result. That function is pure, so the call is omitted.
 ///
 /// `st` must be at least [`ENC_STATE_WORDS`] words.
@@ -124,8 +129,8 @@ pub(crate) fn enc_init(st: &mut [i16], mode: i16, reset: i16) {
         write_i32(st, 0x4c2, 0x012c_0000);
         st[0x917] = 0x2000;
 
-        st[S_TONE_TRK + trk::RATE] = 0x20;
-        gain_for_rate(&mut st[S_TONE_TRK + trk::LEVEL], 0x20, -10);
+        st[S_TONE_TRK + trk::FORCED_ID] = 0x20;
+        gain_for_rate(&mut st[S_TONE_TRK + trk::FORCED_AMP], 0x20, -10);
         st[S_TONE_TRK] = 0;
         write_i32(st, S_TONE_TRK + trk::AMPS, 0xb001_b001u32 as i32);
         write_i32(st, S_TONE_TRK + trk::AMPS + 2, 0xb001_b001u32 as i32);
@@ -161,7 +166,10 @@ fn set_agc_defaults(st: &mut [i16], a: i16, b: i16, c: i16) {
 /// The parameters are named for their storage slots because what each one
 /// means has not been established. The only evidence is how
 /// [`level_follow_gain`] reads the vector, whose doc lists the role each slot
-/// plays there.
+/// plays there. The levels that follower compares the Q8 slots with are in
+/// units of 1/256 dB (see `log_mean_energy`), so the defaults read as −18 dB
+/// for slots 0 and 1, +20 and −10 dB for the gain clamps, −40 dB for the
+/// level floor, and 10 and 25 dB for slots 9 and 10.
 ///
 /// Reference routine: `0x1030daa0`.
 fn set_agc_params(
@@ -198,11 +206,14 @@ const NSAMP_MIN: i16 = 0x4c;
 /// Upper bound of that window; see [`NSAMP_MIN`].
 const NSAMP_MAX: i16 = 0x54;
 
-/// `flags` bit that enables the AGC level follower. Clear in the shipped path.
+/// `flags` bit that enables the AGC level follower. The crate's `Encoder`
+/// passes `flags = 0`, so it is never set there.
 const F_AGC_BIAS: u32 = 0x2000;
 
 /// The Q16 factor that turns the AGC follower's gain into the packer's
-/// log-magnitude bias: `0x1542c` = 87084 ≈ 1.3288.
+/// log-magnitude bias: `0x1542c` = 87084 ≈ 1.3288. The follower works in
+/// 1/256 dB and the harmonic log magnitudes are base-2 logarithms at Q11,
+/// where one dB is `2048·log2(10)/20` = 340.17 words; 340.17/256 = 1.3288.
 ///
 /// The follower's `i16` result is sign-extended, multiplied in 32 bits and
 /// shifted right arithmetically by 16. The product can exceed `i32` for a
@@ -221,6 +232,13 @@ const GAIN_SCALE: i32 = 0x1542c;
 /// `nsamp` is the number of new samples in `pcm`; it is forced into
 /// `[0x4c, 0x54]` by signed 16-bit compares, so a negative request lands on
 /// the floor. `rate`, `flags` and `tbl` are passed through to [`frame_tail`].
+///
+/// The `flags` bits the callees test: `0x80` high-pitch permission (AMBE
+/// pitch quantiser), `0x100` bypass the input high-pass, `0x200` the tone
+/// flag of the IMBE tone path, `0x800` request a background-level frame
+/// (AMBE only), `0x1000` run the tone classifier, `0x2000` run the AGC
+/// follower, `0x4000` force a tone frame from the tracker's default tone.
+/// The crate's `Encoder` passes `flags = 0` and `rate = 0`.
 ///
 /// `blk0`/`blk1` are the frame tail's two 136-byte parameter blocks. In the
 /// reference they are uninitialised stack inside the frame tail: for a speech
@@ -274,9 +292,9 @@ pub(crate) fn enc_frame(
     let gain: i16 = if flags & F_AGC_BIAS == 0 {
         0
     } else {
-        // Three disjoint windows of the one state block: the follower reads
-        // the trackers at S+0x938 and one gate word out of S+0x63a, and
-        // updates its own vector at S+0x16a2.
+        // The follower reads the trackers at S+0x938 and one gate word out
+        // of S+0x63a (two overlapping shared views of everything below the
+        // AGC vector) and updates its own vector at S+0x16a2.
         let (head, tail) = st.split_at_mut(S_AGC);
         let g = level_follow_gain(&head[S_TRACKERS..], &head[S_PITCH_CAND..], tail) as i32;
         // Sign-extend, wrapping 32-bit multiply, arithmetic `>> 16`, keep the
@@ -292,7 +310,10 @@ pub(crate) fn enc_frame(
 ///
 /// `p` is the AGC vector at [`S_AGC`], `st` the tracker block at
 /// [`S_TRACKERS`] and `ctrl` the state from [`S_PITCH_CAND`] on, so `ctrl[5]`
-/// is the first pitch-candidate error. The follower reads `p` as:
+/// is the newest slot's voicing ratio (small means voiced). Of the tracker
+/// words, `st[0x25]` is the frame's log energy, `st[0x28]` the background
+/// level and `st[0x7b]` the newest classified level. The follower reads `p`
+/// as:
 ///
 /// | slot | role |
 /// |---|---|

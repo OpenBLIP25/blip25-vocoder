@@ -4,8 +4,8 @@
 use crate::engine::encode::envelope::spectral_envelope_frame;
 use crate::engine::encode::filterbank::subband_filterbank;
 use crate::engine::encode::state::{
-    sp, RING_ANALYSIS, SPEC_ROW_WORDS, S_RING, S_RING_WORDS, S_SPEC, S_SPEC_EXP, S_SPEC_ROW1,
-    S_SPEC_ROW2, S_SPEC_WORDS, S_SUBBAND, S_SUBBAND_WORDS, S_TONE_ENABLE, S_TONE_TRK,
+    sp, RING_ANALYSIS, SPEC_ROW_WORDS, S_HIGH_BAND_ACTIVE, S_RING, S_RING_WORDS, S_SPEC,
+    S_SPEC_EXP, S_SPEC_ROW1, S_SPEC_ROW2, S_SPEC_WORDS, S_SUBBAND, S_SUBBAND_WORDS, S_TONE_TRK,
     S_TONE_TRK_WORDS, S_TRACKERS, S_TRACKERS_WORDS,
 };
 use crate::engine::encode::subband::subband_analysis_step;
@@ -72,14 +72,18 @@ pub(crate) struct FrontEndTables<'a> {
 /// 5. **Spectral envelope, band voicing and the 40-band filter bank**
 ///    ([`analyse_frame_spectrum`]), then **signalling-tone classification**
 ///    ([`tone_class_half_frame`]) over the newest spectrum row at the
-///    exponent stage 3 returned, with the enable word at `S_TONE_ENABLE`.
+///    exponent stage 3 returned, together with the high-band activity flag
+///    at `S_HIGH_BAND_ACTIVE`. Without bit `0x1000` of `flags` that stage
+///    only records "no tone" for the half-frame.
 ///
-/// One 258-word scratch buffer serves stage 3 as the FFT buffer and stage 5 as
-/// the filter bank's input buffer; nothing is carried in it between the two.
+/// One 258-word scratch buffer is stage 3's FFT buffer and is then used
+/// twice by stage 5: the envelope stage reads stage 3's complex spectrum out
+/// of it, overwriting it, and the filter bank takes it as its input buffer.
 ///
-/// Domain: `0 < nsamp <= 0x72` ([`enc_frame`] clamps it to `[0x4c, 0x54]`;
-/// the DC blocker's own limit is 84); `pcm` at least `nsamp` words; `st` the
-/// whole `ENC_STATE_WORDS`-word encoder state, brought up by `enc_init`.
+/// Domain: `0 < nsamp <= 84`, the DC blocker's limit, or `<= 0x72` with the
+/// blocker bypassed ([`enc_frame`] clamps it to `[0x4c, 0x54]`); `pcm` at
+/// least `nsamp` words; `st` the whole `ENC_STATE_WORDS`-word encoder state,
+/// brought up by `enc_init`.
 ///
 /// [`enc_frame`]: crate::engine::encode::enc_frame
 ///
@@ -193,7 +197,7 @@ pub(crate) fn front_end(
             *d = read_i32(st, S_SPEC + 2 * i);
         }
         let exp = st[S_SPEC_EXP];
-        let enable = st[S_TONE_ENABLE];
+        let high_band_active = st[S_HIGH_BAND_ACTIVE];
         let mut tone = [0i16; S_TONE_TRK_WORDS];
         tone.copy_from_slice(&st[S_TONE_TRK..S_TONE_TRK + S_TONE_TRK_WORDS]);
         tone_class_half_frame(
@@ -202,7 +206,7 @@ pub(crate) fn front_end(
             exp,
             flags,
             half,
-            enable,
+            high_band_active,
             &t.tone,
             &TONE_BANDS,
         );
@@ -318,9 +322,8 @@ fn dc_blocker(st: &mut [i32], out: &mut [i16], src: &[i16], n: u16) {
 /// Domain: `0 < count <= 0x100`, `4 <= log2n <= 8`; `input` at least `count`
 /// words, `win` at least `count/2` taps plus the centre tap for an odd
 /// `count`, `fft_buf` at least `N + 2` words, `mag` at least `N/2 + extra`
-/// entries. `out_off` must be 0 for an odd `count` or `count/2` for an even
-/// one; any other value makes the window halves and the zero-fill overrun the
-/// transform buffer.
+/// entries. `out_off` must be 0 or `count/2`; any other value makes the
+/// window halves or the zero-fill overrun the transform buffer.
 ///
 /// Reference routine: `0x1030d890`.
 fn analysis_fft(
@@ -430,21 +433,22 @@ pub(crate) fn apply_sym_window(
 ///      different window from the front end's 199-tap Hamming: the encoder
 ///      analyses the same audio twice, once for the amplitude envelope and
 ///      once, here, for pitch.
-///    * [`pitch_voicing_frame`] then refines the pitch against that power
-///      spectrum with `total` as its correlation input, takes the band
+///    * [`pitch_voicing_frame`] then finds the pitch from the peaks of
+///      `total`, checks it against that power spectrum, takes the band
 ///      voicing decision from the eight-band spectrum, and updates the
 ///      per-band voicing measures in `st` (the `S_SPEC` window) using the
 ///      tracker state in `trk`.
 ///
-/// `flag` is the pitch stage's flag word: the pitch tracker may set it and
-/// [`pitch_voicing_frame`] reads it back within the same call.
+/// `flag` is the pitch stage's flag word. The pitch tracker clears it on
+/// every call, so the paths of [`pitch_voicing_frame`] that test it never
+/// run.
 ///
 /// The reference keeps the transform buffer and the power spectrum in one
 /// stack buffer, so its 129th power entry is really the transform's Nyquist
 /// pair (words 256 and 257) read as an `i32`. That value is reproduced in
-/// `energy[128]`; the pitch stage is only expected to use the 128 real
-/// magnitudes. The reference likewise overlaps `acc`, `total` and the tail of
-/// `spec`; their uses never overlap in time, so they are separate arrays here.
+/// `energy[128]`; the pitch stage's readers stop at bin 127. The reference
+/// likewise overlaps `acc`, `total` and the tail of `spec`; their uses never
+/// overlap in time, so they are separate arrays here.
 ///
 /// Reference routine: `0x1030e020`.
 fn analyse_frame(
@@ -528,15 +532,15 @@ fn analyse_frame(
 /// spectrum exponent word at `sp::EXP`: the power spectrum uses it as it
 /// stands, the complex spectrum uses it **halved** — an arithmetic 16-bit
 /// `>> 1`. Both are then zero-extended, so a negative exponent enters the
-/// callee as a large positive 32-bit value. Its `amp` and `lvl` inputs are the
-/// eight words at `sp::BANDS` and `sp::LVL`, with `sp::LVL_EXP` as the
-/// latter's exponent.
+/// callee as a large positive 32-bit value. Its band-mask inputs are the
+/// newest slot's eight voicing measures at `sp::BANDS` and eight band
+/// energies at `sp::LVL`, with `sp::LVL_EXP` as the latter's exponent.
 ///
-/// **Then band voicing**, only when `active > 0` (the caller passes its
-/// `half`). [`frame_band_voicing`] works on copies of the `sp::BANDS` block,
-/// the eight words at `sp::MID` and the first `sp::TRK_V` words of the
-/// tracker, which are written back afterwards; its mode argument is the word
-/// at byte `+0x180` of `cfg`.
+/// **Then the mid-frame band voicing**, only when `active > 0` (the caller
+/// passes its `half`). [`frame_band_voicing`] works on copies of the
+/// `sp::BANDS` block, the eight words at `sp::MID` and the first `sp::TRK_V`
+/// words of the tracker, which are written back afterwards; its last
+/// argument is the high-band activity flag at byte `+0x180` of `cfg`.
 ///
 /// **Then the filter-bank history ages and two new outputs are taken.** The
 /// three 80-word rows at `sp::FB` (`+0x72e`, `+0x7ce`, `+0x86e`) move up one
@@ -567,15 +571,15 @@ fn analyse_frame_spectrum(
     let meas_exp = (sp[sp::EXP] >> 1) as u16 as i32;
 
     {
-        let mut amp = [0i16; 8];
+        let mut measure = [0i16; 8];
         let mut lvl = [0i16; 8];
-        amp.copy_from_slice(&sp[sp::BANDS..sp::BANDS + 8]);
+        measure.copy_from_slice(&sp[sp::BANDS..sp::BANDS + 8]);
         lvl.copy_from_slice(&sp[sp::LVL..sp::LVL + 8]);
         let lvl_exp = sp[sp::LVL_EXP];
         let mut trk = [0i16; sp::TRK_N];
         trk.copy_from_slice(&sp[sp::TRK..sp::TRK + sp::TRK_N]);
         spectral_envelope_frame(
-            &mut trk, work, meas_exp, sp, power_exp, &amp, &lvl, lvl_exp, cos_tbl,
+            &mut trk, work, meas_exp, sp, power_exp, &measure, &lvl, lvl_exp, cos_tbl,
         );
         sp[sp::TRK..sp::TRK + sp::TRK_N].copy_from_slice(&trk);
     }
