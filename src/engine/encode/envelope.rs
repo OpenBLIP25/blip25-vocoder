@@ -1,6 +1,6 @@
 //! Spectral-envelope matching: build a minimum-phase reference spectrum from
-//! the frame's power spectrum, align the measured spectrum with it in phase,
-//! and score the match per band.
+//! the half-frame's power spectrum, align the measured spectrum with it in
+//! phase, and score the match per band.
 
 use crate::engine::bfp::{div_norm, dot_norm64, sqrt_norm};
 use crate::engine::fft::{inverse_real_fft, rfft_forward};
@@ -17,24 +17,27 @@ use crate::engine::vector::{
 /// spectrum with it, score the eight bands, and age the retained scores.
 ///
 /// `power` is the 129-bin magnitude-squared spectrum (`i32` bins as word
-/// pairs) at exponent `power_exp + 0x1e`, and `meas` the same frame's
+/// pairs) at exponent `power_exp + 0x1e`, and `meas` the same half-frame's
 /// interleaved complex spectrum at `meas_exp + 0xf`; `meas` is overwritten.
-/// `amp`, `lvl` and `lvl_exp` drive the band mask, and `cos_tbl` is the
+/// `measure`, `lvl` and `lvl_exp` drive the band mask, and `cos_tbl` is the
 /// 512-entry cosine table. The results go into the tracker block `st`.
 ///
-/// **The history shift comes first.** Five rows, each three frames deep, are
-/// advanced by one frame, oldest slot first:
+/// The front end calls this on every half-frame, so "previous" below means
+/// the previous half-frame.
+///
+/// **The history shift comes first.** Five rows, each three deep, are
+/// advanced by one place, oldest slot first:
 ///
 /// | row | width | contents |
 /// |---|---|---|
 /// | `st[0], st[1], st[2]` | 1 word | linear phase offset |
-/// | `st[3], st[4], st[5]` | 1 word | written by another stage |
-/// | `st[6], st[7], st[8]` | 1 word | written by another stage |
+/// | `st[3], st[4], st[5]` | 1 word | never written in this port: stays zero |
+/// | `st[6], st[7], st[8]` | 1 word | never written in this port: stays zero |
 /// | `st[0x0c..], st[0x14..], st[0x1c..]` | 8 words | per-band match scores |
 /// | `st[0x24], st[0x25], st[0x26]` | 1 word | the band scores' shared exponent |
 ///
-/// Slot 0 of each row is this frame; slots 1 and 2 are the two previous
-/// frames.
+/// Slot 0 of each row is this half-frame; slots 1 and 2 are the two before
+/// it.
 ///
 /// **The reference spectrum** is what the power spectrum's envelope implies
 /// if the signal were minimum phase:
@@ -43,21 +46,24 @@ use crate::engine::vector::{
 ///    log-magnitude pairs.
 /// 2. [`minimum_phase_phasor`] converts that log spectrum into unit phasors
 ///    carrying the minimum-phase phase — the cepstral construction.
-/// 3. [`fourth_root_vector`] separately produces the per-bin base-2 logs of the
-///    power spectrum on one block exponent, and [`window_complex_block`]
-///    scales the phasors by them. That product is the reference.
-/// 4. The same log vector is then inverted by [`reciprocal_vec`], at a shift
+/// 3. [`fourth_root_vector`] separately produces the per-bin fourth roots of
+///    the power spectrum (the square roots of the magnitudes) on one block
+///    exponent, and [`window_complex_block`] scales the phasors by them. That
+///    product is the reference.
+/// 4. The same root vector is then inverted by [`reciprocal_vec`], at a shift
 ///    set by its smallest non-zero entry `min`: 0 when `min == 1`, otherwise
 ///    `0xf` minus the normalisation shift of `(min - 1) << 16`. The measured
-///    spectrum is scaled by these reciprocals.
+///    spectrum is scaled by these reciprocals, which leaves it with the same
+///    square-root magnitudes as the reference.
 /// 5. Each of the two spectra is multiplied by the conjugate of itself
 ///    shifted one bin ([`cplx_mul_conj_norm`], 128 bins), which makes the
 ///    comparison that follows insensitive to absolute phase.
 ///
 /// **The weight buffer is then reused as the band mask.**
-/// [`voiced_band_mask`] overwrites it with `0x4000` or 0 per band from
-/// `amp`/`lvl`, and its first twelve bins are zeroed outright, so nothing
-/// below about 375 Hz contributes. [`align_phase_and_score_bands`] then
+/// [`unvoiced_band_mask`] overwrites it with `0x4000` for each band that is
+/// not voiced and has energy, 0 for the others, from `measure`/`lvl`, and its
+/// first twelve bins are zeroed outright, so nothing below about 375 Hz
+/// contributes. [`align_phase_and_score_bands`] then
 /// derives the rotation that best aligns the two spectra, writes the linear
 /// phase to `st[0]`, the eight band scores to `st[0x0c..0x14]` and the band
 /// energy exponent to `st[9]`, and returns the scores' shared exponent, which
@@ -65,15 +71,18 @@ use crate::engine::vector::{
 /// exponent 6.
 ///
 /// **Finally a conditional per-band minimum.** It runs only when `st[1] > 0`
-/// (the previous frame's phase offset positive), `st[0] < 0` (this frame's
-/// negative) and `st[9] >= st[10]`, with `st[6] >= st[7]` also required when
-/// `st[9] == st[10]`. When it runs, each band whose current score is below
-/// the previous frame's — compared after both are shifted to one above the
-/// larger of the two exponents — has the previous frame's score (slot 1)
-/// replaced by the current one, rescaled to slot 1's exponent `st[0x25]`.
+/// (the previous phase offset positive), `st[0] < 0` (this one negative) and
+/// `st[9] >= st[10]`, with `st[6] >= st[7]` also required when
+/// `st[9] == st[10]`. Nothing in this port writes `st[10]` or `st[6]`, so
+/// those two tests compare the band energy exponent with the reset value
+/// `-30`, and zero with zero. When the minimum
+/// runs, each band whose current score is below the previous one — compared
+/// after both are shifted to one above the larger of the two exponents — has
+/// the previous score (slot 1) replaced by the current one, rescaled to
+/// slot 1's exponent `st[0x25]`.
 ///
 /// Domain: `st` at least `0x27` words, `meas` at least `0x102`, `power` at
-/// least `0x102` words (129 bins), `amp`/`lvl` 8 each.
+/// least `0x102` words (129 bins), `measure`/`lvl` 8 each.
 ///
 /// Reference routine: `0x10314070`.
 pub(crate) fn spectral_envelope_frame(
@@ -82,7 +91,7 @@ pub(crate) fn spectral_envelope_frame(
     meas_exp: i32,
     power: &[i16],
     power_exp: i32,
-    amp: &[i16],
+    measure: &[i16],
     lvl: &[i16],
     lvl_exp: i16,
     cos_tbl: &[i16],
@@ -107,7 +116,7 @@ pub(crate) fn spectral_envelope_frame(
     copy16(&mut st[0x14..], &row, 8);
     st[0x25] = st[0x24];
 
-    // -- minimum-phase reference, scaled by the log-power vector -------------
+    // -- minimum-phase reference, scaled by the fourth root of the power -----
     let mut phas = [0i16; 0x102];
     let mut win = [0i16; 0x102];
     let mut sbuf = [0i16; 0x102];
@@ -118,7 +127,7 @@ pub(crate) fn spectral_envelope_frame(
     let src = snap(&mut sbuf, &phas);
     let ref_exp = window_complex_block(&mut phas, src, e as u16 as i32, &win, wexp as i32, 0x81);
 
-    // The smallest non-zero log sets the reciprocal's shift.
+    // The smallest non-zero root sets the reciprocal's shift.
     let mut min = 0x7fffi16;
     for &v in win[..0x81].iter() {
         if v != 0 && v < min {
@@ -152,7 +161,7 @@ pub(crate) fn spectral_envelope_frame(
     let meas_exp2 = cplx_mul_conj_norm(meas, src, m, &src[2..], m, 0x80);
 
     // -- the weight buffer becomes the band mask -----------------------------
-    voiced_band_mask(&mut win, amp, lvl, lvl_exp);
+    unvoiced_band_mask(&mut win, measure, lvl, lvl_exp);
     fill16(&mut win, 0, 0xc);
 
     let cur_exp = align_phase_and_score_bands(
@@ -195,16 +204,19 @@ pub(crate) fn spectral_envelope_frame(
 /// Magnitude-squared spectrum to a log-magnitude complex vector.
 ///
 /// Each of the `n` 32-bit bins in `src` is normalised individually, its
-/// mantissa passed to [`log2_at_q`] with five fractional bits and the
-/// exponent `exp - shift`, and the result written as the **real** part of an
-/// interleaved (re, im) pair whose imaginary part is zero. The output is thus
-/// laid out ready for a complex transform of the log spectrum.
+/// mantissa passed to [`log2_at_q`] with the exponent `exp - shift`, and the
+/// result — the base-2 logarithm of the power as a word at exponent 5, i.e.
+/// with ten fractional bits — written as the **real** part of an interleaved
+/// (re, im) pair whose imaginary part is zero. The output is thus laid out
+/// ready for a complex transform of the log spectrum.
 ///
 /// A bin whose mantissa is zero, or whose exponent is `-0x20` or lower, is
 /// set to `0x8000`, the most negative word, standing for the log of zero.
 ///
 /// `n` is treated as signed: a non-positive count writes nothing. Returns the
-/// constant 4, the block exponent the caller attaches to the logs.
+/// constant 4, the block exponent the caller attaches to the logs. That is
+/// one below the 5 they were computed at, which halves them: the log of the
+/// power read as the log of the magnitude.
 ///
 /// Reference routine: `0x10313cb0`.
 fn log_spectrum_pairs(dst: &mut [i16], src: &[i16], exp: i32, n: u16) -> u32 {
@@ -472,20 +484,23 @@ fn cplx_mul_conj_norm(
     exp
 }
 
-/// Expand eight per-band decisions into a 128-bin mask of `0x4000` or 0.
+/// Expand eight per-band tests into a 128-bin mask of `0x4000` or 0: the
+/// bands that are not voiced and carry energy.
 ///
-/// Band `k` gets `0x4000` when `amp[k]` is at least `0x1999` (0.2 in Q15)
-/// *and* its level `lvl[k]` is significant at exponent `exp`: with `norm` the
-/// normalisation shift of `lvl[k] << 16`, the band is cleared when
-/// `exp - norm < -0x2a`, or when `lvl[k]` is 0. A `lvl[k]` of -1 is also
-/// cleared: its shift is the degenerate 31, which shifts the value to zero.
+/// `measure` is the newest slot's eight band voicing measures (small means
+/// voiced) and `lvl` its eight band energies at block exponent `exp`. Band
+/// `k` gets `0x4000` when `measure[k]` is at least `0x1999` (0.2 in Q15, the
+/// level below which the voicing decision calls a band voiced) *and*
+/// `lvl[k]` is significant: with `norm` the normalisation shift of
+/// `lvl[k] << 16`, the band is cleared when `exp - norm < -0x2a`, or when
+/// `lvl[k]` is 0.
 ///
 /// Bin boundaries are 0, 13, 29, 45, 61, 77, 93, 109, 128: the first band is
 /// 13 bins wide, the middle six are 16, and the last runs to the end of the
 /// 128-bin half-spectrum.
 ///
 /// Reference routine: `0x103145a0`.
-fn voiced_band_mask(dst: &mut [i16], amp: &[i16], lvl: &[i16], exp: i16) {
+fn unvoiced_band_mask(dst: &mut [i16], measure: &[i16], lvl: &[i16], exp: i16) {
     let mut lo: u32 = 0;
     let mut hi: u32 = 0xd;
     for k in 0..8usize {
@@ -494,8 +509,9 @@ fn voiced_band_mask(dst: &mut [i16], amp: &[i16], lvl: &[i16], exp: i16) {
         }
         let v = up16(lvl[k]);
         let n = norm_bsr_or_zero(v) as i16;
-        let silent =
-            v.wrapping_shl(n as u32 & 0x1f) == 0 || exp.wrapping_sub(n) < -0x2a || amp[k] < 0x1999;
+        let silent = v.wrapping_shl(n as u32 & 0x1f) == 0
+            || exp.wrapping_sub(n) < -0x2a
+            || measure[k] < 0x1999;
         let word = if silent { 0 } else { 0x4000 };
         fill16(
             &mut dst[(lo as i16) as usize..],

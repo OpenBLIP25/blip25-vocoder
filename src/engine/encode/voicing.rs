@@ -47,8 +47,8 @@ use crate::engine::vector::{align_block_exp, align_to_max_exp, snap32};
 /// 4. If the pitch is above `0x1000` *or* the flag is set, [`voicing_measure`]
 ///    re-scores the eight voicing bands at that spacing, and a set flag
 ///    additionally floors band 7's measure at `0x1999` (0.2).
-/// 5. [`subband_energy_update`] folds the frame's energy into the sub-band
-///    level trackers and the speech flag held in `aux`.
+/// 5. [`subband_energy_update`] folds the frame's energy into the upper-band
+///    energy trackers and the high-band activity flag held in `aux`.
 ///
 /// **Conditioning.** `n` is the number of voiced bands in the current and the
 /// two-frames-ago bitmaps together ([`popcount_low`] over the low 8 bits of
@@ -70,9 +70,10 @@ use crate::engine::vector::{align_block_exp, align_to_max_exp, snap32};
 ///
 /// * **Noise-floor branch** — taken otherwise. [`boost_three_band_gains`]
 ///   scales up the measures of the three lowest bands. Then, if the noise
-///   test holds with a bias of `0x0d00`, the tracker's level-history word
-///   `aux[0x7d]` is below `0x1c00`, both bitmaps have their low seven bits
-///   clear, and the long-term level exceeds the mean-level word `aux[0x9d]`
+///   test holds with a bias of `0x0d00`, the tracker's classified level of
+///   two steps back, `aux[0x7d]`, is below `0x1c00`, both bitmaps have their
+///   low seven bits clear, and the long-term level exceeds the mean-level
+///   word `aux[0x9d]`
 ///   by more than `0x1600`, band 0's measure is floored at `0x1c29` — just
 ///   above the 0.2 at which a band counts as voiced.
 ///
@@ -111,7 +112,8 @@ pub(crate) fn pitch_voicing_frame(
 
     subband_energy_update(energy, energy_exp, st, aux, *flag);
 
-    // Two-frame voiced-band count, zeroed for a frame class that is not coded.
+    // Voiced-band count over two bitmaps, zeroed when bits 2..4 of the
+    // classification history are clear.
     let mut n = (popcount_low(st[0x48f] as i32 as u32, 8) as i16)
         .wrapping_add(popcount_low(st[0x48d] as i32 as u32, 8) as i16);
     if aux[0x22] as u16 & 0x1c == 0 {
@@ -193,9 +195,9 @@ pub(crate) fn pitch_voicing_frame(
 /// taken against whatever is already there). `step` is the fundamental in units
 /// of 1/1024 of an FFT bin, and `spec` is the 129-bin power spectrum.
 ///
-/// Domain: `step` must be strictly positive, and large enough that no more than
-/// 55 harmonics fit below bin 128 — i.e. `step >= 2384`; the caller's
-/// `step > 0x1000` gate ensures it.
+/// Domain: `step` must be strictly positive, and large enough that no more
+/// than 55 harmonics fit below bin 128, which holds from `step = 2311` up.
+/// The caller's `step > 0x1000` gate leaves at most 31.
 ///
 /// Reference routine: `0x1031c820`.
 fn voicing_measure(measure: &mut [i16], step: i16, spec: &[i32]) {
@@ -216,10 +218,11 @@ fn voicing_measure(measure: &mut [i16], step: i16, spec: &[i32]) {
     band_voicing_measure(measure, &full, exp_full, &half, exp_half, step, n as u16);
 }
 
-/// Accumulate the eight-band voicing measure `1 - Σerr / Σsig`.
+/// Accumulate the eight-band voicing measure `1 - Σcentre / Σfull`.
 ///
-/// `sig` and `err` are per-harmonic energies at block exponents `sig_exp`
-/// and `err_exp`, each with a zero word in front of the first harmonic. The
+/// `full` and `centre` are the per-harmonic energies of the whole harmonic
+/// band and of its central half, at block exponents `full_exp` and
+/// `centre_exp`, each with a zero word in front of the first harmonic. The
 /// index range `0 ..= max_idx` is split into eight groups by a running Q16
 /// edge whose increment is `2 · 2^29 / spacing` brought to Q16, i.e. an
 /// eighth of the harmonics that fit. Group *k* (from 1) ends at index
@@ -228,7 +231,8 @@ fn voicing_measure(measure: &mut [i16], step: i16, spec: &[i32]) {
 /// an increment back into their predecessors and a harmonic near a boundary
 /// contributes to both neighbours.
 ///
-/// Both `err` and `sig` are summed over the group in 64 bits and normalised
+/// Both `centre` and `full` are summed over the group in 64 bits and
+/// normalised
 /// with [`norm64`] and a 64-bit shift, and [`one_minus_ratio`] forms the Q15
 /// result, floored at zero. The result is **minimised** into `measure[k]`, so
 /// a caller sweeping several analysis windows keeps the most-voiced evidence
@@ -240,10 +244,10 @@ fn voicing_measure(measure: &mut [i16], step: i16, spec: &[i32]) {
 /// Reference routine: `0x1031c660`.
 fn band_voicing_measure(
     measure: &mut [i16],
-    sig: &[i32],
-    sig_exp: i32,
-    err: &[i32],
-    err_exp: i16,
+    full: &[i32],
+    full_exp: i32,
+    centre: &[i32],
+    centre_exp: i16,
     spacing: i16,
     max_idx: u16,
 ) {
@@ -268,7 +272,7 @@ fn band_voicing_measure(
         // an index, as in the reference.
         let base = (start as i16) as usize;
 
-        let num = accumulate(err, base, span);
+        let num = accumulate(centre, base, span);
         let n1 = norm64(num as u32, (num >> 32) as u32) as i16;
         let s1 = if n1 >= 0 {
             shl64(num, n1 as u8)
@@ -276,9 +280,9 @@ fn band_voicing_measure(
             sar64(num, n1.wrapping_neg() as u8)
         };
         let num_m = ((s1 as i32) >> 16) as i16;
-        let num_e = (err_exp as i32).wrapping_sub(n1 as u16 as i32) as u16 as i16;
+        let num_e = (centre_exp as i32).wrapping_sub(n1 as u16 as i32) as u16 as i16;
 
-        let den = accumulate(sig, base, span);
+        let den = accumulate(full, base, span);
         let n2 = norm64(den as u32, (den >> 32) as u32) as i16;
         let s2 = if n2 >= 0 {
             shl64(den, n2 as u8)
@@ -286,7 +290,7 @@ fn band_voicing_measure(
             sar64(den, n2.wrapping_neg() as u8)
         };
         let den_m = ((s2 as i32) >> 16) as i16;
-        let den_e = (sig_exp.wrapping_sub(n2 as u16 as i32)) as i16;
+        let den_e = (full_exp.wrapping_sub(n2 as u16 as i32)) as i16;
 
         let v = one_minus_ratio(num_m, num_e, den_m, den_e) as i16;
         if v < *slot {
@@ -553,8 +557,8 @@ fn band_voicing_decision(st: &mut [i16], step: i16, spec: &[i16], band_exp: &[i1
     mask
 }
 
-/// Apply the conditional log-domain gain boost to three
-/// low-frequency bands at once.
+/// Apply the conditional boost to the voicing measures of the three lowest
+/// bands, which makes those bands less voiced.
 ///
 /// Three back-to-back calls to [`boost_gain_if_above_floor`],
 /// one per band, each with its own ceiling, level floor and boost rate:
@@ -573,9 +577,11 @@ fn band_voicing_decision(st: &mut [i16], step: i16, spec: &[i16], band_exp: &[i1
 /// Q16 subtraction `hi - lo - bias`. The same bias applies to all three
 /// bands.
 ///
-/// `gains` and `lo` are read at consecutive words. `level` and `level_exp`
-/// are read at every second word: they are sixteen-band vectors, of which
-/// bands 0, 2 and 4 are used.
+/// `gains` (the measures) and `lo` are read at consecutive words; the caller
+/// passes as `lo` the oldest row of the tracker's band-pair distances above
+/// the noise floor. `level` and `level_exp` are read at every second word:
+/// they are the sixteen band noise floors, of which bands 0, 2 and 4 are
+/// used.
 ///
 /// Reference routine: `0x1030dc80`.
 fn boost_three_band_gains(
@@ -609,9 +615,9 @@ fn boost_three_band_gains(
 /// Gates on two tests and, when both pass, multiplies the caller's Q15 gain by
 /// `2^(headroom · rate)`.
 ///
-/// 1. The block-floating level `(level, level_exp)` is brought to a fixed point
-///    five binades below its own exponent — `level << 16` shifted by
-///    `level_exp - 5`, then taken as its high word — and must exceed `floor`.
+/// 1. The block-floating level `(level, level_exp)` is aligned to exponent 5
+///    — `level << 16` shifted by `level_exp - 5`, then taken as its high word
+///    — and must exceed `floor`.
 /// 2. The headroom `hi - lo - bias`, formed in Q16 so the subtraction cannot
 ///    lose the low bits, must be positive. Its high word is clamped to `0x200`,
 ///    capping the boost this call may apply.
@@ -623,8 +629,8 @@ fn boost_three_band_gains(
 /// the gain, and the product is shifted back by 3 with saturation
 /// ([`shl_sat`]) before its high word is stored.
 ///
-/// Returns 0 when the gain was updated and 1 when either gate rejected — an
-/// "applied?" flag, not an error code.
+/// Returns 0 when the gain was updated and 1 when either gate rejected; the
+/// caller ignores it.
 ///
 /// Reference routine: `0x1030f630`.
 fn boost_gain_if_above_floor(
@@ -662,8 +668,8 @@ fn boost_gain_if_above_floor(
     0
 }
 
-/// Fold a 125-bin energy vector into 16 sub-bands, update the
-/// per-band level trackers, and re-run the speech decision.
+/// Fold a 125-bin energy vector into 16 sub-bands, update the upper eight
+/// bands' energy trackers, and update the high-band activity flag.
 ///
 /// Sub-band 0 is 5 bins wide and sub-bands 1..15 are 8 bins each. Each
 /// 64-bit total is shifted right by 2 (guard bits) and scaled by
@@ -687,7 +693,8 @@ fn boost_gain_if_above_floor(
 /// Decision: `st_b + 0x182` is a shift register of per-frame votes, a vote
 /// being cast when the high-band level exceeds both 0.03 (`0x7ae`) of the
 /// tracked total and the absolute level `2000 @ 2^-16`; `st_b + 0x180` is the
-/// resulting speech flag. With no vote in the last four frames the flag
+/// resulting high-band activity flag (`S_HIGH_BAND_ACTIVE`). With no vote in
+/// the last four frames the flag
 /// clears. Otherwise the tracked total is tested against three absolute
 /// thresholds in turn (`0x7a12 @ 2^-10`, `0x9c4 @ 2^-13`, `0xc35 @ 2^-10`):
 /// above the first the flag is set; above the second or third it is set only
@@ -835,16 +842,19 @@ fn subband_energy_update(
 ///    exponent, added to `bands[0x50]`, lands in `bands[0x51]`.
 /// 3. [`band_ratio_weights`] turns that ratio, together with the current and
 ///    previous rows of `bands`, into the mid-frame measures and energies, and
-///    [`band_floor`] finally raises two of the eight-band vectors in `out` to
-///    a noise floor.
+///    [`band_floor`] finally floors the two older rows of band match scores
+///    in `out` at 0.1.
 ///
 /// `bands` is the working block [`band_voicing_decision`] maintains: words
 /// `0..8` and `16..24` are the current and previous voicing measures and
 /// `8..16` receives the mid-frame ones; `40..48` and `56..64` are the current
 /// and previous band energies and `48..56` receives the mid-frame ones;
 /// words `0x50` and `0x52` hold the two block exponents. `out` is the
-/// spectral-envelope tracker window; its words `0x0c`, `0x14`, `0x1c` and
-/// `0x24` are the four eight-band slots [`band_floor`] works on.
+/// spectral-envelope tracker window: its words `0x0c`, `0x14` and `0x1c` are
+/// the three rows of band match scores, newest first, and `0x24..0x27` their
+/// exponents. Eight words are copied from `0x24`, of which [`band_floor`]
+/// reads those three. `high_band_active` is the tracker's high-band activity
+/// flag.
 ///
 /// Reference routine: `0x1030f470`.
 pub(crate) fn frame_band_voicing(
@@ -852,7 +862,7 @@ pub(crate) fn frame_band_voicing(
     mid: &mut [i16],
     spec: &[i16],
     out: &mut [i16],
-    mode: i16,
+    high_band_active: i16,
 ) {
     {
         let (v, w) = mid.split_at_mut(5);
@@ -907,7 +917,7 @@ pub(crate) fn frame_band_voicing(
     let mut alt = [0i16; 8];
     cur.copy_from_slice(&out[0x14..0x1c]);
     alt.copy_from_slice(&out[0x1c..0x24]);
-    band_floor(mid, &src, &mut cur, &mut alt, &levels, mode);
+    band_floor(mid, &src, &mut cur, &mut alt, &levels, high_band_active);
     out[0x14..0x1c].copy_from_slice(&cur);
     out[0x1c..0x24].copy_from_slice(&alt);
 }
@@ -924,7 +934,8 @@ pub(crate) fn frame_band_voicing(
 /// `w[1]` and `v[1]` become the averages of their ends.
 ///
 /// When `w[0]` is below 0.1 (`0xccc`) the average of `v` is corrected for an
-/// octave step between the ends: if `v[0]` is within 20 % of `v[2]/2` the
+/// octave step between the ends: if `v[0]` is within 20 % (of `v[0]`) of
+/// `v[2]/2` the
 /// mid value is `v[0]/2 + v[2]/4`, and otherwise, if `v[2]` is within 10 %
 /// (of `v[0]`) of `v[0]/2`, it is `v[0]/2 + v[2]`. Both triples are updated
 /// in place.
@@ -972,19 +983,21 @@ fn interp_mid(w: &mut [i16], v: &mut [i16]) {
     }
 }
 
-/// Raise eight band values to a noise floor derived from their
-/// block exponents.
+/// Floor band match scores at 0.1.
 ///
-/// The floor is `0.8 · 2^(-3-e)` in Q15 — the constant `0x66660000` is 0.8 in
-/// Q31 — where `e` is one of three exponents in `levels`, chosen by band index
-/// and mode:
+/// `src`, `cur` and `alt` are three rows of eight scores — the newest, the
+/// previous and the one before — and `levels[0..3]` their block exponents.
+/// The floor mantissa for exponent `e` is `0.8 · 2^(-3-e)` in Q15 (the
+/// constant `0x66660000` is 0.8 in Q31), which at exponent `e` is the value
+/// 0.1. Which rows are floored depends on the band and on the high-band
+/// activity flag:
 ///
-/// * `mode != 0` and band ≥ 5: `alt` is floored at `levels[2]`'s floor and
-///   `cur` at `levels[1]`'s, unconditionally.
-/// * otherwise: `cur` is floored at `levels[1]`'s floor, but only if `src` for
-///   that band exceeds `levels[0]`'s floor **and** `state[7]` (byte `0xe`) is
-///   below `0xccc`. The caller passes the pitch/voicing block as `state`, so
-///   that word is the previous frame's voicing ratio.
+/// * `high_band_active != 0` and band ≥ 5: `alt` and `cur` are both floored,
+///   unconditionally.
+/// * otherwise: `cur` is floored, but only if `src` for that band exceeds
+///   0.1 **and** `state[7]` (byte `0xe`) is below `0xccc`. The caller passes
+///   the pitch/voicing block as `state`, so that word is the previous
+///   frame's voicing ratio.
 ///
 /// The gate word is read once, before the loop.
 ///
@@ -995,12 +1008,12 @@ fn band_floor(
     cur: &mut [i16],
     alt: &mut [i16],
     levels: &[i16],
-    mode: i16,
+    high_band_active: i16,
 ) {
     const Q: i32 = 0x6666_0000u32 as i32;
     let gate = state[7] < 0xccc;
     for i in 0..8usize {
-        if mode != 0 && i >= 5 {
+        if high_band_active != 0 && i >= 5 {
             let v = (shl_sat(Q, (-3i16).wrapping_sub(levels[2])) >> 16) as i16;
             if alt[i] < v {
                 alt[i] = v;
@@ -1071,21 +1084,21 @@ fn band_ratio_weights(
         let dk = d[k] as i32;
         let (s1, e_s1) = combine(dk.wrapping_shl(16), exp_d, up16(f[k]), exp_f);
         let n1 = norm_bsr_or_zero(s1) as u16;
-        let num = s1.wrapping_shl(n1 as u32 & 0x1f);
+        let s1_norm = s1.wrapping_shl(n1 as u32 & 0x1f);
 
         let p = (a[k] as i32).wrapping_mul(dk).wrapping_mul(2);
         let q = (c[k] as i32).wrapping_mul(f[k] as i32).wrapping_mul(2);
         let (s2, e_s2) = combine(p, exp_d, q, exp_f);
         let n2 = norm_bsr_or_zero(s2) as u16;
 
-        out[k] = if high16(num) == 0 {
+        out[k] = if high16(s1_norm) == 0 {
             0x7fff
         } else {
             let mut e: i16 = 0;
             let r = div_norm(
                 s2.wrapping_shl(n2 as u32 & 0x1f),
                 e_s2.wrapping_sub(n2 as u32) as i16,
-                high16(num),
+                high16(s1_norm),
                 e_s1.wrapping_sub(n1 as u32) as i16,
                 &mut e,
             );

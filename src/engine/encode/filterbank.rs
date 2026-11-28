@@ -48,8 +48,8 @@ use crate::engine::vector::{normalise_to_exp, snap};
 ///
 /// Domain: `n == 40` and `window`/`x` of 80 words, which is the only size the
 /// codec uses; the function asserts it, because stage 2 is driven by index
-/// tables built for 40 bins ([`fb40_indices`]). The reference's loop is
-/// general for even `n <= 40`.
+/// tables built for 40 bins ([`fb40_indices`]). The reference's loop takes
+/// `n` as a parameter.
 ///
 /// Reference routine: `0x1031cb10`.
 pub(crate) fn subband_filterbank(

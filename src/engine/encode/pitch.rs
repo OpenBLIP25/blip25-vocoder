@@ -153,23 +153,24 @@ pub(crate) fn pitch_track_frame(
 
 /// Update the seven-word pitch-continuity tracker.
 ///
-/// `level` is the frame's pitch and `ref_level` the previous frame's; `a` and
-/// `c` are the current and previous voicing ratios (Q15, small is voiced).
+/// `pitch` is the frame's pitch and `prev_pitch` the previous frame's;
+/// `ratio` and `prev_ratio` are the current and previous voicing ratios (Q15,
+/// small is voiced).
 ///
 /// State layout: `[0]` mantissa and `[1]` exponent of the pitch trend (the
 /// frame-to-frame change), `[2]` the smoothed pitch, `[3]` a long-term pitch
 /// mean, `[4]` the published prediction of the next pitch, `[5]` a confidence
 /// that is `0x7fff` when the prediction was just re-based and decays by 0.9
 /// per frame after that, `[6]` the count of consecutive frames whose pitch
-/// moved by less than 15 % (`|level - ref_level| < 0.15·level`).
+/// moved by less than 15 % (`|pitch - prev_pitch| < 0.15·pitch`).
 ///
-/// * `[2]` moves by `0.3·level + 0.7·old`, but only on a strongly voiced
-///   frame (`a < 0x0ccd`, 0.1).
-/// * When both frames are voiced (`a` and `c` below `0x199a`, 0.2) and the
+/// * `[2]` moves by `0.3·pitch + 0.7·old`, but only on a strongly voiced
+///   frame (`ratio < 0x0ccd`, 0.1).
+/// * When both frames are voiced (both ratios below `0x199a`, 0.2) and the
 ///   pitch is stable by the 15 % test, the tracker re-bases: the trend becomes
-///   the normalised `level - ref_level`, the base becomes `level`, the
+///   the normalised `pitch - prev_pitch`, the base becomes `pitch`, the
 ///   confidence is set to `0x7fff`, and the long-term mean moves by
-///   `0.02·level + 0.98·old` with rounding. Otherwise the trend decays by 0.8,
+///   `0.02·pitch + 0.98·old` with rounding. Otherwise the trend decays by 0.8,
 ///   the confidence by 0.9, and the base stays the previous prediction.
 /// * The prediction is `0.9·base + 0.9·trend + 0.1·mean`, summed with
 ///   saturation and clamped to the pitch range `[0x666, 0x3e00]`.
@@ -182,20 +183,26 @@ pub(crate) fn pitch_track_frame(
 /// the mantissa as `m / 0x8e3a + (m >> 31)`, as the reference does.
 ///
 /// Reference routine: `0x1031c0c0`.
-fn pitch_continuity_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c: i16) {
+fn pitch_continuity_update(
+    st: &mut [i16],
+    pitch: i16,
+    ratio: i16,
+    prev_pitch: i16,
+    prev_ratio: i16,
+) {
     let mut smooth = st[2];
-    let mut leak = st[3];
-    let mut pub_level = st[4];
+    let mut mean = st[3];
+    let mut base = st[4];
 
-    if a < 0xccd {
-        smooth = ((((level as i32).wrapping_mul(0x4ccc))
+    if ratio < 0xccd {
+        smooth = ((((pitch as i32).wrapping_mul(0x4ccc))
             .wrapping_add((smooth as i32).wrapping_mul(0xb334)) as u32)
             >> 16) as i16;
     }
 
-    let d = (level as i32)
+    let d = (pitch as i32)
         .wrapping_shl(16)
-        .wrapping_sub((ref_level as i32).wrapping_shl(16));
+        .wrapping_sub((prev_pitch as i32).wrapping_shl(16));
     let mag = if d < 0 {
         if d as u32 == 0x8000_0000 {
             0x7fff_ffff
@@ -205,28 +212,28 @@ fn pitch_continuity_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c
     } else {
         d
     };
-    let thr = (level as i32).wrapping_mul(0x999a) >> 2;
-    let hang = if mag < thr { st[6].wrapping_add(1) } else { 0 };
+    let thr = (pitch as i32).wrapping_mul(0x999a) >> 2;
+    let run = if mag < thr { st[6].wrapping_add(1) } else { 0 };
 
     let mant;
     let exp;
-    let decayed;
-    if a < 0x199a && c < 0x199a && mag < thr {
+    let confidence;
+    if ratio < 0x199a && prev_ratio < 0x199a && mag < thr {
         let sh: i16 = if d == 0 { 0 } else { norm_scan(d) as i16 };
         mant = (((d as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
         exp = -sh;
-        decayed = 0x7fff;
-        leak = (((((level as i32).wrapping_mul(0xa3d8) >> 5)
-            .wrapping_add((leak as i32).wrapping_mul(0xfae2)))
+        confidence = 0x7fff;
+        mean = (((((pitch as i32).wrapping_mul(0xa3d8) >> 5)
+            .wrapping_add((mean as i32).wrapping_mul(0xfae2)))
         .wrapping_add(0x8000) as u32)
             >> 16) as i16;
-        pub_level = level;
+        base = pitch;
     } else {
         let u = (st[0] as i32).wrapping_mul(0xcccc);
         let sh: i16 = if u == 0 { 0 } else { norm_scan(u) as i16 };
         exp = st[1].wrapping_sub(sh);
         mant = (((u as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
-        decayed = (((st[5] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
+        confidence = (((st[5] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
     }
 
     let m = mant as i32;
@@ -240,8 +247,8 @@ fn pitch_continuity_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c
         m.wrapping_mul(0xe666).wrapping_shl(exp as u32 & 0x1f)
     };
 
-    let acc = ((pub_level as i32).wrapping_mul(0xe666)).saturating_add(scaled);
-    let acc = ((leak as i32).wrapping_mul(0xcccc) >> 3).saturating_add(acc);
+    let acc = ((base as i32).wrapping_mul(0xe666)).saturating_add(scaled);
+    let acc = ((mean as i32).wrapping_mul(0xcccc) >> 3).saturating_add(acc);
 
     let mut out = (acc >> 16) as i16;
     if out < 0x3e01 {
@@ -253,12 +260,12 @@ fn pitch_continuity_update(st: &mut [i16], level: i16, a: i16, ref_level: i16, c
     }
 
     st[4] = out;
-    st[5] = decayed;
+    st[5] = confidence;
     st[1] = exp;
     st[2] = smooth;
     st[0] = mant;
-    st[3] = leak;
-    st[6] = hang;
+    st[3] = mean;
+    st[6] = run;
 }
 
 /// Estimate the fundamental from the peaks of `corr` by weighted least
@@ -338,32 +345,32 @@ fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
     high16(shift32(up16(st[0]), st[1].wrapping_sub(6)))
 }
 
-/// Project a fundamental to harmonic `w0` and return the bin windows around
-/// it.
+/// Project a fundamental to one of its harmonics and return the bin windows
+/// around it.
 ///
 /// The fundamental is the mantissa `scale` at exponent `exp` (only the low
-/// 16 bits of `exp` are used). With `f` the fundamental in bins, the routine
-/// writes, in this order:
+/// 16 bits of `exp` are used). With `f` the fundamental in bins and `h` the
+/// harmonic number `harmonic`, the routine writes, in this order:
 ///
-/// * `out[1] = ⌊(w0 + 0.5)·f⌋`, the upper edge of the harmonic's band. If it
-///   is at or beyond `floor` the routine returns 1 at once, leaving the other
+/// * `out[1] = ⌊(h + 0.5)·f⌋`, the upper edge of the harmonic's band. If it
+///   is at or beyond `limit` the routine returns 1 at once, leaving the other
 ///   three words untouched;
-/// * `out[0] = ⌊(w0 - 0.5)·f⌋ + 1`, the band's lower edge;
-/// * `out[2] = ⌊(w0 - 0.25)·f⌋ + 1` and `out[3] = ⌊(w0 + 0.25)·f⌋`, the
+/// * `out[0] = ⌊(h - 0.5)·f⌋ + 1`, the band's lower edge;
+/// * `out[2] = ⌊(h - 0.25)·f⌋ + 1` and `out[3] = ⌊(h + 0.25)·f⌋`, the
 ///   central half of the band.
 ///
-/// The offsets are applied to the *normalised* harmonic number (`w0 + 0.5`
+/// The offsets are applied to the *normalised* harmonic number (`h + 0.5`
 /// brought to bit 30) as `0x40000000` and `0x20000000` shifted down by its
 /// normalisation exponent, and each edge is the product with `scale`
 /// requantised by `exp`.
 ///
 /// Returns 0 when the central window holds at least one bin
-/// (`out[2] <= out[3]`) and 1 when the harmonic is not usable: past `floor`,
+/// (`out[2] <= out[3]`) and 1 when the harmonic is not usable: past `limit`,
 /// or an empty central window.
 ///
 /// Reference routine: `0x1031b410`.
-fn band_edges(out: &mut [i16], scale: i16, exp: i32, w0: i16, floor: i16) -> u32 {
-    let v = (w0 as i32).wrapping_mul(0x10000).wrapping_add(0x8000);
+fn band_edges(out: &mut [i16], scale: i16, exp: i32, harmonic: i16, limit: i16) -> u32 {
+    let v = (harmonic as i32).wrapping_mul(0x10000).wrapping_add(0x8000);
     let e = norm_scan_or_zero(v) as u16 as u32;
     let mut norm = ((v as u32) << (e & 0x1f)) as i32;
     let q = 0xfu32.wrapping_sub(e) & 0xffff;
@@ -375,7 +382,7 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, w0: i16, floor: i16) -> u32
         sh,
     ));
     out[1] = centre;
-    if centre >= floor {
+    if centre >= limit {
         return 1;
     }
 
@@ -504,10 +511,11 @@ fn update_ratio_accum(x: i16, st: &mut [i16]) {
 ///   [`pitch_gate_score`]).
 /// - `prev_d` is the previous frame's pitch, `prev_b` the tracker's smoothed
 ///   pitch, `prev_a` its predicted pitch and `prev_c` whichever of the
-///   smoothed and previous pitch the caller selected. `voiced_run` is the
-///   tracker's stable-run count, `level` its prediction confidence, `conf`
-///   the previous frame's voicing ratio, and a zero `enable` disables the
-///   `conf` test.
+///   smoothed and previous pitch the caller selected. `stable_run` is the
+///   tracker's stable-run count, `confidence` its prediction confidence and
+///   `prev_ratio` the previous frame's voicing ratio; a zero `enable` (the
+///   caller passes the previous voicing bitmap) disables the `prev_ratio`
+///   test.
 /// - `*ratio` receives the voicing ratio (Q15, small is voiced) at whichever
 ///   spacing was chosen.
 ///
@@ -526,18 +534,19 @@ fn update_ratio_accum(x: i16, st: &mut [i16]) {
 ///      exponent is at most `E_cand`'s plus one. If it passes, the candidate
 ///      is halved when it disagrees with the smoothed pitch
 ///      (`pitch < 0.85·prev_b` or `prev_b < 0.87·pitch`; `0xd99a`, `0xde9c`)
-///      — unless `voiced_run > 2` and the previous pitch lies within
+///      — unless `stable_run > 2` and the previous pitch lies within
 ///      `[0.909, 1.11]` of the candidate (`0xe8ba`, `0xe666`), which sends
 ///      the decision on to the main test.
 ///    * **Main test**, `k = 0xe8ba` (0.909). If it passes, one of three
-///      follow-ups applies. When `enable` is set and `conf` is below either
-///      the new ratio or `0x199a`: halve if `pitch / 2` is closer to `prev_c`
-///      than `pitch` is. Otherwise, with `level` below `0x0ccd`: halve if the
-///      test also passes at `k = 0xb6dc` (0.714). Otherwise: halve if
-///      `E_half > (1.4 - 0.3·level)·E_cand` (the `0x599a0000 - level·0x2666`
-///      term) and `pitch / 2` is closer to `prev_a`.
+///      follow-ups applies. When `enable` is set and `prev_ratio` is below
+///      either the new ratio or `0x199a`: halve if `pitch / 2` is closer to
+///      `prev_c` than `pitch` is. Otherwise, with `confidence` below
+///      `0x0ccd`: halve if the test also passes at `k = 0xb6dc` (0.714).
+///      Otherwise: halve if `E_half > (1.4 - 0.3·confidence)·E_cand` (the
+///      `0x599a0000 - confidence·0x2666` term) and `pitch / 2` is closer to
+///      `prev_a`.
 ///    * **Final test**, reached whenever nothing above halved: halve if
-///      `voiced_run >= 3`, `E_half >= E_cand`, and `pitch / 2` is closer to
+///      `stable_run >= 3`, `E_half >= E_cand`, and `pitch / 2` is closer to
 ///      `prev_c`.
 /// 4. On halving, the ratio is re-evaluated at the half spacing and
 ///    `(pitch + 1) >> 1` is returned; otherwise `pitch` is returned
@@ -550,12 +559,12 @@ fn pitch_halve_decision(
     tail: &[i16],
     spec: &[i32],
     prev_a: i16,
-    level: i16,
-    voiced_run: i16,
+    confidence: i16,
+    stable_run: i16,
     prev_b: i16,
     prev_c: i16,
     prev_d: i16,
-    conf: i16,
+    prev_ratio: i16,
     enable: i16,
 ) -> u16 {
     let sv = pitch as i16;
@@ -600,7 +609,7 @@ fn pitch_halve_decision(
             && shl_sat((m2 as i32).wrapping_mul(0x8a60), exp_gap as i16) > half
         {
             let mut fall_through = true;
-            if voiced_run > 2 {
+            if stable_run > 2 {
                 let c1 =
                     high16(((sv as i32) << 16).wrapping_sub((prev_d as i32).wrapping_mul(0xe666)));
                 if c1 >= 0 {
@@ -634,30 +643,31 @@ fn pitch_halve_decision(
         // Main test at 0.909. Every branch that does not accept falls through
         // to the final test below — none of them returns "keep" directly.
         if shl_sat((m2 as i32).wrapping_mul(0xe8ba), exp_gap as i16) > half {
-            if (conf < score || conf < 0x199a) && enable != 0 {
+            if (prev_ratio < score || prev_ratio < 0x199a) && enable != 0 {
                 if closer_halved(sv, prev_c) {
                     break 'decide true;
                 }
-            } else if level < 0xccd {
-                // Low `level`: a fixed factor of 0.714.
+            } else if confidence < 0xccd {
+                // Low `confidence`: a fixed factor of 0.714.
                 if shl_sat((m2 as i32).wrapping_mul(0xb6dc), exp_gap as i16) > half {
                     break 'decide true;
                 }
             } else {
-                // Otherwise the factor falls as `level` rises.
+                // Otherwise the factor falls as `confidence` rises.
                 let t = shl_sat((m2 as i32) << 16, exp_gap as i16);
-                let thr = high16(0x599a_0000i32.wrapping_sub((level as i32).wrapping_mul(0x2666)))
-                    as i32
-                    * (m1 as i32)
-                    * 2;
+                let thr =
+                    high16(0x599a_0000i32.wrapping_sub((confidence as i32).wrapping_mul(0x2666)))
+                        as i32
+                        * (m1 as i32)
+                        * 2;
                 if t > thr && closer_halved(sv, prev_a) {
                     break 'decide true;
                 }
             }
         }
 
-        // Final test at 1.0, only for a run of voiced frames.
-        if voiced_run < 3 {
+        // Final test at 1.0, only for a run of stable-pitch frames.
+        if stable_run < 3 {
             break 'decide false;
         }
         if shl_sat((m2 as i32) << 16, exp_gap as i16) < half {
@@ -754,13 +764,14 @@ fn pitch_gate_score(spec: &[i32], pitch: i16, sh: i16) -> i32 {
 
 /// Sum a 32-bit spectrum over successive harmonic bands.
 ///
-/// The band width is `(den << 9) · 2^sh`; the first band centre is placed at
-/// `1.0 - width/4` plus `q = num/den` whole widths, and `*start_out` records
-/// that Q16 position. Bands then advance by half a width at a time, each
-/// summing the bins between its two integer edges, until the position passes
-/// bin `0x80`; whatever remains up to bin `0x80` is added in one final block.
-/// The 64-bit total is normalised and returned as a mantissa with
-/// `*exp_out = -shift`.
+/// The harmonic spacing is `width = (den << 9) · 2^sh` in Q16 bins. The walk
+/// starts at `1.0 - width/4` plus `q = num/den` whole widths, and
+/// `*start_out` records that Q16 position. From there it sums the bins of
+/// one half-width, skips the next half-width, and repeats: each band is the
+/// central half of a harmonic's band, moved up one bin. Once a band's upper
+/// edge passes bin `0x80` the loop stops, and the bins from that band's
+/// lower edge up to bin `0x80` are added in one final block. The 64-bit
+/// total is normalised and returned as a mantissa with `*exp_out = -shift`.
 ///
 /// Domain: the walk must start at a non-negative bin, so `den`, `sh` and `num`
 /// have to keep the Q16 position positive; the reference indexes unguarded.
@@ -911,7 +922,8 @@ pub(crate) fn pick_pitch_by_band_ratio(
 /// The tail doubles the chosen value with saturation and returns it
 /// sign-extended.
 ///
-/// Domain: `idx` and `alt` in `0..5`; `err` must be readable at `idx + 1`.
+/// Domain: `idx` and `alt` in `0..5`, and `err` must be readable at
+/// `idx + 1` when `idx >= 1`. The packer passes `idx` 1 or 2.
 ///
 /// Reference routine: `0x10310540`.
 pub(crate) fn pitch_select(cand: &[i16], err: &[i16], target: i16, idx: i16, alt: i16) -> i32 {

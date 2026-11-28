@@ -110,7 +110,7 @@ pub(crate) fn subband_analysis_step(
 /// its last `n` words are filled from `src`, which is read `n` words at a time
 /// with a stride of 11 words per row.
 ///
-/// `n` must lie in `0 ..= 0x31`.
+/// `n` must lie in `0 ..= 11`, the width of a `src` row.
 ///
 /// Reference routine: `0x1030e530`.
 fn shift_band_history(buf: &mut [i16], src: &[i16], n: i16) {
@@ -179,9 +179,9 @@ fn subband_analysis_frame(
     interp_coef: &[i16],
 ) -> u16 {
     const PHASE: usize = 0x6dc / 2;
-    const PEAK: usize = 0x620 / 2;
-    const HIST_EXP: usize = 0x62c / 2;
-    const COUNT: usize = 0x630 / 2;
+    const SEG_EXP: usize = 0x620 / 2; // segment exponent 0
+    const HIST_EXP: usize = 0x62c / 2; // segment exponent 6
+    const EDGE1: usize = 0x630 / 2; // segment edge 1
     const HIST: usize = 0x63c / 2;
 
     state[PHASE] = state[PHASE].wrapping_add(advance);
@@ -199,18 +199,18 @@ fn subband_analysis_frame(
     // Move the segment edges down one slot, `hops` earlier, floored at zero;
     // the top edge is where this call's samples will start.
     for i in 0..6usize {
-        let v = (state[COUNT + i] as i32) - (hops_i16 as i32);
-        state[COUNT - 1 + i] = if v > 0 { v as i16 } else { 0 };
+        let v = (state[EDGE1 + i] as i32) - (hops_i16 as i32);
+        state[EDGE1 - 1 + i] = if v > 0 { v as i16 } else { 0 };
     }
     state[0x63a / 2] = (0x3au32.wrapping_sub(hops)) as u16 as i16;
 
     // Move the segment exponents down with them; an empty segment gets
     // -0x8000.
     for i in 0..6usize {
-        let hi = state[PEAK + i + 8] as i32; // edge i + 1
-        let lo = state[PEAK + i + 7] as i32; // edge i
-        state[PEAK + i] = if hi - lo > 0 {
-            state[PEAK + i + 1]
+        let hi = state[SEG_EXP + i + 8] as i32; // edge i + 1
+        let lo = state[SEG_EXP + i + 7] as i32; // edge i
+        state[SEG_EXP + i] = if hi - lo > 0 {
+            state[SEG_EXP + i + 1]
         } else {
             -0x8000i32 as i16
         };
@@ -516,8 +516,8 @@ static DFT32_SIN: [[i16; 16]; 15] = dft32_rows(true);
 /// with it.
 ///
 /// `hist` is the 16 × 49 sub-band history and `fresh` the 16 × 11 grid of new
-/// amplitudes; both advance one row per segment, so the sixteen rows are
-/// taken as eight bands of two rows each. Each row is turned into a 32-bin
+/// amplitudes, one row per sub-band in each; the sixteen rows are taken as
+/// eight bands of two rows each. Each row is turned into a 32-bin
 /// power spectrum over time by [`subband_power_spectrum`] and accumulated two
 /// ways: the two rows of a band together into `spec`, and all sixteen,
 /// weighted, into `total`. `exps` and `edges` are the seven segment exponents
@@ -535,7 +535,7 @@ static DFT32_SIN: [[i16; 16]; 15] = dft32_rows(true);
 ///   row with the row's index within the band. Band 0 alone also has its
 ///   *per-band* spectrum scaled by the same gain and its exponent raised by
 ///   the gain's, so the gain reaches `spec` as well as `total`.
-/// * **Bands 1..7** use [`voicing_threshold`] indexed by the running row
+/// * **Bands 1..7** use [`subband_row_weight`] indexed by the running row
 ///   number `2 ..= 15`, applied only to the copy that enters `total`.
 ///
 /// **`spec` is used at two widths.** While a band is being built it holds 32
@@ -627,7 +627,7 @@ fn subband_spectrum_frame(
                 } else {
                     let mut s = 0i16;
                     bexp =
-                        voicing_threshold(&mut s, state, level, lexp32, seg as i16, flag32) as u16;
+                        subband_row_weight(&mut s, state, level, lexp32, seg as i16, flag32) as u16;
                     scale = s;
                 }
                 for (w, &m) in weighted.iter_mut().zip(&mag) {
@@ -800,25 +800,27 @@ fn windowed_power_spectrum(
 /// A threshold that falls with the row number is formed as the lower of two
 /// ramps: with `k = band << 11`, `0x10000000 - k·0x2222` shifted by `5 - exp`
 /// and biased by `base << 16`, and `-0x30000000 - k·0x4444` shifted the same
-/// way. The row's tracked level — mantissa `st[0x29 + band]`, exponent
-/// `st[0x39 + band]` — is aligned to `exp`; for `band > 8` with a non-zero
-/// `use_hist` it is raised to the base-2 log of the energy at
-/// `st[0xa0 + band]` / `st[0xb0 + band]` when that is larger.
+/// way. The row's tracked noise floor — mantissa `st[0x29 + band]`, exponent
+/// `st[0x39 + band]`, a base-2 logarithm — is aligned to `exp`; for
+/// `band > 8` with a non-zero `high_band_active` it is raised to the base-2
+/// log of the tracked band energy at `st[0xa0 + band]` / `st[0xb0 + band]`
+/// when that is larger.
 ///
-/// The margin is the threshold minus that level. A negative margin gives
+/// The margin is the threshold minus that floor. A negative margin gives
 /// `2^margin` via [`pow2_frac`], renormalised; a non-negative one gives
-/// `0x4000` at exponent 1, i.e. 1.0.
+/// `0x4000` at exponent 1, i.e. 1.0. So a row whose noise floor is above the
+/// threshold is weighted down.
 ///
-/// Only the low 16 bits of `use_hist` are tested.
+/// Only the low 16 bits of `high_band_active` are tested.
 ///
 /// Reference routine: `0x1030ed30`.
-fn voicing_threshold(
+fn subband_row_weight(
     out_mant: &mut i16,
     st: &[i16],
     base: i16,
     exp: i32,
     band: i16,
-    use_hist: i32,
+    high_band_active: i32,
 ) -> i16 {
     let k = band.wrapping_shl(11);
     let s = (5i32 - exp) as i16;
@@ -836,7 +838,7 @@ fn voicing_threshold(
     let mut floor = (st[0x29 + idx] as i32) << 16;
     floor = shift32(floor, st[0x39 + idx].wrapping_sub(exp as i16));
 
-    if (use_hist as i16) != 0 && band > 8 {
+    if (high_band_active as i16) != 0 && band > 8 {
         let l = log2_q(st[0xa0 + idx], st[0xb0 + idx]);
         let ln = norm_scan_or_zero(l) as u16 as u32;
         let v = high16(shl_sat(
@@ -864,14 +866,17 @@ fn voicing_threshold(
     1
 }
 
-/// The gain applied to band 0 of the sub-band spectrum, from two log-domain
-/// tracker words.
+/// The gain applied to band 0 of the sub-band spectrum, from the tracker's
+/// history of how far the lowest bands stand above their noise floors.
 ///
-/// `state` is the tracker block. The log term is the mean of `state[0x9a]`
-/// and `state[0x9b]` (each halved before adding, so the sum cannot overflow);
-/// for `half > 0` it becomes `2·(state[0x89] + state[0x91])` minus that mean
-/// instead. `0x12000000` is then subtracted. A non-negative remainder means
-/// the gain is at its ceiling, and `0x4000` at exponent 1 (1.0) is returned.
+/// `state` is the tracker block. `state[0x9a]` and `state[0x9b]` are band
+/// 0's distance above its floor one and two tracker steps back, and
+/// `state[0x89]` and `state[0x91]` the same for the lowest band pair. The log
+/// term is the mean of `state[0x9a]` and `state[0x9b]` (each halved before
+/// adding, so the sum cannot overflow); for `half > 0` it becomes
+/// `2·(state[0x89] + state[0x91])` minus that mean instead. `0x12000000` is
+/// then subtracted. A non-negative remainder means the gain is at its
+/// ceiling, and `0x4000` at exponent 1 (1.0) is returned.
 /// Otherwise the remainder is multiplied by about 0.667 (high word by
 /// `0xaac0`, low word by `0x5560 >> 15`), shifted down by 9 and
 /// exponentiated with [`pow2_frac`]; the result is renormalised and raised to
@@ -910,23 +915,25 @@ fn log_energy_to_gain(out: &mut i16, state: &[i16], half: i16) -> i16 {
 /// The speech-activity gate for the sub-band spectrum weights.
 ///
 /// `state` is the tracker block. Two quantities are measured: the largest of
-/// the sixteen band levels (mantissas `state[0x29..0x39]`, exponents
+/// the sixteen band noise floors (mantissas `state[0x29..0x39]`, exponents
 /// `state[0x39..0x49]`; on a tie the earlier band is kept), and the total of
-/// the eight band energies at `state[0xa8..0xb0]` / `state[0xb8..0xc0]`,
-/// summed with [`add_norm`].
+/// the eight tracked upper-band energies at `state[0xa8..0xb0]` /
+/// `state[0xb8..0xc0]`, summed with [`add_norm`].
 ///
 /// The frame passes if the total exceeds `0x7a12·2^-10`, or if it exceeds
-/// `0xc35·2^-10` and also 0.55 times the threshold held at
+/// `0xc35·2^-10` and also 0.55 times the wideband energy tracker at
 /// `state[0x9e]`/`state[0x9f]`; either of these also sets `*flag` to 1.
 /// Failing both, the frame is rejected only when all three of these hold:
-/// `state[0x28] <= -0x1e00`, the largest band level is not above
-/// `-0x5000·2^5`, and `state[0x24] - state[0x28] >= 0xf00`.
+/// the background level `state[0x28]` is at most `-0x1e00`, the largest
+/// noise floor is not above `-0x5000·2^5`, and the long-term level
+/// `state[0x24]` is at least `0xf00` above the background level.
 ///
-/// `*flag` is always loaded from `state[0xc0]` first, so it keeps that value
-/// unless an energy test sets it. On acceptance the mean of the first eight
-/// band levels, aligned to exponent 5 and floored at `-0x7000`, is written to
-/// `*level` with `*exp = 5`, and 1 is returned. A rejected frame returns 0
-/// and leaves `*level` and `*exp` untouched.
+/// `*flag` is always loaded from the high-band activity flag `state[0xc0]`
+/// first, so it keeps that value unless an energy test sets it. On
+/// acceptance the mean of the first eight noise floors, aligned to exponent
+/// 5 and floored at `-0x7000`, is written to `*level` with `*exp = 5`, and 1
+/// is returned. A rejected frame returns 0 and leaves `*level` and `*exp`
+/// untouched.
 ///
 /// Reference routine: `0x1030dd30`.
 fn speech_activity_gate(state: &[i16], level: &mut i16, exp: &mut i16, flag: &mut i16) -> i32 {
