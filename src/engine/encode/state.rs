@@ -177,14 +177,143 @@ pub(crate) mod trk {
     /// Byte `+0x06` — the hold budget: how many further half-frames may repeat
     /// the latched class.
     pub const HOLD: usize = 3;
-    /// Byte `+0x08` — the last class emitted, and the hysteresis input the
-    /// three detectors read as `st[4]`.
+    /// Byte `+0x08` — the last class emitted, and the hysteresis input of
+    /// the three detectors.
     pub const LAST: usize = 4;
     /// Byte `+0x0a` — per-half-frame class, indexed by the half; `0xff` is
     /// "no tone".
     pub const CLASS: usize = 5;
     /// Byte `+0x0e` — per-half-frame amplitude pair, indexed by the half. The
-    /// two words after the second pair (bytes `+0x16`, `+0x18`) are the
-    /// detectors' two smoothed levels.
+    /// two words after the second pair are the detectors' two smoothed
+    /// levels, [`TONE_LEVEL`] and [`REST_LEVEL`].
     pub const AMPS: usize = 7;
+    /// Byte `+0x00` — whether the frame tail's tone entry was forced by the
+    /// caller: 1 after a forced frame, 0 after any other.
+    pub const FORCED: usize = 0;
+    /// Byte `+0x16` — the detectors' smoothed log level of the tone itself:
+    /// the spectral peak for a single tone, the band for a fixed-band tone.
+    pub const TONE_LEVEL: usize = 0xb;
+    /// Byte `+0x18` — the smoothed log level of the rest of the frame, the
+    /// energy outside that peak or band.
+    pub const REST_LEVEL: usize = 0xc;
+}
+
+/// `+0x000` — the input high-pass's memory: six `i32`.
+pub(crate) const S_DC_BLOCKER: usize = 0;
+
+/// `+0x632` — the pitch-continuity tracker's long-term mean and its
+/// prediction (words 3 and 4 of the tracker at `+0x62c`, straight after
+/// [`S_PITCH_TARGET`]).
+pub(crate) const S_PITCH_MEAN: usize = 0x632 / 2;
+
+/// `+0x6ee` — block exponents of [`S_BAND_MAGS`], one per slot.
+pub(crate) const S_BAND_MAGS_EXP: usize = 0x6ee / 2;
+
+/// `+0x70a` — the envelope tracker's three exponent words (tracker words
+/// 9..12).
+pub(crate) const S_ENVELOPE_EXP: usize = 0x70a / 2;
+
+/// Words the reset path of `enc_init` zeroes, from the state base: everything
+/// below `+0x16e0`.
+pub(crate) const S_RESET_WORDS: usize = 0x16e0 / 2;
+
+/// Word offsets inside the level and noise tracker block ([`S_TRACKERS`],
+/// `state + 0x938`).
+pub(crate) mod lvl {
+    /// Byte `+0x40` — the background-floor latch, an `i32`: the running
+    /// minimum of the band-level total of a background-level frame.
+    pub const FLOOR_LATCH: usize = 0x40 / 2;
+    /// Byte `+0x48` — the long-term level, in 1/256 dB.
+    pub const LONG_TERM: usize = 0x48 / 2;
+    /// Byte `+0x4a` — the frame's log energy.
+    pub const FRAME_LEVEL: usize = 0x4a / 2;
+    /// Byte `+0x4c` — the classification gate. Nothing writes it after
+    /// reset.
+    pub const GATE: usize = 0x4c / 2;
+    /// Byte `+0x4e` — the floor hold length, in half-frames. Nothing writes
+    /// it after reset.
+    pub const FLOOR_HOLD: usize = 0x4e / 2;
+    /// Byte `+0x50` — the background level.
+    pub const BACKGROUND: usize = 0x50 / 2;
+    /// Byte `+0x52` — the sixteen band noise floors: mantissas of base-2
+    /// logarithms of band energy.
+    pub const NOISE_FLOOR: usize = 0x52 / 2;
+    /// Byte `+0x72` — the noise floors' sixteen exponents.
+    pub const NOISE_FLOOR_EXP: usize = 0x72 / 2;
+    /// Byte `+0x92` — the sixteen bands' running minima.
+    pub const NOISE_MIN: usize = 0x92 / 2;
+    /// Byte `+0xb2` — the running minima's sixteen exponents.
+    pub const NOISE_MIN_EXP: usize = 0xb2 / 2;
+    /// Byte `+0xd2` — the sixteen hold countdowns of the running minima.
+    pub const NOISE_HOLD: usize = 0xd2 / 2;
+    /// Byte `+0xf6` — the classified level: six words, newest first.
+    pub const CLASS_LEVEL: usize = 0xf6 / 2;
+    /// Byte `+0x102` — how far each of the eight band pairs stands above its
+    /// noise floor: three rows of eight, newest first.
+    pub const PAIR_DIST: usize = 0x102 / 2;
+    /// Byte `+0x132` — band 0's own distance above its floor: three words,
+    /// newest first.
+    pub const BAND0_DIST: usize = 0x132 / 2;
+    /// Byte `+0x13a` — the mean-level word.
+    pub const MEAN_LEVEL: usize = 0x13a / 2;
+    /// Byte `+0x13c` — the wideband energy tracker's mantissa.
+    pub const WIDEBAND: usize = 0x13c / 2;
+    /// Byte `+0x13e` — the wideband energy tracker's exponent.
+    pub const WIDEBAND_EXP: usize = 0x13e / 2;
+    /// Byte `+0x140` — the sixteen tracked band energies. Only the upper
+    /// eight are ever updated.
+    pub const BAND_ENERGY: usize = 0x140 / 2;
+    /// Byte `+0x160` — the band energies' sixteen exponents.
+    pub const BAND_ENERGY_EXP: usize = 0x160 / 2;
+    /// Byte `+0x180` — the high-band activity flag
+    /// ([`S_HIGH_BAND_ACTIVE`](super::S_HIGH_BAND_ACTIVE)).
+    pub const HIGH_BAND_ACTIVE: usize = 0x180 / 2;
+    /// Byte `+0x182` — the vote register behind the high-band activity flag.
+    pub const HIGH_BAND_VOTES: usize = 0x182 / 2;
+}
+
+/// Word offsets inside the sub-band analysis block ([`S_SUBBAND`],
+/// `state + 0xb50`).
+pub(crate) mod sb {
+    /// Byte `+0x000` — the sub-band history: [`ROWS`] rows of [`ROW_WORDS`]
+    /// amplitudes, one row per sub-band, newest last.
+    pub const HIST: usize = 0;
+    /// Sub-bands, and so rows in the history.
+    pub const ROWS: usize = 16;
+    /// Words in one history row.
+    pub const ROW_WORDS: usize = 49;
+    /// Byte `+0x620` — the block exponents of the [`SEGMENTS`] segments the
+    /// history was written in, oldest first.
+    pub const SEG_EXP: usize = 0x620 / 2;
+    /// Byte `+0x62c` — the newest segment's exponent, which is also the
+    /// exponent the interpolation history at [`INTERP_HIST`] is held at.
+    pub const HIST_EXP: usize = 0x62c / 2;
+    /// Byte `+0x62e` — the segments' start offsets inside the 58-sample
+    /// window the sub-band spectrum is taken over.
+    pub const SEG_EDGE: usize = 0x62e / 2;
+    /// Segments the history is described by.
+    pub const SEGMENTS: usize = 7;
+    /// Byte `+0x63c` — the interpolation filter's history: five sixteen-word
+    /// transform rows.
+    pub const INTERP_HIST: usize = 0x63c / 2;
+    /// Byte `+0x6dc` — the sample-phase accumulator: new samples not yet
+    /// made into an eight-sample hop.
+    pub const PHASE: usize = 0x6dc / 2;
+}
+
+/// Word offsets inside the bit-allocation descriptor ([`S_ALLOC`]).
+pub(crate) mod alloc {
+    /// Words in the descriptor.
+    pub const WORDS: usize = 13;
+    /// Word 0 — the codec: 0 is IMBE, anything else AMBE.
+    pub const MODE: usize = 0;
+    /// Word 1 — the slot base: the half-frame slot the packer codes as
+    /// half-frame 0. Both allocation routines set it to 1.
+    pub const SLOT_BASE: usize = 1;
+    /// Word 2 — the total payload bits.
+    pub const TOTAL_BITS: usize = 2;
+    /// Word 4 — the width of the voicing field.
+    pub const VOICING_BITS: usize = 4;
+    /// Word 5 — the width of the pitch field.
+    pub const PITCH_BITS: usize = 5;
 }

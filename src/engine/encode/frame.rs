@@ -4,9 +4,10 @@
 use crate::engine::encode::pack::{pack_frame, FrameCtx, PackTables};
 use crate::engine::encode::slot::SlotCtx;
 use crate::engine::encode::state::{
-    ENC_STATE_WORDS, S_ACTIVE_MASK, S_ALLOC, S_BANDS, S_BAND_MAGS, S_BAND_MATCH, S_BAND_MATCH_EXP,
-    S_ENVELOPE, S_PITCH_CAND, S_PITCH_ERR, S_PITCH_TARGET, S_PREV_PARAMS, S_SPEC, S_SPEC_EXP,
-    S_TONE_SEQ, S_TONE_SEQ_WORDS, S_TONE_TRK, S_TONE_TRK_WORDS, S_TRACKERS, S_TRACKERS_WORDS,
+    alloc, lvl, trk, ENC_STATE_WORDS, S_ACTIVE_MASK, S_ALLOC, S_BANDS, S_BAND_MAGS, S_BAND_MATCH,
+    S_BAND_MATCH_EXP, S_ENVELOPE, S_PITCH_CAND, S_PITCH_ERR, S_PITCH_TARGET, S_PREV_PARAMS, S_SPEC,
+    S_SPEC_EXP, S_TONE_SEQ, S_TONE_SEQ_WORDS, S_TONE_TRK, S_TONE_TRK_WORDS, S_TRACKERS,
+    S_TRACKERS_WORDS,
 };
 use crate::engine::fixed::{high16, read_i32, shift32, up16, write_i32};
 use crate::engine::math::log2_at_q;
@@ -18,7 +19,7 @@ pub(crate) mod disposition {
     /// The frame is a tone frame: forced by the caller, or taken from one of
     /// the tone tracker's two half-frame slots.
     pub const TONE: u16 = 0x8000;
-    /// The background-floor latch at tracker `+0x40` was reset this frame.
+    /// The background-floor latch (`lvl::FLOOR_LATCH`) was reset this frame.
     pub const FLOOR_RESET: u16 = 0x0400;
     /// A speech or tone frame, or a background-level frame whose floor moved.
     pub const ACTIVE: u16 = 0x0002;
@@ -33,15 +34,16 @@ pub(crate) mod disposition {
 ///
 /// 1. **A gate and a latch reset.** Bit `0x800` of `flags`, the caller's
 ///    request for a background-level frame, is cleared when the allocation
-///    descriptor's mode word at `S+0x138a` is zero: an IMBE frame is always
-///    class 1 or class 3.
+///    descriptor's mode word (`alloc::MODE` of [`S_ALLOC`]) is zero: an IMBE
+///    frame is always class 1 or class 3.
 ///
-///    Then [`reset_floor_latch`] reloads the 32-bit word at tracker `+0x40`
-///    with 1024000 if either bit of the pair at bit `cfg[1] + 2` is set in
-///    the tracker's classification history at `+0x44`. `cfg[1]` is always 1,
-///    so these are bits 3 and 4, the activity bits of the two slots the
-///    packer codes. Whether it fired is the `0x400` bit of the returned
-///    disposition and the gate on step 2's second arm.
+///    Then [`reset_floor_latch`] reloads the 32-bit background-floor latch
+///    (`lvl::FLOOR_LATCH`) with 1024000 if either bit of the pair at bit
+///    `slot base + 2` is set in the tracker's classification history,
+///    [`S_ACTIVE_MASK`]. The slot base (`alloc::SLOT_BASE`) is always 1, so
+///    these are bits 3 and 4, the activity bits of the two slots the packer
+///    codes. Whether it fired is the `0x400` bit of the returned disposition
+///    and the gate on step 2's second arm.
 ///
 ///    That word is where [`band_level_floor`] latches the running minimum of
 ///    its band-level total, and 1024000 is above any total it can produce,
@@ -78,14 +80,15 @@ pub(crate) mod disposition {
 ///    slots and their voicing ratios, the pitch tracker's smoothed pitch, the
 ///    three-row spectrum matrix and its exponents, the spectral-envelope
 ///    tracker with its band match scores and their exponents, and the
-///    classification history at `S+0x97c`; plus the log-magnitude bias from
-///    step 2.
+///    classification history at [`S_ACTIVE_MASK`]; plus the log-magnitude
+///    bias from step 2.
 ///
 /// `flags & 0x80` cannot change the result. It only lifts the upper clamp
 /// `0x6bca` on the fundamental the AMBE pitch quantiser reconstructs, and
 /// that quantiser's highest cell reconstructs below the clamp.
 ///
-/// `S+0xac2`, word 3 of the retained parameter block, is copied from a word
+/// Word 3 of the retained parameter block ([`S_PREV_PARAMS`], so byte
+/// `+0xac2` of the state) is copied from a word
 /// of `blk0` that no speech path fills, so in the reference it is stack
 /// residue for a speech frame.
 ///
@@ -119,7 +122,7 @@ pub(crate) fn frame_tail(
     tbl: &PackTables<'_>,
 ) -> u16 {
     // 1a. IMBE has no background-noise frame.
-    let flags = if st[S_ALLOC] == 0 {
+    let flags = if st[S_ALLOC + alloc::MODE] == 0 {
         flags & 0xffff_f7ff
     } else {
         flags
@@ -128,14 +131,14 @@ pub(crate) fn frame_tail(
     // 1b. the floor-latch reset. Whether it fires is both a bit of the
     // disposition and the gate below, so the condition is formed here as well
     // as inside the call.
-    let sel = get_word1(&st[S_ALLOC..]);
+    let sel = slot_base(&st[S_ALLOC..]);
     let trk_flags = st[S_ACTIVE_MASK];
     let hit =
         3i32.wrapping_shl(((sel as u16 as u32).wrapping_add(2)) & 0x1f) & (trk_flags as i32) != 0;
     {
-        let mut latch = read_i32(st, S_TRACKERS + 0x40 / 2);
+        let mut latch = read_i32(st, S_TRACKERS + lvl::FLOOR_LATCH);
         reset_floor_latch(trk_flags, sel as i8, &mut latch);
-        write_i32(st, S_TRACKERS + 0x40 / 2, latch);
+        write_i32(st, S_TRACKERS + lvl::FLOOR_LATCH, latch);
     }
     let mut code: u16 = if hit { disposition::FLOOR_RESET } else { 0 };
 
@@ -184,11 +187,11 @@ pub(crate) fn frame_tail(
     }
 
     // 4. the packer. It writes only the retained parameter block (`pblk`,
-    // `S+0xabc`) and the allocation descriptor (`cfg`, `S+0x138a`), which
-    // together are a strict suffix of the state; every view the context
-    // hands out lies below them. Two `split_at_mut`s therefore give the same
-    // aliasing the reference's raw pointers have, provided the packer never
-    // reaches past `S+0x138a` through `pblk`.
+    // `S_PREV_PARAMS`) and the allocation descriptor (`cfg`, `S_ALLOC`),
+    // which together are a strict suffix of the state; every view the
+    // context hands out lies below them. Two `split_at_mut`s therefore give
+    // the same aliasing the reference's raw pointers have, provided the
+    // packer never reaches past `S_ALLOC` through `pblk`.
     let (snap, tail) = st[..ENC_STATE_WORDS].split_at_mut(S_PREV_PARAMS);
     let (pblk, cfg) = tail.split_at_mut(S_ALLOC - S_PREV_PARAMS);
     let ctx = FrameCtx {
@@ -230,10 +233,10 @@ pub(crate) fn frame_tail(
 /// Turn the sixteen tracked band noise floors into the band levels of a
 /// background-level frame, and update the running minimum of their total.
 ///
-/// `state` is the tracker block ([`S_TRACKERS`]), addressed by byte offset:
-/// the 16 noise-floor mantissas at `+0x52` (base-2 logarithms of band
-/// energy), their 16 exponents at `+0x72`, and an `i32` at `+0x40` holding
-/// the latched total.
+/// `state` is the tracker block ([`S_TRACKERS`], offsets in [`lvl`]): the 16
+/// noise-floor mantissas at `NOISE_FLOOR` (base-2 logarithms of band
+/// energy), their 16 exponents at `NOISE_FLOOR_EXP`, and the `i32` at
+/// `FLOOR_LATCH` holding the latched total.
 ///
 /// For each band `k`:
 ///
@@ -258,14 +261,14 @@ pub(crate) fn frame_tail(
 ///
 /// Reference routine: `0x1031d6c0`.
 fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
-    const MANT: usize = 0x52 / 2;
-    const EXPS: usize = 0x72 / 2;
-
     let mut total: i32 = 0;
     let mut tilt: i16 = -0x400;
 
     for k in 0..16usize {
-        let mut v = shift32(up16(state[MANT + k]), state[EXPS + k].wrapping_sub(5));
+        let mut v = shift32(
+            up16(state[lvl::NOISE_FLOOR + k]),
+            state[lvl::NOISE_FLOOR_EXP + k].wrapping_sub(5),
+        );
         v = v.wrapping_add(0x78000000u32 as i32);
         let mut level = high16(v);
 
@@ -299,10 +302,10 @@ fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
     let margin = if total > 0x10000 { 0x2000i32 } else { 0x4000 };
     let m = (margin as i16) as i32;
     let hyst = (m << 4).wrapping_sub(m); // 15·margin
-    let prev = read_i32(state, (0x40) / 2);
+    let prev = read_i32(state, lvl::FLOOR_LATCH);
     let d = total.wrapping_sub(prev).wrapping_shl(6);
     if d.wrapping_add(hyst.wrapping_mul(2)) < 0 {
-        write_i32(state, (0x40) / 2, total);
+        write_i32(state, lvl::FLOOR_LATCH, total);
         return 2;
     }
     0
@@ -310,12 +313,12 @@ fn band_level_floor(out: &mut [i16], state: &mut [i16]) -> i32 {
 
 /// Fetch the frame's tone entry: the forced one, or the first one detected.
 ///
-/// `state` is the tone tracker ([`S_TONE_TRK`]). With bit `0x4000` set in
-/// `flags` the entry is the tracker's default tone — `state[2]`
-/// (`trk::FORCED_ID`) as the tone id, `state[1]` (`trk::FORCED_AMP`)
-/// duplicated into both amplitude words — and `state[0]` is set to 1;
-/// otherwise [`find_active_entry`] scans the two half-frame slots and
-/// `state[0]` is cleared. Returns whether an entry was produced.
+/// `state` is the tone tracker ([`S_TONE_TRK`], offsets in [`trk`]). With bit
+/// `0x4000` set in `flags` the entry is the tracker's default tone —
+/// `FORCED_ID` as the tone id, `FORCED_AMP` duplicated into both amplitude
+/// words — and `FORCED` is set to 1; otherwise [`find_active_entry`] scans
+/// the two half-frame slots and `FORCED` is cleared. Returns whether an
+/// entry was produced.
 ///
 /// Reference routine: `0x103100e0`.
 fn take_signalling_entry(
@@ -325,49 +328,42 @@ fn take_signalling_entry(
     state: &mut [i16],
 ) -> bool {
     if (flags & 0x4000) != 0 {
-        *out_tag = state[2];
-        out_pair[0] = state[1];
-        out_pair[1] = state[1];
-        state[0] = 1;
+        *out_tag = state[trk::FORCED_ID];
+        out_pair[0] = state[trk::FORCED_AMP];
+        out_pair[1] = state[trk::FORCED_AMP];
+        state[trk::FORCED] = 1;
         return true;
     }
-    let mut bytes = [0u8; 0x16];
-    for (k, w) in state[..0x0b].iter().enumerate() {
-        bytes[2 * k..2 * k + 2].copy_from_slice(&w.to_le_bytes());
-    }
-    let found = find_active_entry(&bytes, out_tag, out_pair);
-    state[0] = 0;
+    let found = find_active_entry(state, out_tag, out_pair);
+    state[trk::FORCED] = 0;
     found
 }
 
 /// Select the first half-frame slot of the tone tracker that holds a tone.
 ///
-/// `state` is the first `0x16` bytes of the tracker. The two per-half-frame
-/// class words are at byte offsets 10 and 12; the first that is not `0xff`
-/// (no tone) is chosen, stored to `out_tag`, and its amplitude pair (at
-/// `+0xe/+0x10` for slot 0, `+0x12/+0x14` for slot 1) copied to `out_pair`.
-/// Returns whether a tone was found. When neither slot holds one, `out_tag`
-/// is `0xff` and `out_pair` is left untouched.
+/// `state` is the tone tracker. The first of the two per-half-frame class
+/// words at `trk::CLASS` that is not `0xff` (no tone) is chosen, stored to
+/// `out_tag`, and that half's amplitude pair at `trk::AMPS` copied to
+/// `out_pair`. Returns whether a tone was found. When neither slot holds one,
+/// `out_tag` is `0xff` and `out_pair` is left untouched.
 ///
 /// Reference routine: `0x10316ee0`.
-fn find_active_entry(state: &[u8], out_tag: &mut i16, out_pair: &mut [i16; 2]) -> bool {
-    let rd = |off: usize| i16::from_le_bytes([state[off], state[off + 1]]);
+fn find_active_entry(state: &[i16], out_tag: &mut i16, out_pair: &mut [i16; 2]) -> bool {
     *out_tag = 0xff;
-    for i in 0..2usize {
-        let t = rd(10 + i * 2);
-        if t != 0xff {
-            *out_tag = t;
-            out_pair[0] = rd(0xe + i * 4);
-            out_pair[1] = rd(0x10 + i * 4);
-            return *out_tag != 0xff;
+    for half in 0..2usize {
+        let class = state[trk::CLASS + half];
+        if class != 0xff {
+            *out_tag = class;
+            out_pair.copy_from_slice(&state[trk::AMPS + 2 * half..][..2]);
+            return true;
         }
     }
-    *out_tag != 0xff
+    false
 }
 
-/// Reload the background-floor latch (tracker `+0x40`) with `0xfa000`
+/// Reload the background-floor latch (`lvl::FLOOR_LATCH`) with `0xfa000`
 /// (1024000) if either bit of the pair selected by `sel` is set in `flags`,
-/// the tracker's classification history at `+0x44`.
+/// the tracker's classification history ([`S_ACTIVE_MASK`]).
 ///
 /// The pair mask is `3 << (sel + 2)`, with the shift count masked to five
 /// bits as on x86. The reference routine also returns `0x400` when it fires;
@@ -381,10 +377,10 @@ fn reset_floor_latch(flags: i16, sel: i8, latch: &mut i32) {
     }
 }
 
-/// Read word 1 of a block. For the allocation descriptor that is the slot
-/// base, which both bit-allocation routines set to 1.
+/// Read the slot base out of the allocation descriptor `cfg`. Both
+/// bit-allocation routines set it to 1.
 ///
 /// Reference routine: `0x1030b8d0`.
-fn get_word1(p: &[i16]) -> i16 {
-    p[1]
+fn slot_base(cfg: &[i16]) -> i16 {
+    cfg[alloc::SLOT_BASE]
 }
