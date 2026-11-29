@@ -207,16 +207,14 @@ fn quantize_coeff_blocks(
     weight: &[i16],
     loading: &[i16],
 ) {
-    let mut left = blocks.wrapping_sub(1);
+    // `vi` walks `vals` and `ai` walks `allocs`; both run on across blocks.
     let mut vi = 0usize;
     let mut ai = 0usize;
-    while left >= 0 {
-        left = left.wrapping_sub(1);
+    for _ in 0..blocks {
+        // Skip the block-mean slot.
         vi += 1;
         if (per_block as i16) > 0 {
-            let mut j = 0usize;
-            let mut rem = per_block;
-            loop {
+            for j in 0..per_block as usize {
                 let bits = allocs[ai];
                 ai += 1;
                 if (bits as i16) < 1 {
@@ -258,12 +256,7 @@ fn quantize_coeff_blocks(
                         .wrapping_mul(2);
                     vals[vi] = high16(shift32(acc, 0x0eu16.wrapping_sub(bits) as i16));
                 }
-                j += 1;
                 vi += 1;
-                rem -= 1;
-                if rem == 0 {
-                    break;
-                }
             }
         }
     }
@@ -330,10 +323,9 @@ pub(crate) fn codebook_field(
     };
 
     if (nwords as i16) > 0 {
-        let base = (idx as i32).wrapping_mul(st as i32);
-        for i in 0..nwords as usize {
-            out[i] = book[(base + i as i32) as usize];
-        }
+        let base = (idx as i32).wrapping_mul(st as i32) as usize;
+        let n = nwords as usize;
+        out[..n].copy_from_slice(&book[base..base + n]);
     }
     idx
 }
@@ -357,10 +349,11 @@ fn vq_search(target: &[i16], book: &[i16], n: i16, cand: i16, stride: i16) -> i1
     for k in 0..cand {
         let mut acc = 0i32;
         if n > 0 {
-            let off = (k as isize) * (stride as isize);
-            for i in 0..n as isize {
-                let a = (target[i as usize] as i32) << 16;
-                let b = (book[(off + i) as usize] as i32) << 16;
+            let off = ((k as isize) * (stride as isize)) as usize;
+            let n = n as usize;
+            for (&t, &c) in target[..n].iter().zip(&book[off..off + n]) {
+                let a = (t as i32) << 16;
+                let b = (c as i32) << 16;
                 let d = (a.saturating_sub(b) >> 16) as i16;
                 let sq = if d == i16::MIN {
                     i32::MAX
@@ -618,9 +611,10 @@ pub(crate) fn prba_transform(
     cos_tbl: &[i16],
 ) {
     if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let d = (a[i] as i32) - (b[i] as i32);
-            scratch[i] = if d > 0x7fff {
+        let n = n as usize;
+        for ((s, &x), &y) in scratch[..n].iter_mut().zip(&a[..n]).zip(&b[..n]) {
+            let d = (x as i32) - (y as i32);
+            *s = if d > 0x7fff {
                 0x7fff
             } else if d < -0x7fff {
                 -0x7fff
@@ -640,11 +634,11 @@ pub(crate) fn prba_transform(
         off = off.wrapping_add((len as i16) as usize);
     }
 
-    for k in 0..4usize {
-        let p = (out[2 * k + 1] as i32).wrapping_mul(0xb504);
-        let q = ((out[2 * k] as i32) << 16) >> 1;
-        out[2 * k] = sat15(p.wrapping_add(q) >> 15);
-        out[2 * k + 1] = sat15(q.wrapping_sub(p) >> 15);
+    for pair in out[..8].chunks_exact_mut(2) {
+        let p = (pair[1] as i32).wrapping_mul(0xb504);
+        let q = ((pair[0] as i32) << 16) >> 1;
+        pair[0] = sat15(p.wrapping_add(q) >> 15);
+        pair[1] = sat15(q.wrapping_sub(p) >> 15);
     }
 
     harmonic_dct(out, 8, 8, cos_tbl);
@@ -689,12 +683,12 @@ pub(crate) fn expand_prba_to_log_mags(
 ) {
     harmonic_idct(prba, 8, 8, cos_tbl);
 
-    for i in 0..4usize {
-        let a = (prba[2 * i] as i32).wrapping_mul(0x8000);
-        let b = (prba[2 * i + 1] as i32).wrapping_mul(0x8000);
-        prba[2 * i] = high16(b.wrapping_add(a));
+    for pair in prba[..8].chunks_exact_mut(2) {
+        let a = (pair[0] as i32).wrapping_mul(0x8000);
+        let b = (pair[1] as i32).wrapping_mul(0x8000);
+        pair[0] = high16(b.wrapping_add(a));
         let d = high16(a.wrapping_sub(b)) as i32;
-        prba[2 * i + 1] = high16(d.wrapping_mul(0xb504));
+        pair[1] = high16(d.wrapping_mul(0xb504));
     }
 
     let mut dst = 0usize;
@@ -720,9 +714,10 @@ pub(crate) fn expand_prba_to_log_mags(
 
     if (l as i16) > 0 {
         let base = (offset as i32).wrapping_mul(0x8000);
-        for i in 0..l as usize {
-            let x = (mags[i] as i32).wrapping_mul(0x8000);
-            out[i] = (shl_sat(x.wrapping_add(base), 1) >> 16) as i16;
+        let l = l as usize;
+        for (o, &m) in out[..l].iter_mut().zip(&mags[..l]) {
+            let x = (m as i32).wrapping_mul(0x8000);
+            *o = (shl_sat(x.wrapping_add(base), 1) >> 16) as i16;
         }
     }
 }

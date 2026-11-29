@@ -283,10 +283,13 @@ pub(crate) fn pow2_scaled(x: i16, in_exp: i16, out_exp: i16) -> i32 {
 pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u16) {
     fill16(dst, 0, n as i16);
     let mut exps = [0i16; 56];
-    if (n as i16) > 0 {
-        for i in 0..n as usize {
-            dst[i] = high16(pow2_frac(((src[i] as i32) << 16) >> 10, &mut exps[i]));
-        }
+    let len = if (n as i16) > 0 { n as usize } else { 0 };
+    for ((d, &s), e) in dst[..len]
+        .iter_mut()
+        .zip(&src[..len])
+        .zip(&mut exps[..len])
+    {
+        *d = high16(pow2_frac(((s as i32) << 16) >> 10, e));
     }
     let mut mx = exps[0];
     if (n as i16) > 1 {
@@ -296,15 +299,13 @@ pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u1
             }
         }
     }
-    if (n as i16) > 0 {
-        for i in 0..n as usize {
-            // The reference has three arms here; they collapse to one shift.
-            // For `sh < -30` it stores `dst[i] >> 15`, the sign fill, which is
-            // exactly the high half of `x >> 31`.
-            let x = ((dst[i] as u16 as u32) << 16) as i32;
-            let sh = exps[i].wrapping_sub(mx);
-            dst[i] = high16(shift32(x, sh));
-        }
+    for (d, &e) in dst[..len].iter_mut().zip(&exps[..len]) {
+        // The reference has three arms here; they collapse to one shift.
+        // For `sh < -30` it stores `dst[i] >> 15`, the sign fill, which is
+        // exactly the high half of `x >> 31`.
+        let x = ((*d as u16 as u32) << 16) as i32;
+        let sh = e.wrapping_sub(mx);
+        *d = high16(shift32(x, sh));
     }
     *out_exp = mx;
 }

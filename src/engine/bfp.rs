@@ -9,8 +9,8 @@
 //! `m · 2^(e - 15)`: `0x4000@1` is 1.0 and `0x6400@7` is 100.0.
 
 use crate::engine::fixed::{
-    high16, norm64, norm_bsr_or_zero, norm_scan, sar64, shift32, shift_round16, shl64, shr_neg,
-    up16,
+    high16, norm64, norm_bsr_or_zero, norm_scan, norm_shift_abs, sar64, shift32, shift_round16,
+    shl64, shr_neg, up16,
 };
 use crate::engine::vector::sum_i16;
 
@@ -678,13 +678,7 @@ pub(crate) fn ratio_percent(a: u32, b: i32, exp: &mut i16) -> i16 {
         let na = norm_bsr_or_zero(a as i32) as u16;
         // The difference is known positive here, so the reference's magnitude
         // fold is skipped and the top-bit search runs on `d` directly.
-        let mut i = 31i32;
-        if d != 0 {
-            while d >> i == 0 {
-                i -= 1;
-            }
-        }
-        let nd = (0x1eu32.wrapping_sub(i as u32) & 0xffff) as u16;
+        let nd = norm_shift_abs(d);
         shifted = a.wrapping_shl(na as u32 & 0x1f);
         let mut e: i16 = 0;
         let mut q = div_norm(
@@ -821,8 +815,9 @@ pub(crate) fn norm_sum64(sum: i64) -> (u32, i16) {
 pub(crate) fn dot_norm64(out_exp: &mut i16, b: &[i16], a: &[i16], n: u16) -> i32 {
     let mut acc: i64 = 0;
     if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let p = (a[i] as i32).wrapping_mul(b[i] as i32).wrapping_mul(2);
+        let n = n as usize;
+        for (&x, &y) in a[..n].iter().zip(&b[..n]) {
+            let p = (x as i32).wrapping_mul(y as i32).wrapping_mul(2);
             acc = acc.wrapping_add(p as i64);
         }
     }

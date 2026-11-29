@@ -76,10 +76,7 @@ pub(crate) fn copy_params_padded(dst: &mut [i16], src: &[i16], mask: i16) {
         let harmonics = src[2] as u16;
         if (harmonics as i16) < 0x38 {
             let fillval = src[src[2] as usize + 7];
-            let count = 0x38u32.wrapping_sub(harmonics as u32) & 0xffff;
-            for j in (harmonics as usize + 8..).take(count as usize) {
-                dst[j] = fillval;
-            }
+            dst[harmonics as usize + 8..0x40].fill(fillval);
         }
         dst[0x43] = 0;
     } else {
@@ -534,24 +531,19 @@ fn spread_peak(arr: &mut [i16], peak: i16, level: i16, dec: i16) {
     };
 
     let mut cur = start;
-    let mut i = peak - 1;
-    while i >= 0 {
+    for i in (0..peak).rev() {
         if arr[i as usize] < cur {
             arr[i as usize] = cur;
         }
         cur = decay(cur);
-        i -= 1;
     }
 
     let mut cur = start;
-    let first = peak.wrapping_add(1);
-    if first < 0x38 {
-        for i in first..0x38 {
-            if arr[i as usize] < cur {
-                arr[i as usize] = cur;
-            }
-            cur = decay(cur);
+    for i in peak.wrapping_add(1)..0x38 {
+        if arr[i as usize] < cur {
+            arr[i as usize] = cur;
         }
+        cur = decay(cur);
     }
 }
 
@@ -782,8 +774,7 @@ pub(crate) fn voicing_pattern(idx: i16, prev: u32, nbits: i16) -> u32 {
     }
     let nb = if nbits > 8 { 8 } else { nbits };
     let mut pat: u16 = 0;
-    let mut s: i16 = 0;
-    while s < nb {
+    for s in 0..nb {
         debug_assert!(
             nb >= 3,
             "voicing_pattern: nbits 1..2 reads before the table"
@@ -795,7 +786,6 @@ pub(crate) fn voicing_pattern(idx: i16, prev: u32, nbits: i16) -> u32 {
                 pat = (((pat as i16) >> 2) as u16) | (bit << 14);
             }
         }
-        s += 1;
     }
     let x = (prev & 0x5555) ^ pat as u32;
     (x.wrapping_mul(4) & x) | (prev & 0x5555 & pat as u32) | ((pat as i16 as i32) << 16) as u32
@@ -815,7 +805,7 @@ pub(crate) fn voicing_pattern(idx: i16, prev: u32, nbits: i16) -> u32 {
 #[inline(never)]
 pub(crate) fn expand_dibits(out0: &mut u32, out1: &mut u32, bits: u32) {
     let mut src = bits as i32;
-    for w in 0..2 {
+    for out in [out0, out1] {
         let mut acc = 0u32;
         let mut b = 30i32;
         for _ in 0..8 {
@@ -824,11 +814,7 @@ pub(crate) fn expand_dibits(out0: &mut u32, out1: &mut u32, bits: u32) {
             acc |= (d << (b & 31)) | (d << ((b - 2) & 31));
             b -= 4;
         }
-        if w == 0 {
-            *out0 = acc;
-        } else {
-            *out1 = acc;
-        }
+        *out = acc;
     }
 }
 
