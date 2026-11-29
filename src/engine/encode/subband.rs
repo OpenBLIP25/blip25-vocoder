@@ -431,11 +431,20 @@ fn interp_filter(out: &mut [i16], coef: &[i16], src: &[i16], n: i16, off: i16) {
 ///
 /// The input is folded into its even (sum) and odd (difference) halves with a
 /// 1/2 scale. Each of bins 1..15 is then a dot product of those halves with
-/// the Q15 twiddle table at `0x103821a0` ([`tables::TWIDDLE32`]): wrapping
-/// 32-bit doubled products, accumulated in 64 bits and shifted right by 19.
-/// Bin 0 is the sum of the even half shifted right by 3, with a zero
-/// imaginary part. The output overwrites the input as interleaved
-/// `(real, imag)` pairs for bins 0..15; the Nyquist bin is not produced.
+/// the Q15 twiddle table at `0x103821a0` ([`tables::TWIDDLE32`]), doubled,
+/// accumulated in 64 bits and shifted right by 19. Bin 0 is the sum of the
+/// even half shifted right by 3, with a zero imaginary part. The output
+/// overwrites the input as interleaved `(real, imag)` pairs for bins 0..15;
+/// the Nyquist bin is not produced.
+///
+/// The reference takes each dot product over all sixteen (cosine) or fifteen
+/// (sine) taps. Every product fits 32 bits and the sums are exact, so the
+/// terms can be regrouped freely, and the twiddles a bin meets are mirrored
+/// about the middle tap: tap `16 - k` carries the same coefficient as tap
+/// `k`, negated for the cosines of odd bins and the sines of even ones. The
+/// taps are therefore folded once more, into sums and differences, and each
+/// bin multiplies the half-length vector its parity selects ([`DFT32_COS`],
+/// [`DFT32_SIN`]). The result is identical for half the multiplies.
 ///
 /// `buf` must be 32 words.
 ///
@@ -459,47 +468,89 @@ fn dft32_real(buf: &mut [i16]) {
     buf[0] = (sum >> 3) as i16;
     buf[1] = 0;
 
-    // The twiddle walk `ti = m·(j+1) mod 32` depends only on the bin, so it is
-    // unrolled at compile time into per-bin coefficient rows; the arithmetic
-    // (32-bit wrapping product, doubled, widened, summed) is unchanged.
-    let mut te = [0i32; 16];
-    let mut to = [0i32; 16];
-    for j in 0..16 {
-        te[j] = t[1 + j] as i32;
+    // The second fold. Row 0 of each pair feeds the even bins, row 1 the odd
+    // ones. Cosine taps 8 and 16 and sine tap 8 have no mirror and are
+    // carried over as they are.
+    let (even, odd) = t.split_at(16);
+    let mut cos_in = [[0i32; DFT32_COS_TAPS]; 2];
+    let mut sin_in = [[0i32; DFT32_SIN_TAPS]; 2];
+    for k in 1..8 {
+        let (near, far) = (even[k] as i32, even[16 - k] as i32);
+        cos_in[0][k - 1] = near + far;
+        cos_in[1][k - 1] = near - far;
+        let (near, far) = (odd[k] as i32, odd[16 - k] as i32);
+        sin_in[0][k - 1] = near - far;
+        sin_in[1][k - 1] = near + far;
     }
-    for j in 0..15 {
-        to[j] = t[17 + j] as i32;
+    for parity in 0..2 {
+        cos_in[parity][7] = even[8] as i32;
+        cos_in[parity][8] = odd[0] as i32;
+        sin_in[parity][7] = odd[8] as i32;
     }
-    let dc = ((t[0] as i32).wrapping_shl(16)) as i64;
-    for (m, (cr, sr)) in DFT32_COS.iter().zip(DFT32_SIN.iter()).enumerate() {
-        let mut acc_c: i64 = dc;
-        let mut acc_s: i64 = 0;
-        for j in 0..16 {
-            acc_c += (cr[j] as i32).wrapping_mul(te[j]).wrapping_mul(2) as i64;
-            acc_s += (sr[j] as i32).wrapping_mul(to[j]).wrapping_mul(2) as i64;
-        }
-        buf[2 * (m + 1)] = (acc_c >> 0x13) as i16;
-        buf[2 * (m + 1) + 1] = (acc_s >> 0x13) as i16;
+
+    let dc = (t[0] as i64) << 16;
+    let bins = buf[2..].chunks_exact_mut(2);
+    for (m, (bin, (cos, sin))) in bins.zip(DFT32_COS.iter().zip(&DFT32_SIN)).enumerate() {
+        // `m` is the bin number less one, so its parity is the opposite.
+        let parity = !m & 1;
+        let re: i64 = cos
+            .iter()
+            .zip(&cos_in[parity])
+            .map(|(&c, &x)| (c as i32 * x) as i64)
+            .sum();
+        let im: i64 = sin
+            .iter()
+            .zip(&sin_in[parity])
+            .map(|(&c, &x)| (c as i32 * x) as i64)
+            .sum();
+        bin[0] = ((dc + 2 * re) >> 0x13) as i16;
+        bin[1] = ((2 * im) >> 0x13) as i16;
     }
 }
 
-/// [`dft32_real`]'s coefficient rows: `[m-1][j]` is the twiddle the reference
-/// reaches at step `j` of bin `m`, i.e. entry `m·(j+1) mod 32` of the
-/// interleaved `(cos, sin)` table. The cosine row has 16 taps (15 folded pairs
-/// and the centre sample); the sine row has 15 and a zero pad.
-const fn dft32_rows(sin: bool) -> [[i16; 16]; 15] {
-    let mut r = [[0i16; 16]; 15];
+/// Taps per bin in [`DFT32_COS`]: seven mirrored pairs, then taps 8 and 16.
+const DFT32_COS_TAPS: usize = 9;
+
+/// Taps per bin in [`DFT32_SIN`]: seven mirrored pairs, then tap 8.
+const DFT32_SIN_TAPS: usize = 8;
+
+/// The tap of the unfolded transform that position `i` of a folded row stands
+/// for: 1..=8, then 16.
+const fn dft32_tap(i: usize) -> usize {
+    if i < 8 {
+        i + 1
+    } else {
+        16
+    }
+}
+
+/// Entry `m·k mod 32` of the interleaved `(cos, sin)` twiddle table: the
+/// coefficient the reference's index walk reaches at tap `k` of bin `m`.
+const fn dft32_twiddle(m: usize, k: usize, sin: bool) -> i16 {
+    tables::TWIDDLE32[((m * k) & 0x1f) * 2 + sin as usize]
+}
+
+/// [`dft32_real`]'s coefficient rows, `[m - 1][i]` for bin `m`.
+///
+/// Building them also checks the property the fold relies on: for every bin,
+/// the coefficient at tap `16 - k` is that at tap `k`, with the sign the
+/// fold assumes.
+const fn dft32_rows<const TAPS: usize>(sin: bool) -> [[i16; TAPS]; 15] {
+    let mut r = [[0i16; TAPS]; 15];
     let mut m = 1usize;
     while m < 16 {
-        let mut j = 0usize;
-        while j < 16 {
-            let k = ((m * (j + 1)) & 0x1f) * 2;
-            if !sin {
-                r[m - 1][j] = tables::TWIDDLE32[k];
-            } else if j < 15 {
-                r[m - 1][j] = tables::TWIDDLE32[k + 1];
-            }
-            j += 1;
+        let mut i = 0usize;
+        while i < TAPS {
+            r[m - 1][i] = dft32_twiddle(m, dft32_tap(i), sin);
+            i += 1;
+        }
+        // Odd-bin cosines and even-bin sines change sign across the mirror.
+        let flips = (m % 2 == 1) != sin;
+        let mut k = 1usize;
+        while k < 8 {
+            let (near, far) = (dft32_twiddle(m, k, sin), dft32_twiddle(m, 16 - k, sin));
+            assert!(far == if flips { -near } else { near });
+            k += 1;
         }
         m += 1;
     }
@@ -507,10 +558,10 @@ const fn dft32_rows(sin: bool) -> [[i16; 16]; 15] {
 }
 
 /// [`dft32_rows`] for the real (cosine) part.
-static DFT32_COS: [[i16; 16]; 15] = dft32_rows(false);
+static DFT32_COS: [[i16; DFT32_COS_TAPS]; 15] = dft32_rows(false);
 
 /// [`dft32_rows`] for the imaginary (sine) part.
-static DFT32_SIN: [[i16; 16]; 15] = dft32_rows(true);
+static DFT32_SIN: [[i16; DFT32_SIN_TAPS]; 15] = dft32_rows(true);
 
 /// Build the eight-band sub-band spectrum and the summed spectrum that goes
 /// with it.
