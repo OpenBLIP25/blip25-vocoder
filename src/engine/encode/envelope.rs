@@ -10,8 +10,35 @@ use crate::engine::fixed::{
 };
 use crate::engine::math::{atan2_bfp, fourth_root_vector, log2_at_q};
 use crate::engine::vector::{
-    align_block_exp, copy16, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
+    align_block_exp, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
 };
+
+/// Word offsets inside the spectral-envelope tracker (`S_ENVELOPE`, state
+/// `+0x6f8`), which [`spectral_envelope_frame`] is handed as `st`. Each doc
+/// gives the byte offset from the start of the tracker. Every history here is
+/// three half-frames deep, newest first.
+mod env {
+    /// Byte `+0x00` — the linear phase offset history.
+    pub const PHASE: usize = 0x00;
+    /// Byte `+0x12` — the shared exponent of this half-frame's band energies.
+    pub const ENERGY_EXP: usize = 0x12 / 2;
+    /// Byte `+0x18` — the band match scores: three rows of
+    /// [`BAND_MATCH_ROW`] error-to-energy ratios.
+    pub const BAND_MATCH: usize = 0x18 / 2;
+    /// Words per [`BAND_MATCH`] row: one per band.
+    pub const BAND_MATCH_ROW: usize = 8;
+    /// Byte `+0x48` — the block exponent of each [`BAND_MATCH`] row.
+    pub const BAND_MATCH_EXP: usize = 0x48 / 2;
+}
+
+/// Bin boundaries of the eight bands [`unvoiced_band_mask`] fills: the first
+/// band is 13 bins wide, the middle six are 16, and the last runs to the end
+/// of the 128-bin half-spectrum.
+const MASK_BAND_EDGES: [usize; 9] = [0, 13, 29, 45, 61, 77, 93, 109, 128];
+
+/// Bin boundaries of the eight bands [`band_spectral_match`] scores: as
+/// [`MASK_BAND_EDGES`], but the last band stops at bin 127.
+const MATCH_BAND_EDGES: [usize; 9] = [0, 13, 29, 45, 61, 77, 93, 109, 127];
 
 /// Build the frame's minimum-phase reference spectrum, align the measured
 /// spectrum with it, score the eight bands, and age the retained scores.
@@ -26,15 +53,15 @@ use crate::engine::vector::{
 /// the previous half-frame.
 ///
 /// **The history shift comes first.** Five rows, each three deep, are
-/// advanced by one place, oldest slot first:
+/// advanced by one place:
 ///
 /// | row | width | contents |
 /// |---|---|---|
-/// | `st[0], st[1], st[2]` | 1 word | linear phase offset |
+/// | [`env::PHASE`] | 1 word | linear phase offset |
 /// | `st[3], st[4], st[5]` | 1 word | never written in this port: stays zero |
 /// | `st[6], st[7], st[8]` | 1 word | never written in this port: stays zero |
-/// | `st[0x0c..], st[0x14..], st[0x1c..]` | 8 words | per-band match scores |
-/// | `st[0x24], st[0x25], st[0x26]` | 1 word | the band scores' shared exponent |
+/// | [`env::BAND_MATCH`] | 8 words | per-band match scores |
+/// | [`env::BAND_MATCH_EXP`] | 1 word | the band scores' shared exponent |
 ///
 /// Slot 0 of each row is this half-frame; slots 1 and 2 are the two before
 /// it.
@@ -65,21 +92,22 @@ use crate::engine::vector::{
 /// first twelve bins are zeroed outright, so nothing below about 375 Hz
 /// contributes. [`align_phase_and_score_bands`] then
 /// derives the rotation that best aligns the two spectra, writes the linear
-/// phase to `st[0]`, the eight band scores to `st[0x0c..0x14]` and the band
-/// energy exponent to `st[9]`, and returns the scores' shared exponent, which
-/// is stored in `st[0x24]`. The slope constant passed to it is `0xae84` at
+/// phase to slot 0 of [`env::PHASE`], the eight band scores to row 0 of
+/// [`env::BAND_MATCH`] and the band energy exponent to [`env::ENERGY_EXP`],
+/// and returns the scores' shared exponent, which is stored in slot 0 of
+/// [`env::BAND_MATCH_EXP`]. The slope constant passed to it is `0xae84` at
 /// exponent 6.
 ///
-/// **Finally a conditional per-band minimum.** It runs only when `st[1] > 0`
-/// (the previous phase offset positive), `st[0] < 0` (this one negative) and
-/// `st[9] >= st[10]`, with `st[6] >= st[7]` also required when
-/// `st[9] == st[10]`. Nothing in this port writes `st[10]` or `st[6]`, so
+/// **Finally a conditional per-band minimum.** It runs only when the previous
+/// phase offset is positive, this one is negative and the band energy
+/// exponent is at least `st[10]`, with `st[6] >= st[7]` also required when
+/// the two are equal. Nothing in this port writes `st[10]` or `st[6]`, so
 /// those two tests compare the band energy exponent with the reset value
 /// `-30`, and zero with zero. When the minimum
 /// runs, each band whose current score is below the previous one — compared
 /// after both are shifted to one above the larger of the two exponents — has
 /// the previous score (slot 1) replaced by the current one, rescaled to
-/// slot 1's exponent `st[0x25]`.
+/// slot 1's exponent.
 ///
 /// Domain: `st` at least `0x27` words, `meas` at least `0x102`, `power` at
 /// least `0x102` words (129 bins), `measure`/`lvl` 8 each.
@@ -99,22 +127,18 @@ pub(crate) fn spectral_envelope_frame(
     let power_exp = power_exp.wrapping_add(0x1e);
     let meas_exp = meas_exp.wrapping_add(0xf);
 
-    // -- history shift, oldest slot first -----------------------------------
-    st[2] = st[1];
-    st[5] = st[4];
-    st[8] = st[7];
-    let mut row = [0i16; 8];
-    row.copy_from_slice(&st[0x14..0x1c]);
-    copy16(&mut st[0x1c..], &row, 8);
-    st[0x26] = st[0x25];
-
-    st[1] = st[0];
-    st[4] = st[3];
-    st[7] = st[6];
-    let mut row = [0i16; 8];
-    row.copy_from_slice(&st[0x0c..0x14]);
-    copy16(&mut st[0x14..], &row, 8);
-    st[0x25] = st[0x24];
+    // -- history shift: every row moves one slot older -----------------------
+    st.copy_within(env::PHASE..env::PHASE + 2, env::PHASE + 1);
+    st.copy_within(3..5, 4);
+    st.copy_within(6..8, 7);
+    st.copy_within(
+        env::BAND_MATCH..env::BAND_MATCH + 2 * env::BAND_MATCH_ROW,
+        env::BAND_MATCH + env::BAND_MATCH_ROW,
+    );
+    st.copy_within(
+        env::BAND_MATCH_EXP..env::BAND_MATCH_EXP + 2,
+        env::BAND_MATCH_EXP + 1,
+    );
 
     // -- minimum-phase reference, scaled by the fourth root of the power -----
     let mut phas = [0i16; 0x102];
@@ -141,11 +165,8 @@ pub(crate) fn spectral_envelope_frame(
         // shift is simply `0x1e` minus the index of the top magnitude bit.
         let x = ((min.wrapping_sub(1) as i32) << 16) as u32;
         let mag = if (x as i32) < 0 { !x } else { x };
-        let mut i = 31u32;
-        while mag >> i == 0 {
-            i -= 1;
-        }
-        (0x0fu16).wrapping_sub((0x1eu32.wrapping_sub(i)) as u16)
+        let top = 31 - mag.leading_zeros();
+        (0x0fu16).wrapping_sub((0x1eu32.wrapping_sub(top)) as u16)
     };
 
     let src = snap(&mut sbuf, &win);
@@ -174,11 +195,16 @@ pub(crate) fn spectral_envelope_frame(
         6,
         st,
     );
-    st[0x24] = cur_exp as i16;
+    st[env::BAND_MATCH_EXP] = cur_exp as i16;
 
     // -- conditional per-band minimum into the previous frame's scores -------
-    if st[1] > 0 && st[0] < 0 && st[9] >= st[10] && (st[9] != st[10] || st[6] >= st[7]) {
-        let prev_exp = st[0x25];
+    let energy_exp = st[env::ENERGY_EXP];
+    if st[env::PHASE + 1] > 0
+        && st[env::PHASE] < 0
+        && energy_exp >= st[10]
+        && (energy_exp != st[10] || st[6] >= st[7])
+    {
+        let prev_exp = st[env::BAND_MATCH_EXP + 1];
         let top = if (cur_exp as i16) > prev_exp {
             cur_exp as i16 as i32
         } else {
@@ -190,12 +216,14 @@ pub(crate) fn spectral_envelope_frame(
         let dp = (prev_exp as u16 as i32).wrapping_sub(base);
         let dd = (cur_exp as i32).wrapping_sub(prev_exp as u16 as i32);
 
-        for k in 0..8usize {
-            let cur = (st[0x0c + k] as i32) << 16;
+        let (cur_row, prev_row) = st[env::BAND_MATCH..env::BAND_MATCH + 2 * env::BAND_MATCH_ROW]
+            .split_at_mut(env::BAND_MATCH_ROW);
+        for (&c, p) in cur_row.iter().zip(prev_row) {
+            let cur = (c as i32) << 16;
             let a = shift32(cur, dc as i16);
-            let b = shift32((st[0x14 + k] as i32) << 16, dp as i16);
+            let b = shift32((*p as i32) << 16, dp as i16);
             if a.wrapping_sub(b) < 0 {
-                st[0x14 + k] = (shift32(cur, dd as i16) >> 16) as i16;
+                *p = (shift32(cur, dd as i16) >> 16) as i16;
             }
         }
     }
@@ -331,10 +359,9 @@ fn cos_pairs(out: &mut [i16], src: &[i16], exp: i16, n: u16, table: &[i16]) {
 
     if (n as i16) > 0 {
         let sh = exp - win;
-        let mut oi = 0usize;
-        let mut si = 0usize;
-        for _ in 0..n {
-            let x = (src[si] as i32) << 16;
+        let pairs = out.chunks_exact_mut(2).zip(src.iter().step_by(2));
+        for (pair, &phase) in pairs.take(n as usize) {
+            let x = (phase as i32) << 16;
             let frac = (shift32(x, sh) as u32) & mask;
 
             let s3: i16 = if win < 0 {
@@ -359,7 +386,7 @@ fn cos_pairs(out: &mut [i16], src: &[i16], exp: i16, n: u16, table: &[i16]) {
             };
             let idx0 = (mag0 >> 16) as i16 as usize;
             let idx1 = ((((mag0 as i32) >> 16) as u32 & 0xffff).wrapping_add(1) & 0x1ff) as usize;
-            out[oi] = ((table[idx0] as i32 * (0x10000 - (mag0 & 0xffff) as i32)
+            pair[0] = ((table[idx0] as i32 * (0x10000 - (mag0 & 0xffff) as i32)
                 + table[idx1] as i32 * (mag0 & 0xffff) as i32)
                 >> 16) as i16;
 
@@ -374,12 +401,9 @@ fn cos_pairs(out: &mut [i16], src: &[i16], exp: i16, n: u16, table: &[i16]) {
                 u2 as u32
             };
             let idx2 = (((mag1 as i32) >> 16) as u32 & 0x1ff) as usize;
-            out[oi + 1] = ((table[idx2] as i32 * (0x10000 - (mag1 & 0xffff) as i32)
+            pair[1] = ((table[idx2] as i32 * (0x10000 - (mag1 & 0xffff) as i32)
                 + table[(idx2 + 1) & 0x1ff] as i32 * (mag1 & 0xffff) as i32)
                 >> 16) as i16;
-
-            oi += 2;
-            si += 2;
         }
     }
 }
@@ -495,31 +519,18 @@ fn cplx_mul_conj_norm(
 /// `lvl[k] << 16`, the band is cleared when `exp - norm < -0x2a`, or when
 /// `lvl[k]` is 0.
 ///
-/// Bin boundaries are 0, 13, 29, 45, 61, 77, 93, 109, 128: the first band is
-/// 13 bins wide, the middle six are 16, and the last runs to the end of the
-/// 128-bin half-spectrum.
+/// The bin boundaries are [`MASK_BAND_EDGES`].
 ///
 /// Reference routine: `0x103145a0`.
 fn unvoiced_band_mask(dst: &mut [i16], measure: &[i16], lvl: &[i16], exp: i16) {
-    let mut lo: u32 = 0;
-    let mut hi: u32 = 0xd;
     for k in 0..8usize {
-        if k == 7 {
-            hi = 0x80;
-        }
         let v = up16(lvl[k]);
         let n = norm_bsr_or_zero(v) as i16;
         let silent = v.wrapping_shl(n as u32 & 0x1f) == 0
             || exp.wrapping_sub(n) < -0x2a
             || measure[k] < 0x1999;
         let word = if silent { 0 } else { 0x4000 };
-        fill16(
-            &mut dst[(lo as i16) as usize..],
-            word,
-            hi.wrapping_sub(lo) as i16,
-        );
-        lo = hi & 0xffff;
-        hi = hi.wrapping_add(0x10);
+        dst[MASK_BAND_EDGES[k]..MASK_BAND_EDGES[k + 1]].fill(word);
     }
 }
 
@@ -539,8 +550,8 @@ fn unvoiced_band_mask(dst: &mut [i16], measure: &[i16], lvl: &[i16], exp: i16) {
 ///    `(re, im)` pair at one shared exponent.
 /// 2. [`atan2_bfp`] turns that pair into an angle. Multiplied by `slope` and
 ///    shifted by the angle's exponent plus `slope_exp - 7`, it is written to
-///    `out[0]`: the **linear phase term**. A right shift of more than 30
-///    leaves only the sign.
+///    slot 0 of [`env::PHASE`]: the **linear phase term**. A right shift of
+///    more than 30 leaves only the sign.
 /// 3. The same pair, with `-0x8000` raised to `-0x7fff`, is normalised to
 ///    unit magnitude: `|z|²` is accumulated in 64 bits, normalised
 ///    ([`norm64`]), square-rooted ([`sqrt_norm`]) and its reciprocal taken
@@ -549,7 +560,8 @@ fn unvoiced_band_mask(dst: &mut [i16], measure: &[i16], lvl: &[i16], exp: i16) {
 ///    exponent taken as 0.
 /// 4. [`rotate_spectrum_by_phasor`] rotates the 127 bins of `reference` by
 ///    it, and [`band_spectral_match`] writes the eight per-band error/energy
-///    ratios to `out[0x0c..0x14]` and the energy exponent to `out[9]`.
+///    ratios to row 0 of [`env::BAND_MATCH`] and the energy exponent to
+///    [`env::ENERGY_EXP`].
 ///
 /// Returns the band ratios' shared exponent.
 ///
@@ -574,7 +586,7 @@ fn align_phase_and_score_bands(
         .wrapping_mul(slope as i32)
         .wrapping_mul(2);
     let sh = ang_exp.wrapping_add(slope_exp).wrapping_sub(7);
-    out[0] = if sh < 0 {
+    out[env::PHASE] = if sh < 0 {
         if sh < -0x1e {
             (scaled >> 31) as i16
         } else {
@@ -738,9 +750,7 @@ fn rotate_spectrum_by_phasor(
 /// the first.
 ///
 /// Both spectra are interleaved `(re, im)` `i16` pairs. The half-spectrum is
-/// cut into eight bands at bins `0, 13, 29, 45, 61, 77, 93, 109, 127` — the
-/// first is 13 bins wide, the next six 16 bins, and the last runs to bin 127.
-/// Per band:
+/// cut into eight bands at the bins of [`MATCH_BAND_EDGES`]. Per band:
 ///
 /// * [`sq_diff_norm`] gives `Σ|reference − meas|²` as a block-floating value,
 ///   the match error;
@@ -751,10 +761,11 @@ fn rotate_spectrum_by_phasor(
 /// The eight errors and the eight energies are each brought onto one shared
 /// exponent by [`align_block_exp`]. A three-tap moving sum (band `i−1`, `i`,
 /// `i+1`, truncated at the ends) is then taken over both, and the ratio
-/// `error / energy` is written to `out[0x0c + i]` with its own exponent; a
-/// band whose summed energy is zero yields `0x4000` at exponent 1 instead of
-/// dividing. Those eight ratios are finally aligned onto one exponent, which
-/// is the return value, and the energies' shared exponent is left in `out[9]`.
+/// `error / energy` is written to band `i` of row 0 of [`env::BAND_MATCH`]
+/// with its own exponent; a band whose summed energy is zero yields `0x4000`
+/// at exponent 1 instead of dividing. Those eight ratios are finally aligned
+/// onto one exponent, which is the return value, and the energies' shared
+/// exponent is left in [`env::ENERGY_EXP`].
 ///
 /// Because of the moving sum each band is judged together with its
 /// neighbours, so one badly matched band does not stand alone.
@@ -772,15 +783,10 @@ fn band_spectral_match(
     let mut energy = [0i16; 8];
     let mut energy_exp = [0i16; 8];
 
-    let mut lo: u32 = 0;
-    let mut hi: u32 = 0xd;
     for i in 0..8usize {
-        if i == 7 {
-            hi = 0x7f;
-        }
-        let base = ((lo as i16) as i32 * 4) as usize; // byte offset of the band
-        let word = base / 2;
-        let n = hi.wrapping_sub(lo) as i16;
+        let (lo, hi) = (MATCH_BAND_EDGES[i], MATCH_BAND_EDGES[i + 1]);
+        let word = 2 * lo; // two words per bin
+        let n = (hi - lo) as i16;
 
         err[i] = sq_diff_norm(
             &mut err_exp[i],
@@ -800,9 +806,6 @@ fn band_spectral_match(
         );
         energy_exp[i] = e.wrapping_add(meas_exp.wrapping_mul(2));
         energy[i] = high16(d);
-
-        lo = hi & 0xffff;
-        hi = hi.wrapping_add(0x10);
     }
 
     let src = err;
@@ -827,11 +830,11 @@ fn band_spectral_match(
         let nn = (norm_bsr_or_zero(sn) as i16) as u16;
         let den = sn.wrapping_shl(nn as u32 & 0x1f);
         if den == 0 {
-            out[0x0c + i] = 0x4000;
+            out[env::BAND_MATCH + i] = 0x4000;
             ratio_exp[i] = 1;
         } else {
             let mut e: i16 = 0;
-            out[0x0c + i] = div_norm(
+            out[env::BAND_MATCH + i] = div_norm(
                 se.wrapping_shl(ne as u32 & 0x1f),
                 ec.wrapping_sub(ne) as i16,
                 high16(den),
@@ -843,11 +846,12 @@ fn band_spectral_match(
     }
 
     let mut ratios = [0i16; 8];
-    ratios.copy_from_slice(&out[0x0c..0x14]);
+    let row = env::BAND_MATCH..env::BAND_MATCH + env::BAND_MATCH_ROW;
+    ratios.copy_from_slice(&out[row.clone()]);
     let src = ratios;
     let r = align_block_exp(&mut ratios, &src, &ratio_exp, 8) as u16;
-    out[0x0c..0x14].copy_from_slice(&ratios);
-    out[9] = en as i16;
+    out[row].copy_from_slice(&ratios);
+    out[env::ENERGY_EXP] = en as i16;
     r
 }
 
