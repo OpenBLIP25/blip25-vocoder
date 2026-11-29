@@ -5,8 +5,17 @@ use crate::engine::encode::pitch::pitch_select;
 use crate::engine::encode::state::{SPEC_ROW_WORDS, S_SPEC, S_SPEC_EXP};
 use crate::engine::fixed::{high16, mul_q15, norm64, read_i32, sar64, shl64, shl_sat, up16};
 use crate::engine::math::{log2_at_q, log2_q};
+use crate::engine::params::{P_CLASS, P_L, P_VOICE, P_W0};
 use crate::engine::quant::harmonic_dct;
 use crate::engine::vector::copy16;
+
+/// Word 8 of a parameter block (byte `+0x10`) — the first of its harmonic
+/// log magnitudes.
+const P_MAGS: usize = 8;
+
+/// Byte `+0x80` of the retained parameter block (`S_PREV_PARAMS`) — the
+/// smoothed fundamental [`smooth_peak`] keeps from frame to frame.
+const PREV_SMOOTHED_W0: usize = 0x80 / 2;
 
 /// The views of the encoder state that [`slot_analysis`] reads. The reference
 /// passes them as one block of pointers; each field's byte offset in that
@@ -54,7 +63,7 @@ pub(crate) struct SlotCtx<'a> {
 ///    path.
 /// 3. [`pitch_select`] picks among the five pitch candidates, using `slot` as
 ///    the candidate index and `1 - half` as the fallback, and its result is
-///    stored to `out[6]`, the fundamental word of the parameter block.
+///    stored to `out[P_W0]`, the fundamental word of the parameter block.
 ///
 /// Domain: `slot ± stride` must index `bands`; `slot` must be in `1..=3` for
 /// `pitch_select` (it reads the error of slot `slot + 1`) and at most 2 for
@@ -97,7 +106,7 @@ pub(crate) fn slot_analysis(
         slot,
         (1i32.wrapping_sub(half)) as i16,
     );
-    out[6] = p as i16;
+    out[P_W0] = p as i16;
 }
 
 /// Map eight band match scores to Q15 levels on a log scale, with an
@@ -189,9 +198,8 @@ fn slot_band_weights(
     let d = stride as i16 as i32;
     let m = &mags[(s as usize) * 8..][..8];
 
-    for j in 0..8 {
-        let v = m[j];
-        clamped[j] = if v < 1 { 1 } else { v };
+    for (c, &v) in clamped[..8].iter_mut().zip(m) {
+        *c = if v < 1 { 1 } else { v };
     }
 
     let mask16 = active_mask as i16 as i32;
@@ -370,19 +378,19 @@ fn log_weight8(out: &mut [i16], src: &[i32], shifts: &[i16]) {
 /// `par` is the parameter block, `slot` the half-frame index and `base` the
 /// frame's slot base; their 16-bit sum is the absolute slot number that
 /// selects the row of the spectrum matrix `spec` and its exponent in `exps`.
-/// `state` is the retained parameter block, whose word `0x40` holds
-/// [`smooth_peak`]'s smoothed fundamental.
+/// `state` is the retained parameter block, whose word [`PREV_SMOOTHED_W0`]
+/// holds [`smooth_peak`]'s smoothed fundamental.
 ///
-/// Only `slot == 0` does any work. The amplitude vector at `par[8..]`,
-/// `par[2] = L` words long, is produced in one of two ways:
+/// Only `slot == 0` does any work. The amplitude vector at `par[P_MAGS..]`,
+/// `par[P_L]` words long, is produced in one of two ways:
 ///
-/// * **class 2** (background level, `par[0] == 2`) copies it wholesale from
-///   `template[1..]`. No spectrum is consulted.
+/// * **class 2** (background level, `par[P_CLASS] == 2`) copies it wholesale
+///   from `template[1..]`. No spectrum is consulted.
 /// * otherwise [`slot_harmonic_levels`] integrates the slot's 129-bin
-///   spectrum over the harmonic bands implied by the fundamental in `par[6]`,
-///   adds `level_bias`, biases and clamps the result, and — when bit 0 of the
-///   voicing dibit map at `par[4..6]`, the lowest band's voiced bit, is set
-///   — runs [`smooth_peak`] over the lowest harmonics.
+///   spectrum over the harmonic bands implied by the fundamental in
+///   `par[P_W0]`, adds `level_bias`, biases and clamps the result, and — when
+///   bit 0 of the voicing dibit map at `par[P_VOICE]`, the lowest band's
+///   voiced bit, is set — runs [`smooth_peak`] over the lowest harmonics.
 ///
 /// After this the reference can pass the block to an optional per-slot
 /// callback, for either half-frame; nothing enables it, so this
@@ -402,15 +410,14 @@ pub(crate) fn slot_amplitudes(
     let abs = (base as u16).wrapping_add(slot as u16);
 
     if slot == 0 {
-        if par[0] == 2 {
-            let n = par[2];
-            copy16(&mut par[8..], &template[1..], n);
+        if par[P_CLASS] == 2 {
+            let n = par[P_L];
+            copy16(&mut par[P_MAGS..], &template[1..], n);
         } else {
-            let flags = ((par[5] as u16 as u32) << 16) | par[4] as u16 as u32;
-            let (step, n) = (par[6], par[2]);
-            let (_, tail) = par.split_at_mut(8);
+            let flags = ((par[P_VOICE + 1] as u16 as u32) << 16) | par[P_VOICE] as u16 as u32;
+            let (step, n) = (par[P_W0], par[P_L]);
             slot_harmonic_levels(
-                tail,
+                &mut par[P_MAGS..],
                 step,
                 n,
                 flags as i32,
@@ -435,7 +442,7 @@ pub(crate) fn slot_amplitudes(
 ///    saturation and clamps the result to `0x77ff`.
 /// 3. When bit 0 of `flags` is set, [`smooth_peak`] limits how far the
 ///    lowest harmonics of `out` fall below their upper neighbours and updates
-///    the smoothed fundamental held at `state[0x40]` (byte `+0x80`).
+///    the smoothed fundamental held at `state[PREV_SMOOTHED_W0]`.
 ///
 /// So the bias and clamp are unconditional while step 3 is not: the caller
 /// turns it on when the lowest band is voiced.
@@ -463,7 +470,7 @@ fn slot_harmonic_levels(
     );
     bias_clamp(out, n);
     if flags & 1 != 0 {
-        smooth_peak(out, &mut state[0x40], step);
+        smooth_peak(out, &mut state[PREV_SMOOTHED_W0], step);
     }
 }
 
@@ -510,12 +517,10 @@ pub(crate) fn harmonic_log_mags(
         return;
     }
 
-    let mut count = n as u32;
     let mut pos_hi = high16(acc0) as u16;
     let mut pos_lo = acc0 as u16;
-    let mut oi = 0usize;
 
-    loop {
+    for level in &mut out[..n as usize] {
         // The reference keeps the Q16 position split across two registers;
         // rejoined, the update is simply `pos += inc`.
         let base = (up16(pos_hi as i16) as u32) | (pos_lo as u32);
@@ -548,10 +553,10 @@ pub(crate) fn harmonic_log_mags(
         let last = mul_q15(v1, w1);
 
         let mut acc64 = (first as i64).wrapping_add(last as i64);
+        // The whole bins between the two ends.
         if (span as i16) > 1 {
-            let whole = span.wrapping_sub(1);
-            for k in 0..whole as usize {
-                acc64 = acc64.wrapping_add(read_i32(spec, 2 * (idx as usize + 1 + k)) as i64);
+            for k in 1..span as usize {
+                acc64 = acc64.wrapping_add(read_i32(spec, 2 * (idx as usize + k)) as i64);
             }
         }
 
@@ -564,17 +569,12 @@ pub(crate) fn harmonic_log_mags(
 
         let d = (spec_exp as u16).wrapping_sub(s as u16);
         let mant = high16(shifted);
-        out[oi] = if (d as i16) < -0x3b || mant == 0 {
+        *level = if (d as i16) < -0x3b || mant == 0 {
             -0x7800
         } else {
             (log2_at_q(mant, d.wrapping_add(0x1e) as i16, 5) as i16).wrapping_add(offset)
         };
 
-        oi += 1;
-        count -= 1;
-        if count == 0 {
-            break;
-        }
         pos_hi = next_hi;
         pos_lo = acc as u16;
     }
