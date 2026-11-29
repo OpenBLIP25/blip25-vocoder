@@ -4,6 +4,7 @@
 //! received with errors.
 
 use crate::engine::bfp::{div_norm, dot_norm64, ratio_q16, sqrt_to_exp};
+use crate::engine::decode::state::{PREV_FRAME_COUNTER, PREV_LEVEL};
 use crate::engine::fixed::{
     high16, norm_scan_or_zero, read_i32, shift32, shl_sat, up16, write_i32,
 };
@@ -71,7 +72,7 @@ pub(crate) fn first_half_params(dst: &mut [i16], cur: &[i16], prev: &[i16]) {
         return;
     }
 
-    let src = if prev[0x43] < 2 && prev[0] != 3 {
+    let src = if prev[PREV_FRAME_COUNTER] < 2 && prev[0] != 3 {
         prev
     } else {
         cur
@@ -141,25 +142,15 @@ fn average_neighbour_envelopes(dst: &mut [i16], p: &[i16], q: &[i16]) {
     interp_envelope(&mut a, dst[6], p[6], &p[8..], l as u16);
     interp_envelope(&mut b, dst[6], q[6], &q[8..], l as u16);
 
-    let mut i: i16 = 0;
-    while i < dst[2] {
-        let s = (b[i as usize] as i32).wrapping_add(a[i as usize] as i32) >> 1;
-        let mut v = s as i16;
-        v = v.clamp(-0x77ff, 0x77ff);
-        dst[8 + i as usize] = v;
-        i = i.wrapping_add(1);
+    let live = if l > 0 { l as usize } else { 0 };
+    for ((d, &x), &y) in dst[8..8 + live].iter_mut().zip(&a[..live]).zip(&b[..live]) {
+        let s = (y as i32).wrapping_add(x as i32) >> 1;
+        *d = (s as i16).clamp(-0x77ff, 0x77ff);
     }
 
-    let n = dst[2];
-    if n < 0x38 {
-        let pad = dst[7 + n as usize];
-        let mut k = (0x38u16.wrapping_sub(n as u16)) as u32;
-        let mut d = 8 + n as usize;
-        while k != 0 {
-            dst[d] = pad;
-            d += 1;
-            k -= 1;
-        }
+    if l < 0x38 {
+        let pad = dst[7 + l as usize];
+        dst[8 + l as usize..0x40].fill(pad);
     }
 }
 
@@ -320,10 +311,10 @@ pub(crate) fn suppress_spectral_peaks(
     let mean = div_norm(energy, e, den as i16, (0xf - sh as i32) as i16, &mut e);
     let rms = sqrt_to_exp((mean as i32) << 16, e, 4) as u16;
 
-    let t = prev[0x41] as i32;
+    let t = prev[PREV_LEVEL] as i32;
     let s0 = (t << 16).saturating_add(0xf800_0000u32 as i32);
     let s1 = s0.saturating_sub(((rms as i16) as i32) << 16);
-    prev[0x41] = if s1 < 0 {
+    prev[PREV_LEVEL] = if s1 < 0 {
         ((t.wrapping_mul(0xfae0)).wrapping_add(((rms as i16 as i32).wrapping_mul(0xa3d6)) >> 5)
             >> 16) as i16
     } else {
@@ -338,7 +329,7 @@ pub(crate) fn suppress_spectral_peaks(
     let mut curve = [0i16; 60];
     spread_hold_alt(&mut curve, 0x3c, &prev[8..]);
 
-    let tr = prev[0x41] as i32;
+    let tr = prev[PREV_LEVEL] as i32;
     let base = 0x2c00_0000i32.wrapping_sub(((err_1 as i32) << 27) >> 1);
     let floor0 = ((tr << 16).saturating_add(base) >> 16) as u16;
 
@@ -365,9 +356,7 @@ pub(crate) fn suppress_spectral_peaks(
     // -- stage 3: per-harmonic clamp ----------------------------------------
     let floor_q31 = ((floor0 as i16) as i32) << 16;
     let ratio_i = ratio as i32;
-    let mut i: u16 = 0;
-    loop {
-        let k = i.wrapping_add(1) as i16;
+    for k in 1..=l {
         let tilt6 = (((k as i32).wrapping_mul(0x60000)) >> 16) as i16 as i32;
         let tilt = (tilt6.wrapping_mul(cur[6] as i32) << 8) >> 16;
         let mut tilt = tilt as u16 as i32;
@@ -386,7 +375,8 @@ pub(crate) fn suppress_spectral_peaks(
         .wrapping_mul(2)
             >> 16) as u16 as i16 as i32;
 
-        let p = 8usize + (i as i16) as usize;
+        // Harmonic `k` is word `k - 1` of the envelope.
+        let p = 7usize + k as usize;
         let interp_q31 = interp << 16;
         let c = cur[p] as i32;
         let d1 = (c << 16).saturating_sub(interp_q31);
@@ -411,11 +401,6 @@ pub(crate) fn suppress_spectral_peaks(
                 cur[p] = ns;
                 cur[p] = ns.clamp(-0x77ff, 0x77ff);
             }
-        }
-
-        i = i.wrapping_add(1);
-        if (i as i16) >= l {
-            break;
         }
     }
 }

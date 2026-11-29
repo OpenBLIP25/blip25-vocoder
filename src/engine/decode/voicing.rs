@@ -6,6 +6,7 @@
 //! single pulse per half-frame, placed by the block's word 7).
 
 use crate::engine::bfp::div32_half;
+use crate::engine::decode::state::PREV_TRACK;
 use crate::engine::fixed::{high16, norm_scan_or_zero, read_i32, shift32, shl_sat, write_i32};
 use crate::engine::math::{log2_q, log2_q11};
 use crate::engine::params::{
@@ -85,7 +86,7 @@ pub(crate) fn voicing_decision(
         return;
     }
     let w0 = cur[6];
-    if !(prev[0x44] > 0 || cur_pat != 0 || !(0x3d63..=0x40b5).contains(&w0)) {
+    if !(prev[PREV_TRACK] > 0 || cur_pat != 0 || !(0x3d63..=0x40b5).contains(&w0)) {
         return;
     }
 
@@ -98,60 +99,39 @@ pub(crate) fn voicing_decision(
     let mut bit: u32 = 1;
     let mut mask: u32 = *mask_io as u32;
 
-    let mut k = (triads.wrapping_sub(1)) as u16; // band counter, tested as i16
-    if (k as i16) >= 0 {
-        let mut lo = (k as i16 as i32).wrapping_mul(3); // first harmonic of the band
-        let mut top = (k.wrapping_mul(3)) as u32; // one past the band's last harmonic
-        let mut hi: u32 = 0x38;
-        loop {
-            let prev_top = top;
-            // Peak of the band, seeded at -0x5000 — a floor, not a sentinel:
-            // a band entirely quieter than that scores as if it were at
-            // -0x5000. The scan runs downward and the comparison is strict, so
-            // ties keep the highest index; only the value is used, so the
-            // tie rule is not observable.
-            let mut peak: i16 = -0x5000;
-            let last = hi.wrapping_sub(1);
-            let mut c = last as u16;
-            while (c as i16 as i32) >= lo {
-                let v = cur[8 + (c as i16 as i32) as usize];
-                if peak < v {
-                    peak = v;
-                }
-                c = c.wrapping_sub(1);
-            }
-            let mut s = (((peak as i32) << 16).wrapping_sub(floor) >> 16) as i16;
-            if ((hi as u16 as i16 as i32) * 2) > (l as i32) && slope < 0 {
-                s = ((((slope as i32) << 16) >> 2).wrapping_add((s as i32) << 16) >> 16) as i16;
-            }
+    // Bands from the top down. `hi` is one past the band's last harmonic:
+    // 0x38 for the top band, the next band's first harmonic after that.
+    // `triads` is at most 12, so the top band starts no higher than 33.
+    let mut hi: usize = 0x38;
+    for k in (0..triads).rev() {
+        let lo = k as usize * 3;
+        let band = 8 + lo..8 + hi;
+        // Peak of the band, seeded at -0x5000 — a floor, not a sentinel: a
+        // band entirely quieter than that scores as if it were at -0x5000.
+        let peak = cur[band.clone()]
+            .iter()
+            .fold(-0x5000i16, |peak, &v| peak.max(v));
+        let mut s = (((peak as i32) << 16).wrapping_sub(floor) >> 16) as i16;
+        if (hi as i32 * 2) > (l as i32) && slope < 0 {
+            s = ((((slope as i32) << 16) >> 2).wrapping_add((s as i32) << 16) >> 16) as i16;
+        }
 
-            if s > level && ((bit as u16) & (mask as u16)) == 0 {
-                mask |= bit;
-                let mut j = last as u16;
-                while (j as i16 as i32) >= lo {
-                    let idx = 8 + (j as i16 as i32) as usize;
-                    let a = (cur[idx] as i32) << 16;
-                    let d = a.wrapping_sub(floor);
-                    let r = if ((d ^ a) & (!floor ^ d)) < 0 {
-                        0x7fff_ffffi32.wrapping_add((a < 0) as i32)
-                    } else {
-                        d
-                    };
-                    let v = high16(r);
-                    cur[idx] = v.clamp(-0x77ff, 0x77ff);
-                    j = j.wrapping_sub(1);
-                }
-            }
-
-            lo = lo.wrapping_sub(3);
-            bit = bit.wrapping_shl(1);
-            k = k.wrapping_sub(1);
-            hi = (prev_top as u16) as u32;
-            top = prev_top.wrapping_sub(3);
-            if (k as i16) < 0 {
-                break;
+        if s > level && ((bit as u16) & (mask as u16)) == 0 {
+            mask |= bit;
+            for w in &mut cur[band] {
+                let a = (*w as i32) << 16;
+                let d = a.wrapping_sub(floor);
+                let r = if ((d ^ a) & (!floor ^ d)) < 0 {
+                    0x7fff_ffffi32.wrapping_add((a < 0) as i32)
+                } else {
+                    d
+                };
+                *w = high16(r).clamp(-0x77ff, 0x77ff);
             }
         }
+
+        bit = bit.wrapping_shl(1);
+        hi = lo;
     }
 
     *mask_io = mask as u16;
@@ -193,20 +173,16 @@ pub(crate) fn voicing_decision(
 #[inline(never)]
 fn weighted_slope(v: &[i16], n: i16) -> i32 {
     let mut acc = 0i32;
-    let mut i = 0i16;
-    if n > 0 {
-        while i < n {
-            i += 1;
-            let w = high16(
-                ((n.wrapping_add(1) as i32).wrapping_mul(0x10000))
-                    .wrapping_add((i as i32).wrapping_mul(-0x20000)),
-            );
-            acc = acc.wrapping_add(
-                (w as i32)
-                    .wrapping_mul(v[(i - 1) as usize] as i32)
-                    .wrapping_mul(2),
-            );
-        }
+    for i in 1..=n {
+        let w = high16(
+            ((n.wrapping_add(1) as i32).wrapping_mul(0x10000))
+                .wrapping_add((i as i32).wrapping_mul(-0x20000)),
+        );
+        acc = acc.wrapping_add(
+            (w as i32)
+                .wrapping_mul(v[(i - 1) as usize] as i32)
+                .wrapping_mul(2),
+        );
     }
     let na = norm_scan_or_zero(acc) as u16 as u32;
     let sq = (n as i32).wrapping_mul(n as i32).wrapping_mul(2);
@@ -282,14 +258,13 @@ fn voicing_level(mant: i16, exp: i16, err_rate: i16, err_counts: &[i16]) -> i32 
 ///
 /// Reference routine: `0x10312620`.
 pub(crate) fn map_voicing_bits(bits: i16, nbands: i32, l: i16) -> u32 {
-    let mut acc: u32 = 0;
-    let mut ctr: i32 = 7;
-    let mut limit: i32 = 7;
+    let mut acc: u16 = 0;
+    let mut doubled: i32 = 0;
     let mut centre: i32 = 0x0c00_0000;
-    let mut doubled: i32;
-    let mut last: u16;
 
-    loop {
+    // `min_idx` is the lowest bit index the centre may select: 7 for the
+    // first centre, down to 0 for the last.
+    for min_idx in (0..8i32).rev() {
         let u = (high16(centre) as i32)
             .wrapping_mul(l as i32)
             .wrapping_sub(0xece6)
@@ -306,21 +281,14 @@ pub(crate) fn map_voicing_bits(bits: i16, nbands: i32, l: i16) -> u32 {
         };
 
         idx = nbands.wrapping_sub(idx >> 16).wrapping_sub(1);
-        if (idx as i16 as i32) < limit {
-            idx = ctr;
+        if (idx as i16 as i32) < min_idx {
+            idx = min_idx;
         }
-        ctr -= 1;
         centre = centre.wrapping_add(0x1000_0000);
         doubled = (acc as i32).wrapping_mul(2);
-        limit -= 1;
-        last = ((((bits as i32) >> (idx as u32 & 0x1f)) & 1) as u16) | (doubled as u16);
-        acc = last as u32;
-
-        if (ctr as u16) >= 0x8000 {
-            break;
-        }
+        acc = ((((bits as i32) >> (idx as u32 & 0x1f)) & 1) as u16) | (doubled as u16);
     }
-    ((high16(doubled) as u16 as u32) << 16) | last as u32
+    ((high16(doubled) as u16 as u32) << 16) | acc as u32
 }
 
 /// Derive a parameter block's pulse offset (word 7) from its voicing pattern

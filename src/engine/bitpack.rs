@@ -33,12 +33,12 @@ pub(crate) fn pack_bits_i16(bits: &[i16], n: i16) -> u16 {
 ///
 /// Reference routine: `0x10310280`.
 fn unpack_bits(word: i16, dst: &mut [i16], n: i16) -> i16 {
-    let mut w = word;
-    let mut i = n.wrapping_sub(1);
-    while i >= 0 {
-        dst[i as usize] = w & 1;
-        w >>= 1;
-        i -= 1;
+    if n > 0 {
+        let mut w = word;
+        for slot in dst[..n as usize].iter_mut().rev() {
+            *slot = w & 1;
+            w >>= 1;
+        }
     }
     n
 }
@@ -91,21 +91,18 @@ pub(crate) fn read_field(payload: &[i16], pos: &mut i32, n: i16) -> u16 {
 ///
 /// Reference routine: `0x10311b00`.
 pub(crate) fn unpack_nibbles(out: &mut [u16], n: i16, table: &[i16]) {
-    let mut remaining = n - 2;
+    // The row holds `n - 1` widths.
+    let count = if n > 1 { (n - 1) as usize } else { 0 };
     let tri = ((n as i32 - 9).wrapping_mul(n as i32 + 6) >> 1) as u32;
     let word0 = (tri as u16 as i16) >> 2;
     let mut nib = (tri & 0xffff).wrapping_add((word0 as u32).wrapping_mul(0xffff_fffc)) as i32;
     let mut next_word = word0 as i32 + 1;
     let shift0 = (((nib as u8) & 7) as u32) << 2;
     let mut bits: u16 = ((table[word0 as usize] as i32) >> shift0) as u16;
-    let mut oi = 0usize;
-    while remaining >= 0 {
-        let nibble = bits & 0xf;
+    for slot in &mut out[..count] {
+        *slot = bits & 0xf;
         bits = ((bits as i16) >> 4) as u16;
         nib += 1;
-        out[oi] = nibble;
-        oi += 1;
-        remaining -= 1;
         if (nib as i16) > 3 {
             let w = next_word as i16;
             next_word += 1;
@@ -147,12 +144,7 @@ pub(crate) fn imbe_bit_alloc(t: &mut [i16; 13]) {
     t[11] = 0;
     t[12] = 0;
 
-    let mut total = t[5].wrapping_add(t[4]);
-    t[2] = total;
-    for i in 0..7 {
-        total = total.wrapping_add(t[6 + i]);
-        t[2] = total;
-    }
+    t[2] = t[4..].iter().fold(0i16, |sum, &w| sum.wrapping_add(w));
 }
 
 /// Fill the AMBE frame's bit-allocation descriptor for sub-mode `mode`.
@@ -195,12 +187,7 @@ pub(crate) fn ambe_bit_alloc(t: &mut [i16; 13], mode: i16) {
         _ => {}
     }
 
-    let mut total = t[4].wrapping_add(t[5]);
-    t[2] = total;
-    for i in 0..7 {
-        total = total.wrapping_add(t[6 + i]);
-        t[2] = total;
-    }
+    t[2] = t[4..].iter().fold(0i16, |sum, &w| sum.wrapping_add(w));
 }
 
 /// Install a stream's bit-allocation descriptor and reset its previous-frame

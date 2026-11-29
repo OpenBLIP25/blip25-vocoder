@@ -301,9 +301,9 @@ fn code_amplitudes(
     out.copy_from_slice(&cur[8..8 + 0x38]);
     let mut mags = out;
     expand_prba_to_log_mags(&mut out, l, &mut prba, &mut mags, &lens, gain, cos_tbl);
-    for i in 0..0x38usize {
-        cur[8 + i] = if i < l as usize { out[i] } else { mags[i] };
-    }
+    let live = (l as usize).min(0x38);
+    cur[8..8 + live].copy_from_slice(&out[..live]);
+    cur[8 + live..0x40].copy_from_slice(&mags[live..]);
 
     sum_and_extend(&mut cur[8..], &pred, l);
 }
@@ -481,10 +481,10 @@ fn code_log_mag_residual(
     vec_add3_clamp(&mut cur[8..], &pred, l as u16, gain);
 
     if encode == 0 && l < 0x38 {
-        // Overlapping forward copy: the last live harmonic is replicated.
-        for i in 0..(0x38u16.wrapping_sub(l as u16)) as usize {
-            cur[8 + l as usize + i] = cur[7 + l as usize + i];
-        }
+        // The reference does this as an overlapping forward copy, which
+        // replicates the last live harmonic.
+        let last = cur[7 + l as usize];
+        cur[8 + l as usize..0x40].fill(last);
     }
     prev[0x42] = gain;
 }
@@ -577,33 +577,23 @@ fn attenuate_unvoiced_bands(
         off = off.wrapping_neg();
     }
 
-    let mut bands = triads_capped(nbits).wrapping_sub(1);
-    if bands < 0 {
-        return;
-    }
-
+    // Bands from the top down; `triads_capped` is at most 12, so the top band
+    // starts no higher than harmonic 33. Each word depends only on its own
+    // input, so the order within a band does not matter.
     let mut m = mask;
-    let mut lo = (bands as i32) * 3;
-    let mut idx: i16 = 0x37;
-    let mut cur: i32 = 0x37;
-    loop {
+    let mut hi = 0x38usize;
+    for band in (0..triads_capped(nbits)).rev() {
         let voiced = (m & 1) != 0;
         m >>= 1;
-        while lo <= cur {
-            let mut v = inp[cur as usize];
-            if !voiced {
-                let r = ((v as i32) << 16).saturating_sub((off as i32) << 16);
-                v = high16(r);
-                v = v.clamp(-0x7800, 0x77ff);
-            }
-            idx = idx.wrapping_sub(1);
-            out[cur as usize] = v;
-            cur = idx as i32;
+        let lo = band as usize * 3;
+        for (o, &x) in out[lo..hi].iter_mut().zip(&inp[lo..hi]) {
+            *o = if voiced {
+                x
+            } else {
+                let r = ((x as i32) << 16).saturating_sub((off as i32) << 16);
+                high16(r).clamp(-0x7800, 0x77ff)
+            };
         }
-        bands = bands.wrapping_sub(1);
-        lo -= 3;
-        if bands < 0 {
-            return;
-        }
+        hi = lo;
     }
 }

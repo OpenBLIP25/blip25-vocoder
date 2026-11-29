@@ -17,7 +17,7 @@ pub(crate) mod voicing;
 use crate::engine::bitpack::init_bit_alloc_and_prev_params;
 use crate::engine::decode::frame::{decode_frame_params, FrameTables};
 use crate::engine::decode::state::{
-    S_ALLOC, S_CTRL, S_FRAME_PARAMS, S_GIVEUP_PARAMS, S_HOLD_PARAMS, S_NOISE, S_NOMINAL_N,
+    N_RING, S_ALLOC, S_CTRL, S_FRAME_PARAMS, S_GIVEUP_PARAMS, S_HOLD_PARAMS, S_NOISE, S_NOMINAL_N,
     S_PREV_PARAMS, S_SHAPE_EXP, S_TONE_CODE, S_TONE_LEVEL, S_TRACKED_W0,
 };
 use crate::engine::decode::synth::dec_synth_subframe;
@@ -76,11 +76,10 @@ pub(crate) fn dec_init(state: &mut [i16], mode: i16) {
     init_param_block(&mut state[S_HOLD_PARAMS..]);
     init_param_block(&mut state[S_GIVEUP_PARAMS..]);
 
-    for i in 0..0x54usize {
-        let mut seed = state[S_NOISE];
-        rand_step(&mut seed);
-        state[S_NOISE] = seed;
-        state[S_NOISE + 1 + i] = seed;
+    let (seed, ring) = state[S_NOISE..].split_at_mut(N_RING);
+    for slot in &mut ring[..0x54] {
+        rand_step(&mut seed[0]);
+        *slot = seed[0];
     }
 
     let (lo, hi) = state.split_at_mut(S_ALLOC);

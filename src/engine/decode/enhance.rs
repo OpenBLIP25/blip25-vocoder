@@ -102,14 +102,9 @@ pub(crate) fn refine_mags(state: &mut [i16]) {
     let mut exps = [0i16; 56];
     let mut mags = [0i16; 56];
 
-    if l > 0 {
-        let e0 = state[66];
-        for i in 0..l as usize {
-            exps[i] = e0;
-            mags[i] = state[8 + i];
-        }
-    }
-    let u9 = l_raw;
+    let live = if l > 0 { l as usize } else { 0 };
+    exps[..live].fill(state[66]);
+    mags[..live].copy_from_slice(&state[8..8 + live]);
 
     let f0 = state[6];
     let acc = (l as i32).wrapping_mul(f0 as i32).wrapping_mul(0x2000);
@@ -139,32 +134,28 @@ pub(crate) fn refine_mags(state: &mut [i16]) {
     // The common exponent is kept apart from `exps[0]`, so harmonic 0 is
     // rescaled like every other one.
     let mut max = exps[0];
-    if (u9 as i16) > 1 {
-        for &e in &exps[1..u9 as usize] {
+    if l > 1 {
+        for &e in &exps[1..live] {
             max = max.max(e);
         }
     }
 
-    if (u9 as i16) > 0 {
-        let mut i = 0i16;
-        loop {
-            let v = (mags[i as usize] as u16 as i32) << 16;
-            let d = exps[i as usize].wrapping_sub(max);
-            let r = if d < 0 {
-                if d < -0x1e {
-                    mags[i as usize] >> 15
-                } else {
-                    ((v >> (d.wrapping_neg() as u32 & 0x1f)) >> 16) as i16
-                }
+    for ((slot, &m), &e) in state[8..8 + live]
+        .iter_mut()
+        .zip(&mags[..live])
+        .zip(&exps[..live])
+    {
+        let v = (m as u16 as i32) << 16;
+        let d = e.wrapping_sub(max);
+        *slot = if d < 0 {
+            if d < -0x1e {
+                m >> 15
             } else {
-                (v.wrapping_shl(d as u32) >> 16) as i16
-            };
-            state[8 + i as usize] = r;
-            i += 1;
-            if i >= state[2] {
-                break;
+                ((v >> (d.wrapping_neg() as u32 & 0x1f)) >> 16) as i16
             }
-        }
+        } else {
+            (v.wrapping_shl(d as u32) >> 16) as i16
+        };
     }
     state[66] = max;
 }
@@ -439,15 +430,12 @@ fn harmonic_energy_and_corr(
     let mut phase = step;
     let mut acc: i64 = 0;
     if (n as i16) > 0 {
-        for i in 0..n as usize {
+        let n = n as usize;
+        for (slot, &a) in cos_out[..n].iter_mut().zip(&amps[..n]) {
             let ti = high16(phase) as i32;
             let c = cos_tbl[ti as usize];
-            cos_out[i] = c;
-            let sq = high16(
-                (amps[i] as i32)
-                    .wrapping_mul(amps[i] as i32)
-                    .wrapping_mul(2),
-            );
+            *slot = c;
+            let sq = high16((a as i32).wrapping_mul(a as i32).wrapping_mul(2));
             acc = acc.wrapping_add((sq as i32).wrapping_mul(c as i32).wrapping_mul(2) as i64);
             phase = phase.wrapping_add(step);
         }
@@ -587,13 +575,10 @@ fn shape_by_headroom(
     let t = (thresh as i32) << 16;
     let g = scale as i32;
 
-    let count = (n as u16).wrapping_sub(lo as u16);
-    for k in 0..count as usize {
-        let i = (lo as u16 as usize).wrapping_add(k);
-        let a = shift32(
-            (reference[i] as i32).wrapping_mul(g).wrapping_mul(2),
-            sh_scale,
-        );
+    // `lo < n` here, which also makes `lo` non-negative.
+    let bins = lo as usize..n as usize;
+    for (bin, &r) in spec[bins.clone()].iter_mut().zip(&reference[bins]) {
+        let a = shift32((r as i32).wrapping_mul(g).wrapping_mul(2), sh_scale);
         let margin = shift32(t, sh_thresh).wrapping_sub(a);
 
         let gain: i16 = if margin == 0 {
@@ -605,7 +590,7 @@ fn shape_by_headroom(
             let s1 = sqrt_norm(margin, &mut ex);
             ex = ex.wrapping_add(*exp);
             let arg = (high16(s1) as i32)
-                .wrapping_mul(spec[i] as i32)
+                .wrapping_mul(*bin as i32)
                 .wrapping_mul(2);
             let s2 = sqrt_norm(arg, &mut ex);
             if ex < 2 {
@@ -615,7 +600,7 @@ fn shape_by_headroom(
             }
         };
 
-        spec[i] = high16((spec[i] as i32).wrapping_mul(gain as i32).wrapping_mul(2));
+        *bin = high16((*bin as i32).wrapping_mul(gain as i32).wrapping_mul(2));
     }
 
     *exp = exp.wrapping_add(1);
@@ -723,29 +708,16 @@ fn build_spectrum_history(state: &mut [i16], src: &[i16], n: i16) {
     copy16(&mut state[0x14..], src, n);
 
     let mut acc = up16(src[(n - 1) as usize]);
-    let first = n.wrapping_add(1);
-    if first < 0x41 {
-        let count = (0x41u32.wrapping_sub(n as u32 + 1) & 0xffff) as usize;
-        for at in (0x13 + first as usize..).take(count) {
+    if n < 0x40 {
+        for slot in &mut state[0x14 + n as usize..0x54] {
             acc = acc.saturating_add(0xfa3b_0000u32 as i32);
-            state[at] = high16(acc);
+            *slot = high16(acc);
         }
     }
 
-    let end = n as i32 + 0x14;
-    if 0x41 < end {
-        let mut read = 0x52usize;
-        let mut i = 0x41i32;
-        let mut s = 0x41i16;
-        loop {
-            let v = state[read];
-            read -= 1;
-            s = s.wrapping_add(1);
-            state[0x13 + i as usize] = v;
-            i = s as i32;
-            if i >= end {
-                break;
-            }
+    if n > 0x2d {
+        for j in 0..(n - 0x2d) as usize {
+            state[0x54 + j] = state[0x52 - j];
         }
     }
 

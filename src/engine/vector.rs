@@ -63,12 +63,11 @@ pub(crate) fn copy16_dir(dst: &mut [i16], src: &mut [i16], n: i16, store: bool) 
     if n <= 0 {
         return 0;
     }
-    for i in 0..n as usize {
-        if store {
-            src[i] = dst[i];
-        } else {
-            dst[i] = src[i];
-        }
+    let len = n as usize;
+    if store {
+        src[..len].copy_from_slice(&dst[..len]);
+    } else {
+        dst[..len].copy_from_slice(&src[..len]);
     }
     n
 }
@@ -103,14 +102,15 @@ pub(crate) fn snap32<'a>(buf: &'a mut [i32], src: &[i32]) -> &'a [i32] {
 /// Reference routine: `0x10311e00`.
 pub(crate) fn vsub_sat(a: &mut [i16], b: &[i16], n: u16) {
     if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let mut v = a[i] as i32 - b[i] as i32;
+        let n = n as usize;
+        for (x, &y) in a[..n].iter_mut().zip(&b[..n]) {
+            let mut v = *x as i32 - y as i32;
             if v >= 0x8000 {
                 v = 0x7fff;
             } else if v < -0x7fff {
                 v = -0x7fff;
             }
-            a[i] = v as i16;
+            *x = v as i16;
         }
     }
 }
@@ -123,8 +123,9 @@ pub(crate) fn vsub_sat(a: &mut [i16], b: &[i16], n: u16) {
 /// Reference routine: `0x1030ff10`.
 pub(crate) fn vec_add_scalar(dst: &mut [i16], src: &[i16], val: i16, n: u16) {
     if val != 0 && (n as i16) > 0 {
-        for i in 0..n as usize {
-            dst[i] = src[i].wrapping_add(val);
+        let n = n as usize;
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d = s.wrapping_add(val);
         }
     }
 }
@@ -141,12 +142,13 @@ pub(crate) fn vec_add3_clamp(a: &mut [i16], b: &[i16], n: u16, k: i16) {
     if (n as i16) <= 0 {
         return;
     }
-    for i in 0..n as usize {
-        let s = (((a[i] as i32) << 16) >> 2)
-            .wrapping_add(((b[i] as i32) << 16) >> 2)
+    let n = n as usize;
+    for (x, &y) in a[..n].iter_mut().zip(&b[..n]) {
+        let s = (((*x as i32) << 16) >> 2)
+            .wrapping_add(((y as i32) << 16) >> 2)
             .wrapping_add(((k as i32) << 16) >> 2);
         let v = high16(shl_sat(s, 2));
-        a[i] = if v >= 0x7800 {
+        *x = if v >= 0x7800 {
             0x77ff
         } else if v < -0x7800 {
             -0x7800
@@ -169,9 +171,10 @@ pub(crate) fn vec_add3_clamp(a: &mut [i16], b: &[i16], n: u16, k: i16) {
 /// Reference routine: `0x10317280`.
 pub(crate) fn scale_vec(dst: &mut [i16], src: &[i16], n: i16, coef: i16) {
     if n > 0 {
-        for i in 0..n as usize {
-            let p = (src[i] as i32).wrapping_mul(coef as i32).wrapping_mul(2);
-            dst[i] = high16(p);
+        let n = n as usize;
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            let p = (s as i32).wrapping_mul(coef as i32).wrapping_mul(2);
+            *d = high16(p);
         }
     }
 }
@@ -197,12 +200,13 @@ pub(crate) fn scale_vec_shift(
         return;
     }
     let s = exp_in.wrapping_sub(exp_out);
-    for i in 0..n as usize {
-        let p = (src[i] as i32).wrapping_mul(coef as i32).wrapping_mul(2);
+    let n = n as usize;
+    for (d, &x) in dst[..n].iter_mut().zip(&src[..n]) {
+        let p = (x as i32).wrapping_mul(coef as i32).wrapping_mul(2);
         // The reference's deep-right arm stores `(p >> 31) as i16`, which is
         // 0 or -1 — the same two values `high16(p >> 31)` produces, so its
         // three arms are one `shift32`.
-        dst[i] = high16(shift32(p, s));
+        *d = high16(shift32(p, s));
     }
 }
 
@@ -250,11 +254,11 @@ pub(crate) fn scale_bias_vec(v: &mut [i16], num: i32, n: i16, coef: i16) {
 /// Reference routine: `0x103111b0`.
 pub(crate) fn sum_and_extend(a: &mut [i16], b: &[i16], n: u16) {
     if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let s = (((b[i] as i32) << 16) >> 1).wrapping_add(((a[i] as i32) << 16) >> 1);
-            let mut v = (shl_sat(s, 1) >> 16) as i16;
-            v = v.clamp(-0x7800, 0x77ff);
-            a[i] = v;
+        let n = n as usize;
+        for (x, &y) in a[..n].iter_mut().zip(&b[..n]) {
+            let s = (((y as i32) << 16) >> 1).wrapping_add(((*x as i32) << 16) >> 1);
+            let v = (shl_sat(s, 1) >> 16) as i16;
+            *x = v.clamp(-0x7800, 0x77ff);
         }
     }
     let n = n as i16;
@@ -284,9 +288,9 @@ pub(crate) fn reciprocal_vec(dst: &mut [i16], src: &[i16], exp_in: i32, shift: i
         ((0x8000u32) << ((shift as u8) & 0x1f) as u32) as i32
     };
     if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let s = src[i];
-            dst[i] = if s == 0 {
+        let n = n as usize;
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d = if s == 0 {
                 0x7fff
             } else {
                 div32_half(num, s) as i16
@@ -345,9 +349,10 @@ pub(crate) fn norm_exp_max_tagged(vals: &[i16], tags: &[i16], from: i16, to: i16
     let mut best: u32 = 0;
     if from < to {
         let count = to.wrapping_sub(from) as u16 as usize;
-        for i in (from as usize)..(from as usize + count) {
-            let scaled = ((vals[i] as i32) << 16) as u32;
-            if tags[i] == tag && (best as i32) < (scaled as i32) {
+        let span = (from as usize)..(from as usize + count);
+        for (&v, &t) in vals[span.clone()].iter().zip(&tags[span]) {
+            let scaled = ((v as i32) << 16) as u32;
+            if t == tag && (best as i32) < (scaled as i32) {
                 best = scaled;
             }
         }
@@ -372,9 +377,10 @@ pub(crate) fn norm_exp_max_tagged(vals: &[i16], tags: &[i16], from: i16, to: i16
 pub(crate) fn peak_exp_unflagged(vals: &[i16], flags: &[i16], n: i16) -> i32 {
     let mut best: i32 = 0;
     if n > 0 {
-        for i in 0..n as usize {
-            let v = (vals[i] as i32).wrapping_mul(0x10000);
-            if flags[i] == 0 && best < v {
+        let n = n as usize;
+        for (&x, &flag) in vals[..n].iter().zip(&flags[..n]) {
+            let v = (x as i32).wrapping_mul(0x10000);
+            if flag == 0 && best < v {
                 best = v;
             }
         }
@@ -515,15 +521,16 @@ pub(crate) fn round_block_i32(dst: &mut [i16], exp_dst: i32, src: &[i32], exp_sr
         return;
     }
     let sh = (exp_src.wrapping_sub(exp_dst)) as i16;
-    for i in 0..n as usize {
-        let v = shl_sat(src[i], sh);
+    let n = n as usize;
+    for (d, &x) in dst[..n].iter_mut().zip(&src[..n]) {
+        let v = shl_sat(x, sh);
         let s = v.wrapping_add(0x8000);
         let s = if ((s ^ v) & s) < 0 {
             (0x7fff_ffffu32).wrapping_add((v < 0) as u32) as i32
         } else {
             s
         };
-        dst[i] = high16(s);
+        *d = high16(s);
     }
 }
 
@@ -537,8 +544,9 @@ pub(crate) fn round_block_i32(dst: &mut [i16], exp_dst: i32, src: &[i32], exp_sr
 pub(crate) fn scale_block_exp(dst: &mut [i16], src: &[i16], n: u16, e_from: i32, e_to: i32) {
     if (n as i16) > 0 {
         let s = e_from.wrapping_sub(e_to) as i16;
-        for i in 0..n as usize {
-            dst[i] = (shl_sat((src[i] as i32) << 16, s) >> 16) as i16;
+        let n = n as usize;
+        for (d, &x) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d = (shl_sat((x as i32) << 16, s) >> 16) as i16;
         }
     }
 }
@@ -571,8 +579,9 @@ pub(crate) fn shift_copy16(dst: &mut [i16], src: &[i16], n: u16, sh: i16) {
     if (n as i16) <= 0 {
         return;
     }
-    for i in 0..n as usize {
-        dst[i] = high16(shift32((src[i] as i32) << 16, sh));
+    let n = n as usize;
+    for (d, &x) in dst[..n].iter_mut().zip(&src[..n]) {
+        *d = high16(shift32((x as i32) << 16, sh));
     }
 }
 
@@ -592,9 +601,10 @@ pub(crate) fn align_to_max_exp(dst: &mut [i32], src: &[i32], exps: &[i16], n: u1
     let mx = vec_max(exps, n as i16);
     let mut last = 0i32;
     if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let v = shift32(src[i], exps[i].wrapping_sub(mx));
-            dst[i] = v;
+        let n = n as usize;
+        for ((d, &x), &e) in dst[..n].iter_mut().zip(&src[..n]).zip(&exps[..n]) {
+            let v = shift32(x, e.wrapping_sub(mx));
+            *d = v;
             last = v;
         }
     }
@@ -613,12 +623,13 @@ pub(crate) fn align_to_max_exp(dst: &mut [i32], src: &[i32], exps: &[i16], n: u1
 pub(crate) fn align_block_exp(dst: &mut [i16], src: &[i16], exps: &[i16], n: i16) -> i16 {
     let m = vec_max(exps, n);
     if n > 0 {
-        for i in 0..n as u16 as usize {
-            let v = (src[i] as i32) << 16;
-            let sh = exps[i].wrapping_sub(m);
-            dst[i] = if sh < 0 {
+        let n = n as u16 as usize;
+        for ((d, &x), &e) in dst[..n].iter_mut().zip(&src[..n]).zip(&exps[..n]) {
+            let v = (x as i32) << 16;
+            let sh = e.wrapping_sub(m);
+            *d = if sh < 0 {
                 if sh < -0x1e {
-                    src[i] >> 15
+                    x >> 15
                 } else {
                     high16(v >> ((-sh) as u32 & 0x1f))
                 }
@@ -650,16 +661,17 @@ pub(crate) fn block_add_sat(
     if (n as i16) > 0 {
         let sh_a = exp_a - max_exp;
         let sh_b = exp_b - max_exp;
-        for i in 0..n as usize {
-            let ua = shift32(a[i], sh_a) as u32;
-            let ub = shift32(b[i], sh_b) as u32;
+        let n = n as usize;
+        for ((d, &x), &y) in dst[..n].iter_mut().zip(&a[..n]).zip(&b[..n]) {
+            let ua = shift32(x, sh_a) as u32;
+            let ub = shift32(y, sh_b) as u32;
             let sum = ua.wrapping_add(ub);
             let res = if (((sum ^ ub) & (sum ^ ua)) as i32) < 0 {
                 (((ua as i32) < 0) as u32).wrapping_add(0x7fff_ffff)
             } else {
                 sum
             };
-            dst[i] = res as i32;
+            *d = res as i32;
         }
     }
     max_exp
@@ -676,8 +688,9 @@ pub(crate) fn block_add_sat(
 pub(crate) fn acc_add_shifted(src: &[i32], e_src: i16, acc: &mut [i32], e_acc: i16, n: u16) {
     if (n as i16) > 0 {
         let sh = e_src.wrapping_sub(e_acc);
-        for i in 0..n as usize {
-            acc[i] = acc[i].wrapping_add(shift32(src[i], sh));
+        let n = n as usize;
+        for (a, &x) in acc[..n].iter_mut().zip(&src[..n]) {
+            *a = a.wrapping_add(shift32(x, sh));
         }
     }
 }
@@ -776,24 +789,13 @@ pub(crate) fn vec_max(v: &[i16], n: i16) -> i16 {
 ///
 /// Reference routine: `0x10317590`.
 pub(crate) fn argmax(a: &[i16], n: i16) -> i16 {
-    let mut idx: i16 = 1;
     let mut max = a[0];
-    let mut prev: i16 = 0;
     let mut best: i16 = 0;
-    if n > 1 {
-        let mut p = 0usize;
-        loop {
-            p += 1;
-            best = prev;
-            if max < a[p] {
-                max = a[p];
-                best = idx;
-            }
-            idx += 1;
-            prev = best;
-            if idx >= n {
-                break;
-            }
+    for i in 1..n {
+        let v = a[i as usize];
+        if max < v {
+            max = v;
+            best = i;
         }
     }
     best
@@ -877,10 +879,11 @@ pub(crate) fn cplx_mag_sq_x2(dst: &mut [i32], src: &[i16], n: i16) {
     if n <= 0 {
         return;
     }
-    for i in 0..n as usize {
-        let re = src[2 * i] as i32;
-        let im = src[2 * i + 1] as i32;
-        dst[i] = re
+    let n = n as usize;
+    for (d, pair) in dst[..n].iter_mut().zip(src[..2 * n].chunks_exact(2)) {
+        let re = pair[0] as i32;
+        let im = pair[1] as i32;
+        *d = re
             .wrapping_mul(re)
             .wrapping_add(im.wrapping_mul(im))
             .wrapping_mul(2);

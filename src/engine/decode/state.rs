@@ -103,8 +103,57 @@ pub(crate) const S_SHAPE_EXP: usize = 0x7c2 / 2;
 pub(crate) const S_TONE_SEQ: usize = 0x7c4 / 2;
 
 // ---------------------------------------------------------------------------
+// Inside the voiced-synthesis state at `S_VOICED`
+// ---------------------------------------------------------------------------
+//
+// Words 0..0xa8 are the overlap buffer: 84 samples of 32 bits.
+
+/// `+0x150` — the 32-bit phase accumulator, in Q16 pitch cycles.
+pub(crate) const V_PHASE: usize = 0x150 / 2;
+
+/// `+0x154` — mantissa of the last pitch-cycle onset's position, carried
+/// into the next half-frame. Its exponent is [`V_ONSET_EXP`].
+pub(crate) const V_ONSET_POS: usize = 0x154 / 2;
+
+/// `+0x156` — exponent of [`V_ONSET_POS`].
+pub(crate) const V_ONSET_EXP: usize = 0x156 / 2;
+
+/// `+0x15a` — the 0x38 per-harmonic phase terms. In the state block this is
+/// [`S_PHASE_TERMS`].
+pub(crate) const V_PHASE_TERMS: usize = 0x15a / 2;
+
+/// `+0x1ca` — block exponent of the wavetable at [`V_TABLE`].
+pub(crate) const V_TABLE_EXP: usize = 0x1ca / 2;
+
+/// `+0x1cc` — the 0x101-word wavetable: one pitch cycle in 256 samples, with
+/// the first sample repeated at the end.
+pub(crate) const V_TABLE: usize = 0x1cc / 2;
+
+// ---------------------------------------------------------------------------
+// Inside the noise state at `S_NOISE`
+// ---------------------------------------------------------------------------
+//
+// Word 0 is the noise generator's seed.
+
+/// `+0x002` — the 0x54-word excitation ring, refilled from the generator.
+pub(crate) const N_RING: usize = 1;
+
+/// `+0x0aa` — the 0x54-word overlap history: the tail of the last noise
+/// block. Its block exponent is [`N_HISTORY_EXP`].
+pub(crate) const N_HISTORY: usize = 0x0aa / 2;
+
+/// `+0x152` — block exponent of [`N_HISTORY`].
+pub(crate) const N_HISTORY_EXP: usize = 0x152 / 2;
+
+// ---------------------------------------------------------------------------
 // Inside the previous-frame block at `S_PREV_PARAMS`
 // ---------------------------------------------------------------------------
+
+/// `+0x82` — a slow tracker of the frame's RMS log magnitude, kept by
+/// `suppress_spectral_peaks`: it moves 2 % of the way towards a frame's RMS
+/// while that RMS is above the tracker less `0x800`, and otherwise decays by
+/// 20 a frame. It starts at `0x3800`.
+pub(crate) const PREV_LEVEL: usize = 0x82 / 2;
 
 /// `+0x86` — frames since the block was last written by a payload decoder.
 /// `copy_params_padded` zeroes it on every decoded frame and the frame

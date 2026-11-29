@@ -2,6 +2,7 @@
 //! domain, inverse-transformed and overlap-added.
 
 use crate::engine::bfp::sqrt_norm;
+use crate::engine::decode::state::{N_HISTORY, N_HISTORY_EXP, N_RING};
 use crate::engine::fft::{inverse_real_fft, rfft_forward};
 use crate::engine::fixed::{high16, rand_step, shift32, shl_sat};
 use crate::engine::vector::{
@@ -50,14 +51,9 @@ pub(crate) fn synthesise_noise_subframe(
 ) {
     let mut log2n: i32 = 8;
     if n > 0x80 {
-        let mut k: i32 = 8;
-        loop {
-            log2n = k + 1;
-            let probe = 1i32 << (k & 0x1f);
-            k = log2n;
-            if probe >= n as i32 {
-                break;
-            }
+        log2n = 9;
+        while (1i32 << (log2n - 1)) < n as i32 {
+            log2n += 1;
         }
     }
     // 16-bit `shl`: a count of 16 or more shifts the one clean out.
@@ -72,11 +68,11 @@ pub(crate) fn synthesise_noise_subframe(
 
     let mut spec = [0i16; 256];
     let exp_out = if params[0] == 3 {
-        fill16(&mut st[1..], 0, 0x54);
+        fill16(&mut st[N_RING..], 0, 0x54);
         fill16(&mut spec, 0, 0x100);
         0
     } else {
-        let (seed, ring) = st.split_at_mut(1);
+        let (seed, ring) = st.split_at_mut(N_RING);
         window_overlap(&mut spec, &mut seed[0], ring, &win, n as u16, fftlen);
         let mut e = rfft_forward(&mut spec, 0, log2n as i16, 0) as u16 as i16;
         shape_noise_bands(&mut spec, &mut e, fftlen, params, flags, zero_head, n);
@@ -87,12 +83,12 @@ pub(crate) fn synthesise_noise_subframe(
         inverse_real_fft(&mut spec, e as u16 as i32, log2n, 0) as u16 as i16
     };
 
-    let (head, tail) = st.split_at_mut(0xa9);
+    let (head, tail) = st.split_at_mut(N_HISTORY_EXP);
     overlap_add_noise(
         acc,
         &spec,
         exp_out,
-        &mut head[0x55..],
+        &mut head[N_HISTORY..],
         &mut tail[0],
         &win,
         n,
@@ -122,48 +118,29 @@ fn window_overlap(
     total: i16,
 ) {
     let cnt = n as i16;
+    let len = n as usize;
     if cnt > 0 {
-        for i in 0..n as usize {
-            out[i] = high16((ring[i] as i32).wrapping_mul(win[i] as i32).wrapping_mul(2));
+        for ((o, &r), &w) in out[..len].iter_mut().zip(&ring[..len]).zip(&win[..len]) {
+            *o = high16((r as i32).wrapping_mul(w as i32).wrapping_mul(2));
         }
     }
-    let ni = cnt as i32;
-    let mut kept = 0i16;
-    let mut refill = true;
-    if 0x54 - ni > 0 {
-        let mut j = 0i32;
-        loop {
-            kept += 1;
-            ring[j as usize] = ring[(j + ni) as usize];
-            j = kept as i32;
-            if j >= 0x54 - ni {
-                break;
-            }
-        }
-        if kept > 0x53 {
-            refill = false;
-        }
+
+    // Move the ring down by `n` and refill the words that vacates.
+    let kept = if cnt < 0x54 {
+        ring.copy_within(cnt as usize..0x54, 0);
+        (0x54 - cnt) as usize
+    } else {
+        0
+    };
+    for slot in &mut ring[kept..0x54] {
+        rand_step(seed);
+        *slot = *seed;
     }
-    if refill {
-        let mut p = kept as usize;
-        let mut left = (0x54i16.wrapping_sub(kept)) as u16;
-        loop {
-            rand_step(seed);
-            ring[p] = *seed;
-            p += 1;
-            left = left.wrapping_sub(1);
-            if left == 0 {
-                break;
-            }
-        }
-    }
+
     if cnt > 0 {
-        for i in 0..n as usize {
-            out[n as usize + i] = high16(
-                (ring[i] as i32)
-                    .wrapping_mul(win[n as usize - i] as i32)
-                    .wrapping_mul(2),
-            );
+        let falling = win[1..=len].iter().rev();
+        for ((o, &r), &w) in out[len..2 * len].iter_mut().zip(&ring[..len]).zip(falling) {
+            *o = high16((r as i32).wrapping_mul(w as i32).wrapping_mul(2));
         }
     }
     let tail = (total as i32).wrapping_sub((n as i32).wrapping_mul(2)) as i16;
@@ -265,8 +242,7 @@ fn shape_noise_bands(
         // `src[..2*cnt]`, and those words are re-copied for every band that
         // uses them, so stale contents are never read.
         let mut src = [0i16; 112];
-        let mut i: i16 = 0;
-        loop {
+        for i in 0..st[2] {
             acc = acc.wrapping_add(step);
             let prev = idx;
             let mut cur = (acc >> 16) as i16;
@@ -313,10 +289,6 @@ fn shape_noise_bands(
                 unvoiced_bands = unvoiced_bands.wrapping_add(1);
             }
             ptr += (cnt as isize) * 2;
-            i = i.wrapping_add(1);
-            if i >= st[2] {
-                break;
-            }
         }
     }
 

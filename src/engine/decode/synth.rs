@@ -141,9 +141,7 @@ pub(crate) fn dec_synth_subframe(
         weight_harmonics_by_freq_sq(params, state[S_TRACKED_W0]);
         refine_mags(params);
     } else if state[S_ALLOC] == 1 {
-        let (hold_lo, hold) = state.split_at(S_HOLD_PARAMS);
-        let _ = hold_lo;
-        retune_tone_from_prev(params, &mut tags, hold);
+        retune_tone_from_prev(params, &mut tags, &state[S_HOLD_PARAMS..]);
     } else {
         tone_frame_fixup(params, cos_tbl);
     }
@@ -214,9 +212,8 @@ fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
     if n <= 0 {
         return;
     }
-    for i in 0..n as usize {
-        let x = src[i];
-
+    let n = n as usize;
+    for (d, &x) in dst[..n].iter_mut().zip(&src[..n]) {
         // A 64-bit accumulator with two saturating stores.
         let acc1 = (mul_q15(state[1], 0x78ab) as i64) - (state[0] as i64) + (x as i64);
         let sat1 = acc1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -237,6 +234,6 @@ fn resonator3(dst: &mut [i32], src: &[i32], state: &mut [i32], n: i16) {
         let out = acc3.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
         state[3] = out;
-        dst[i] = out;
+        *d = out;
     }
 }
