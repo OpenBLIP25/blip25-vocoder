@@ -4,9 +4,9 @@
 use crate::engine::encode::envelope::spectral_envelope_frame;
 use crate::engine::encode::filterbank::subband_filterbank;
 use crate::engine::encode::state::{
-    sp, RING_ANALYSIS, SPEC_ROW_WORDS, S_HIGH_BAND_ACTIVE, S_RING, S_RING_WORDS, S_SPEC,
-    S_SPEC_EXP, S_SPEC_ROW1, S_SPEC_ROW2, S_SPEC_WORDS, S_SUBBAND, S_SUBBAND_WORDS, S_TONE_TRK,
-    S_TONE_TRK_WORDS, S_TRACKERS, S_TRACKERS_WORDS,
+    lvl, sp, RING_ANALYSIS, SPEC_ROW_WORDS, S_DC_BLOCKER, S_HIGH_BAND_ACTIVE, S_RING, S_RING_WORDS,
+    S_SPEC, S_SPEC_EXP, S_SPEC_ROW1, S_SPEC_ROW2, S_SPEC_WORDS, S_SUBBAND, S_SUBBAND_WORDS,
+    S_TONE_TRK, S_TONE_TRK_WORDS, S_TRACKERS, S_TRACKERS_WORDS,
 };
 use crate::engine::encode::subband::subband_analysis_step;
 use crate::engine::encode::tone::{tone_class_half_frame, ToneTables, TONE_BANDS};
@@ -40,6 +40,31 @@ pub(crate) struct FrontEndTables<'a> {
     pub tone: ToneTables<'a>,
 }
 
+/// Slots of the input high-pass's six-word `i32` memory ([`S_DC_BLOCKER`]),
+/// in the terms of [`dc_blocker`]'s two recursions.
+mod dc {
+    /// `x[n-1]`, the previous scaled input.
+    pub const X1: usize = 0;
+    /// `y1[n-1]`, the first stage's previous output, saturated.
+    pub const Y1_1: usize = 1;
+    /// A second copy of `y1[n-1]`; the second stage reads this one.
+    pub const Y1_1B: usize = 2;
+    /// `Y[n-1]`, the second stage's previous output.
+    pub const Y_1: usize = 3;
+    /// `y1[n-2]`.
+    pub const Y1_2: usize = 4;
+    /// `Y[n-2]`.
+    pub const Y_2: usize = 5;
+    /// Words of memory.
+    pub const WORDS: usize = 6;
+}
+
+/// Words in one filter-bank output row: two 40-band outputs.
+const FB_ROW_WORDS: usize = 0x50;
+
+/// Bands one filter-bank output holds.
+const FB_BANDS: usize = 0x28;
+
 /// Take one half-frame of new audio and run the whole analysis front end over
 /// it.
 ///
@@ -49,7 +74,8 @@ pub(crate) struct FrontEndTables<'a> {
 ///    (`+0x13a4`) shifts down by `nsamp` words and the new audio lands at the
 ///    top. Unless bit `0x100` of `flags` is set, the audio is filtered on the
 ///    way in by [`dc_blocker`], whose six-word `i32` memory is the first
-///    twelve words of the state block; with the bit set the samples are
+///    twelve words of the state block (`S_DC_BLOCKER`); with the bit set the
+///    samples are
 ///    copied straight through and the filter memory is not touched.
 ///
 /// 2. **The spectrum rows age.** The three `0x102`-word rows at `S_SPEC`,
@@ -96,9 +122,10 @@ pub(crate) fn front_end(
     half: i16,
     t: &FrontEndTables<'_>,
 ) {
-    // 1a. age the ring. `0x17f - nsamp` is formed in 16 bits and the copy
-    // count is signed, so a `nsamp` past the ring length copies nothing.
-    let keep = (0x17fu16.wrapping_sub(nsamp as u16)) as i16;
+    // 1a. age the ring. The ring length less `nsamp` is formed in 16 bits and
+    // the copy count is signed, so a `nsamp` past the ring length copies
+    // nothing.
+    let keep = ((S_RING_WORDS as u16).wrapping_sub(nsamp as u16)) as i16;
     if keep > 0 {
         let src = S_RING + (nsamp as usize);
         st.copy_within(src..src + keep as usize, S_RING);
@@ -111,16 +138,16 @@ pub(crate) fn front_end(
             st[at..at + nsamp as usize].copy_from_slice(&pcm[..nsamp as usize]);
         }
     } else {
-        let mut mem = [0i32; 6];
+        let mut mem = [0i32; dc::WORDS];
         for (k, m) in mem.iter_mut().enumerate() {
-            *m = read_i32(st, 2 * k);
+            *m = read_i32(st, S_DC_BLOCKER + 2 * k);
         }
         let n = nsamp.max(0) as usize;
         // Filter straight into the ring: `pcm` cannot alias the state, so no
         // scratch is needed.
         dc_blocker(&mut mem, &mut st[at..at + n], pcm, nsamp as u16);
         for (k, m) in mem.iter().enumerate() {
-            write_i32(st, 2 * k, *m);
+            write_i32(st, S_DC_BLOCKER + 2 * k, *m);
         }
     }
 
@@ -233,69 +260,69 @@ pub(crate) fn front_end(
 /// The output stage multiplies `Y` by `0x78aa` (Q15), shifts left by 2 with
 /// saturation, adds `0x8000` with saturation and takes the high word.
 ///
-/// `st` is the six-word `i32` memory `[x[n-1], y1[n-1], y1[n-1], Y[n-1],
-/// y1[n-2], Y[n-2]]`; slots 1 and 2 hold the same value, as in the reference.
-/// `n` is a signed 16-bit count: a non-positive `n` does nothing at all, the
-/// memory included, and `n` must not exceed 84, the size of the intermediate
-/// buffer.
+/// `st` is the six-word `i32` memory, laid out as [`dc`] names it:
+/// `[x[n-1], y1[n-1], y1[n-1], Y[n-1], y1[n-2], Y[n-2]]`. `Y1_1` and `Y1_1B`
+/// hold the same value, as in the reference. `n` is a signed 16-bit count: a
+/// non-positive `n` does nothing at all, the memory included, and `n` must
+/// not exceed 84, the size of the intermediate buffer.
 ///
 /// Reference routine: `0x1030fa40`.
 fn dc_blocker(st: &mut [i32], out: &mut [i16], src: &[i16], n: u16) {
+    if (n as i16) <= 0 {
+        return;
+    }
+    let n = n as usize;
     let mut tmp = [0i32; 84];
-    if (n as i16) > 0 {
-        for i in 0..n as usize {
-            tmp[i] = ((src[i] as i32) << 16) >> 2;
-        }
+    let tmp = &mut tmp[..n];
+
+    for (t, &x) in tmp.iter_mut().zip(&src[..n]) {
+        *t = ((x as i32) << 16) >> 2;
     }
 
-    if (n as i16) > 0 {
-        let mut y1p = st[1];
-        let mut y1p2 = st[4];
-        let mut y_p = st[3];
-        let mut y1b = st[2];
-        let mut y_p2 = st[5];
+    let mut y1p = st[dc::Y1_1];
+    let mut y1p2 = st[dc::Y1_2];
+    let mut y_p = st[dc::Y_1];
+    let mut y1b = st[dc::Y1_1B];
+    let mut y_p2 = st[dc::Y_2];
 
-        for slot in tmp.iter_mut().take(n as usize) {
-            let a = y1b;
-            let b = y_p;
-            let x = *slot;
+    for slot in tmp.iter_mut() {
+        let a = y1b;
+        let b = y_p;
+        let x = *slot;
 
-            let prod = mul_q15((y1p as u32) as i32, 0x78ab);
-            let xprev = st[0];
-            let v = (prod as i64) - (xprev as i64) + (x as i64);
-            let y1 = sat64(v);
-            st[0] = x;
+        let prod = mul_q15((y1p as u32) as i32, 0x78ab);
+        let xprev = st[dc::X1];
+        let v = (prod as i64) - (xprev as i64) + (x as i64);
+        let y1 = sat64(v);
+        st[dc::X1] = x;
 
-            let v2 = v + (y1p2 as i64) - 2 * (a as i64)
-                + 2 * (mul_q15((b as u32) as i32, 0x7c20) as i64)
-                - (mul_q15((y_p2 as u32) as i32, 0x78af) as i64);
-            y1p2 = a;
-            let y = sat64(v2);
-            *slot = y;
+        let v2 = v + (y1p2 as i64) - 2 * (a as i64)
+            + 2 * (mul_q15((b as u32) as i32, 0x7c20) as i64)
+            - (mul_q15((y_p2 as u32) as i32, 0x78af) as i64);
+        y1p2 = a;
+        let y = sat64(v2);
+        *slot = y;
 
-            y1b = y1;
-            y1p = y1;
-            y_p = y;
-            y_p2 = b;
-        }
-        st[2] = y1p;
-        st[3] = y_p;
-        st[1] = y1p;
-        st[4] = y1p2;
-        st[5] = y_p2;
+        y1b = y1;
+        y1p = y1;
+        y_p = y;
+        y_p2 = b;
     }
+    st[dc::Y1_1B] = y1p;
+    st[dc::Y_1] = y_p;
+    st[dc::Y1_1] = y1p;
+    st[dc::Y1_2] = y1p2;
+    st[dc::Y_2] = y_p2;
 
-    if (n as i16) > 0 {
-        for i in 0..n as usize {
-            let v = shl_sat(mul_q15((tmp[i] as u32) as i32, 0x78aa), 2);
-            let r = v.wrapping_add(0x8000);
-            let r = if ((r ^ v) & r) < 0 {
-                (0x7fff_ffffu32).wrapping_add((v < 0) as u32) as i32
-            } else {
-                r
-            };
-            out[i] = high16(r);
-        }
+    for (o, &t) in out[..n].iter_mut().zip(tmp.iter()) {
+        let v = shl_sat(mul_q15((t as u32) as i32, 0x78aa), 2);
+        let r = v.wrapping_add(0x8000);
+        let r = if ((r ^ v) & r) < 0 {
+            (0x7fff_ffffu32).wrapping_add((v < 0) as u32) as i32
+        } else {
+            r
+        };
+        *o = high16(r);
     }
 }
 
@@ -401,14 +428,12 @@ pub(crate) fn apply_sym_window(
         in_fwd = h + 1;
         fwd += 1;
     }
-    if h > 0 {
-        for j in 0..h {
-            let c = win[(h - 1 - j) as usize];
-            out[fwd as usize] = mul_round(input[(in_fwd + j) as usize], c);
-            fwd += 1;
-            out[bwd as usize] = mul_round(input[(h - 1 - j) as usize], c);
-            bwd -= 1;
-        }
+    for j in 0..h {
+        let c = win[(h - 1 - j) as usize];
+        out[fwd as usize] = mul_round(input[(in_fwd + j) as usize], c);
+        fwd += 1;
+        out[bwd as usize] = mul_round(input[(h - 1 - j) as usize], c);
+        bwd -= 1;
     }
     fill16(&mut out[fwd as usize..], 0, len.wrapping_sub(count));
 }
@@ -540,7 +565,7 @@ fn analyse_frame(
 /// passes its `half`). [`frame_band_voicing`] works on copies of the
 /// `sp::BANDS` block, the eight words at `sp::MID` and the first `sp::TRK_V`
 /// words of the tracker, which are written back afterwards; its last
-/// argument is the high-band activity flag at byte `+0x180` of `cfg`.
+/// argument is the high-band activity flag, `lvl::HIGH_BAND_ACTIVE` of `cfg`.
 ///
 /// **Then the filter-bank history ages and two new outputs are taken.** The
 /// three 80-word rows at `sp::FB` (`+0x72e`, `+0x7ce`, `+0x86e`) move up one
@@ -549,7 +574,7 @@ fn analyse_frame(
 /// word `2·(0x72 − advance)` and 40 words later, so they overlap by half —
 /// are copied into `work` and run through [`subband_filterbank`] at exponent
 /// 15. Each writes 40 sub-band amplitudes into its half of the newest row,
-/// and the two block exponents go to `+0x90e` and `+0x910`.
+/// and the two block exponents go to the newest pair at `sp::FB_EXP`.
 ///
 /// Domain: `advance <= 0x72` so the ring index is non-negative; the ring must
 /// hold `2·(0x72 − advance) + 0x78` words; `work` at least 258 words, of which
@@ -591,29 +616,39 @@ fn analyse_frame_spectrum(
         bands.copy_from_slice(&sp[sp::BANDS..sp::BANDS + sp::BANDS_N]);
         mid.copy_from_slice(&sp[sp::MID..sp::MID + 8]);
         out.copy_from_slice(&sp[sp::TRK..sp::TRK + sp::TRK_V]);
-        frame_band_voicing(&mut bands, &mut mid, sp, &mut out, cfg[0x180 / 2]);
+        frame_band_voicing(
+            &mut bands,
+            &mut mid,
+            sp,
+            &mut out,
+            cfg[lvl::HIGH_BAND_ACTIVE],
+        );
         sp[sp::BANDS..sp::BANDS + sp::BANDS_N].copy_from_slice(&bands);
         sp[sp::MID..sp::MID + 8].copy_from_slice(&mid);
         sp[sp::TRK..sp::TRK + sp::TRK_V].copy_from_slice(&out);
     }
 
     // Age the three filter-bank rows and their exponent pairs, oldest first.
-    let mut row = sp::FB + 2 * 0x50;
-    let mut ew = sp::FB_EXP + 4;
-    for _ in 0..2 {
-        sp.copy_within(row - 0x50..row, row);
-        sp[ew] = sp[ew - 2];
-        sp[ew + 1] = sp[ew - 1];
-        row -= 0x50;
-        ew -= 2;
+    for k in (1..3).rev() {
+        let row = sp::FB + k * FB_ROW_WORDS;
+        sp.copy_within(row - FB_ROW_WORDS..row, row);
+        let exps = sp::FB_EXP + 2 * k;
+        sp.copy_within(exps - 2..exps, exps);
     }
 
-    // Two 80-sample filter-bank inputs, 40 samples apart.
-    let mut at = (0x72i16.wrapping_sub(advance)).wrapping_mul(2);
+    // Two 80-sample filter-bank inputs, 40 samples apart. The ring position
+    // is formed in 16 bits.
+    let first = (0x72i16.wrapping_sub(advance)).wrapping_mul(2);
     for half in 0..2 {
-        copy16(work, &ring[at as i32 as usize..], 0x50);
-        let e = subband_filterbank(&mut sp[sp::FB + 0x28 * half..], work, 0xf, fb_win, 0x28);
+        let at = first.wrapping_add((FB_BANDS * half) as i16);
+        copy16(work, &ring[at as i32 as usize..], FB_ROW_WORDS as i16);
+        let e = subband_filterbank(
+            &mut sp[sp::FB + FB_BANDS * half..],
+            work,
+            0xf,
+            fb_win,
+            FB_BANDS as i32,
+        );
         sp[sp::FB_EXP + half] = e as i16;
-        at = at.wrapping_add(0x28);
     }
 }

@@ -163,7 +163,7 @@ pub(crate) fn tone_class_half_frame(
 ///
 /// 1. [`detect_dual_tone`] — a *pair* of tones, one from each of two
 ///    frequency groups. Its hysteresis input is the previously latched class
-///    held at `st[4]`.
+///    held at `trk::LAST`.
 /// 2. [`detect_signalling_tone`] — a single isolated spectral peak.
 /// 3. [`tone_detect`] — the four fixed-band tones.
 ///
@@ -217,7 +217,7 @@ fn classify_frame_tone(
     if detect_dual_tone(
         &mut cls,
         result,
-        st[4] as u16,
+        st[trk::LAST] as u16,
         energy,
         exp,
         offset,
@@ -255,7 +255,7 @@ fn classify_frame_tone(
 ///
 /// The algorithm, in order:
 ///
-/// 1. **Gate on the latched class.** `st[4]` (byte `+8`) is the last class
+/// 1. **Gate on the latched class.** `trk::LAST` is the last class
 ///    the tracker emitted. `0xff` — nothing latched — always proceeds;
 ///    otherwise only a single-tone class (`5 ..= 0x7a`, which is the tone's
 ///    peak bin) is considered, and anything else returns 0 immediately.
@@ -272,8 +272,8 @@ fn classify_frame_tone(
 ///    same way. So the two levels are "energy in the peak" and "everything
 ///    else".
 /// 5. **Smoothing.** If the latched class is within one bin of this peak,
-///    both levels are blended with the retained values at `st[0xb]` and
-///    `st[0xc]` by [`tone_smooth`] — so a genuine steady tone accumulates
+///    both levels are blended with the retained values at `trk::TONE_LEVEL`
+///    and `trk::REST_LEVEL` by [`tone_smooth`] — so a genuine steady tone accumulates
 ///    confidence over frames while a moving spectral peak never does. A bin
 ///    difference of `-0x8000` counts as "not near".
 /// 6. **Threshold on the difference.** `delta = peak_level - floor_level`,
@@ -295,8 +295,8 @@ fn classify_frame_tone(
 /// smoothed levels are retained in `st`, and 1 is returned. Every rejection
 /// returns 0 and leaves `st` untouched.
 ///
-/// Domain: `spec` at least 125 bins; `st` at least 13 words (bytes `+8`,
-/// `+0x16`, `+0x18`).
+/// Domain: `spec` at least 125 bins; `st` at least 13 words (it reads `trk::LAST`
+/// and both smoothed levels).
 ///
 /// Reference routine: `0x10316bf0`.
 fn detect_signalling_tone(
@@ -310,7 +310,7 @@ fn detect_signalling_tone(
     ref_exp: i32,
     high_band_active: i16,
 ) -> i32 {
-    let cls = st[4];
+    let cls = st[trk::LAST];
     if cls != 0x00ff && !(5..=0x7a).contains(&cls) {
         return 0;
     }
@@ -359,7 +359,7 @@ fn detect_signalling_tone(
     }
 
     // 5. smooth against the retained levels when the peak has not moved
-    let cls = st[4];
+    let cls = st[trk::LAST];
     let (mut lp, mut lf) = (lvl_peak, lvl_floor);
     if cls >= 5 {
         let dd = peak.wrapping_sub(cls);
@@ -369,8 +369,8 @@ fn detect_signalling_tone(
             (dd as i32).abs() < 2
         };
         if near {
-            lp = tone_smooth(st[0xb], lp);
-            lf = tone_smooth(st[0xc], lf);
+            lp = tone_smooth(st[trk::TONE_LEVEL], lp);
+            lf = tone_smooth(st[trk::REST_LEVEL], lf);
         }
     }
 
@@ -400,8 +400,8 @@ fn detect_signalling_tone(
     *peak_out = peak;
     result[0] = 0xb000u16 as i16;
     result[1] = log_amp_clamped(mant, pexp as u16 as i32, offset) as i16;
-    st[0xc] = lf;
-    st[0xb] = lp;
+    st[trk::REST_LEVEL] = lf;
+    st[trk::TONE_LEVEL] = lp;
     1
 }
 
@@ -439,7 +439,7 @@ fn clamp_level(v: i16) -> i16 {
 ///
 /// The bands come from `tbl` ([`TONE_BANDS`]); the tone identity is
 /// `0xa0 + index`.
-/// If the state already holds an identity in `0xa0..=0xa3` (word `state[4]`,
+/// If the state already holds an identity in `0xa0..=0xa3` (`trk::LAST`,
 /// byte `+0x08`) that band is re-tested, giving hysteresis; otherwise
 /// [`pick_best_band`] picks the strongest of the four.
 ///
@@ -468,7 +468,7 @@ fn clamp_level(v: i16) -> i16 {
 /// On acceptance `*id` gets the identity, both words of `mag` get
 /// `hi16((band_log << 16) - 0x3ff0001)` — the log level shifted into the
 /// transmitted amplitude's origin — and the two smoothing memories at
-/// `state[0xb]` / `state[0xc]` (bytes `+0x16` / `+0x18`) are updated.
+/// `trk::TONE_LEVEL` / `trk::REST_LEVEL` are updated.
 ///
 /// `exp` and `ref_exp` are block exponents; `offset` is the log-domain origin
 /// forwarded to [`log_amp_clamped`]. `energy` must be indexable to bin 22
@@ -486,7 +486,7 @@ fn tone_detect(
     ref_exp: i32,
     tbl: &[i16],
 ) -> u16 {
-    let latched = state[4];
+    let latched = state[trk::LAST];
     let band = if !(0xa0..0xa4).contains(&latched) {
         let mut best = 0i16;
         pick_best_band(&mut best, 4, energy, tbl, 3);
@@ -543,14 +543,14 @@ fn tone_detect(
     ) as i16;
 
     // --- 3. continuity smoothing (0xdffe / 0x2000 are unsigned Q16) -------
-    if ident == state[4] {
+    if ident == state[trk::LAST] {
         m1 = high16(
-            (state[0xb] as i32)
+            (state[trk::TONE_LEVEL] as i32)
                 .wrapping_mul(0xdffe)
                 .wrapping_add(((m1 as i32).wrapping_add(4)).wrapping_shl(13)),
         );
         m2 = high16(
-            (state[0xc] as i32)
+            (state[trk::REST_LEVEL] as i32)
                 .wrapping_mul(0xdffe)
                 .wrapping_add(((m2 as i32).wrapping_add(4)).wrapping_shl(13)),
         );
@@ -577,8 +577,8 @@ fn tone_detect(
     let v = high16(((m1 as i32).wrapping_shl(16)).wrapping_sub(0x03ff_0001));
     mag[0] = v;
     mag[1] = v;
-    state[0xb] = m1;
-    state[0xc] = m2;
+    state[trk::TONE_LEVEL] = m1;
+    state[trk::REST_LEVEL] = m2;
     1
 }
 
@@ -600,82 +600,43 @@ fn tone_detect(
 ///
 /// Reference routine: `0x10315cc0`.
 fn pick_best_band(out: &mut i16, count: i16, energy: &[i32], pairs: &[i16], split: i16) {
-    let mut best: u32 = 0xffff_ffff;
-    let mut best_saved: u32 = 0xffff_ffff;
+    let mut best: i32 = -1;
     let mut best_idx: i16 = 0;
-    let mut idx: i16 = 0;
-    let mut span: i16 = 0;
-    if count > 0 {
+    for idx in 0..count {
+        let pair = 2 * idx as usize;
+        let first = pairs[pair];
+        // The span and both bin counts are formed in 16 bits.
+        let span = pairs[pair + 1].wrapping_sub(first);
+        let first = first as i32;
         let split32 = split as i32;
-        let mut pi = 0usize;
-        loop {
-            let start = pairs[pi] as i32;
-            let mut sum_lo: u32 = 0;
-            span = (((pairs[pi + 1] as i32)
-                .wrapping_mul(0x10000)
-                .wrapping_add(start.wrapping_mul(-0x10000)) as u32)
-                >> 16) as i16;
-            let mut len = split32 + span as i32;
-            let mut cnt = ((len.wrapping_mul(0x10000) >> 16) as u32) & 0xffff;
-            let mut sum_hi: i32 = 0;
-            if (len as i16) > 0 {
-                let mut k = start as usize;
-                loop {
-                    let val = energy[k] as u32;
-                    k += 1;
-                    let (s, carry) = sum_lo.overflowing_add(val);
-                    sum_lo = s;
-                    sum_hi = sum_hi
-                        .wrapping_add(val as i32 >> 0x1f)
-                        .wrapping_add(carry as i32);
-                    cnt -= 1;
-                    best = best_saved;
-                    if cnt == 0 {
-                        break;
-                    }
-                }
-            }
-            let mut acc = (sum_lo >> 3) | ((sum_hi as u32) << 0x1d);
-            if split < span {
-                len = (span as i32)
-                    .wrapping_mul(0x10000)
-                    .wrapping_add(split32.wrapping_mul(-0x10000));
-                let mut cnt2 = ((len >> 16) as u32) & 0xffff;
-                sum_lo = 0;
-                sum_hi = 0;
-                if (((len as u32) >> 16) as i16) > 0 {
-                    let mut k = (split32 + start) as usize;
-                    loop {
-                        let val = energy[k] as u32;
-                        k += 1;
-                        let (s, carry) = sum_lo.overflowing_add(val);
-                        sum_lo = s;
-                        sum_hi = sum_hi
-                            .wrapping_add(val as i32 >> 0x1f)
-                            .wrapping_add(carry as i32);
-                        cnt2 -= 1;
-                        if cnt2 == 0 {
-                            break;
-                        }
-                    }
-                }
-                acc = acc.wrapping_sub((sum_lo >> 3) | ((sum_hi as u32) << 0x1d));
-                best = best_saved;
-            }
-            if (best as i32) <= (acc as i32) {
-                best = acc;
-                best_saved = acc;
-                best_idx = idx;
-            }
-            idx += 1;
-            pi += 2;
-            span = best_idx;
-            if idx >= count {
-                break;
-            }
+
+        let mut score = bin_sum_div8(energy, first, (split32 + span as i32) as i16);
+        if split < span {
+            let interior = bin_sum_div8(energy, first + split32, span.wrapping_sub(split));
+            score = score.wrapping_sub(interior);
+        }
+        if best <= score as i32 {
+            best = score as i32;
+            best_idx = idx;
         }
     }
-    *out = span;
+    *out = best_idx;
+}
+
+/// The sum of `n` bins of `energy` starting at bin `first`, accumulated in 64
+/// bits, divided by 8 and truncated to 32 bits.
+///
+/// `n` is a signed 16-bit count: a non-positive `n` sums nothing and gives 0.
+fn bin_sum_div8(energy: &[i32], first: i32, n: i16) -> u32 {
+    if n <= 0 {
+        return 0;
+    }
+    let first = first as usize;
+    let sum: i64 = energy[first..first + n as usize]
+        .iter()
+        .map(|&v| v as i64)
+        .sum();
+    ((sum as u64) >> 3) as u32
 }
 
 /// Decide whether a short spectral window is concentrated in one place.
@@ -707,17 +668,11 @@ fn spread_test(thr: i16, exp0: i32, v: &[i16], exp1: i32, n: i16) -> bool {
     let sq = m1.wrapping_mul(m1).wrapping_mul(2);
 
     let mut s2: u32 = 0;
-    if n > 1 {
-        let mut w: i16 = 1;
-        loop {
-            let i = w as usize;
-            let ww = w.wrapping_mul(w);
-            w = w.wrapping_add(1);
-            s2 = s2.wrapping_add((ww as i32).wrapping_mul(v[i] as i32).wrapping_mul(2) as u32);
-            if w >= n {
-                break;
-            }
-        }
+    for w in 1..n {
+        // The squared weight is formed in 16 bits.
+        let ww = w.wrapping_mul(w);
+        let term = (ww as i32).wrapping_mul(v[w as usize] as i32);
+        s2 = s2.wrapping_add(term.wrapping_mul(2) as u32);
     }
     let sh2: u32 = if s2 == 0 {
         0
@@ -1001,19 +956,8 @@ fn peak_test(
     let mut result = false;
     if gate > 0 {
         let mut acc: i32 = 0;
-        if n > 1 {
-            let mut mult: i32 = 1;
-            let mut idx = 0usize;
-            let mut cnt = (n - 1) as u16;
-            loop {
-                idx += 1;
-                acc = acc.wrapping_add((a[idx] as i32).wrapping_mul(mult).wrapping_mul(2));
-                mult += 1;
-                cnt = cnt.wrapping_sub(1);
-                if cnt == 0 {
-                    break;
-                }
-            }
+        for k in 1..n as i32 {
+            acc = acc.wrapping_add((a[k as usize] as i32).wrapping_mul(k).wrapping_mul(2));
         }
         let shift = exp - ref_exp;
         if shift < 0 {
@@ -1058,31 +1002,21 @@ fn argmax_block_sum(
     offs: &[i16],
     win: u16,
 ) {
-    let mut idx: i16 = 0;
     let mut top: u32 = 0;
-    let mut out_idx: i16 = 0;
-    let mut ret: u32 = 0;
-    let mut k: i16 = 0;
-    while k < ncand {
-        let mut acc: i64 = 0;
-        if (win as i16) > 0 {
-            let base = offs[k as usize] as isize;
-            for j in 0..win as isize {
-                acc = acc.wrapping_add(table[(base + j) as usize] as i64);
-                idx = out_idx;
-            }
-        }
-        let v = ((acc as u64) >> 3) as u32;
+    let mut top_idx: i16 = 0;
+    for k in 0..ncand {
+        let v = if (win as i16) > 0 {
+            bin_sum_div8(table, offs[k as usize] as i32, win as i16)
+        } else {
+            0
+        };
         if (top as i32) <= (v as i32) {
             top = v;
-            idx = k;
-            out_idx = k;
+            top_idx = k;
         }
-        k += 1;
-        ret = top;
     }
-    *best = ret;
-    *best_idx = idx;
+    *best = top;
+    *best_idx = top_idx;
 }
 
 /// Sum two five-bin runs of an energy spectrum and return both at one shared
