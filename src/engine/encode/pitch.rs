@@ -12,50 +12,124 @@ use crate::engine::fixed::{
 };
 use crate::engine::vector::{argmax, sum_bands, sum_i16};
 
+/// Word offsets inside the seven-word pitch-continuity tracker, which sits at
+/// byte `+0x62c` of the encoder state. [`pitch_continuity_update`] owns it.
+mod tracker {
+    /// `+0x62c` — mantissa of the pitch trend, the frame-to-frame change.
+    pub const TREND: usize = 0;
+    /// `+0x62e` — exponent of the pitch trend.
+    pub const TREND_EXP: usize = 1;
+    /// `+0x630` — the smoothed pitch (`S_PITCH_TARGET`).
+    pub const SMOOTHED: usize = 2;
+    /// `+0x632` — the long-term pitch mean.
+    pub const MEAN: usize = 3;
+    /// `+0x634` — the prediction of the next frame's pitch.
+    pub const PREDICTED: usize = 4;
+    /// `+0x636` — confidence in the prediction: `0x7fff` when it was just
+    /// re-based, decaying by 0.9 per frame after that.
+    pub const CONFIDENCE: usize = 5;
+    /// `+0x638` — count of consecutive frames whose pitch moved by less than
+    /// 15 %.
+    pub const STABLE_RUN: usize = 6;
+}
+
+/// Word offsets inside the ten-word pitch history at byte `+0x63a` of the
+/// encoder state (`S_PITCH_CAND`, `sp::MID`): the pitch at five half-frame
+/// slots followed by the voicing ratio (Q15, small means voiced) at the same
+/// five. Slot 0 is the current frame, 1 the mid-frame, 2 the previous frame,
+/// 3 the previous mid-frame and 4 two frames back.
+pub(super) mod hist {
+    /// Slots in each of the two histories.
+    pub const SLOTS: usize = 5;
+    /// `+0x63a` — the current frame's pitch, and the base of the pitch slots.
+    pub const PITCH: usize = 0;
+    /// `+0x63c` — the mid-frame pitch.
+    pub const PITCH_MID: usize = 1;
+    /// `+0x63e` — the previous frame's pitch.
+    pub const PITCH_PREV: usize = 2;
+    /// `+0x644` — the current frame's voicing ratio (`S_PITCH_ERR`), and the
+    /// base of the ratio slots.
+    pub const RATIO: usize = 5;
+    /// `+0x646` — the mid-frame voicing ratio.
+    pub const RATIO_MID: usize = 6;
+    /// `+0x648` — the previous frame's voicing ratio.
+    pub const RATIO_PREV: usize = 7;
+}
+
+/// Word offsets inside the ten-word scratch state of the harmonic
+/// least-squares fit ([`refine_pitch_by_harmonics`], [`update_ratio_accum`]).
+/// Each quantity is a mantissa followed by its exponent.
+mod fit {
+    /// The running estimate of the fundamental.
+    pub const EST: usize = 0;
+    pub const EST_EXP: usize = 1;
+    /// The current harmonic's weight.
+    pub const WEIGHT: usize = 2;
+    pub const WEIGHT_EXP: usize = 3;
+    /// The current harmonic's measured position.
+    pub const POS: usize = 4;
+    pub const POS_EXP: usize = 5;
+    /// The numerator accumulator, `Σ k·w·p`.
+    pub const NUM: usize = 6;
+    pub const NUM_EXP: usize = 7;
+    /// The denominator accumulator, `Σ k²·w`.
+    pub const DEN: usize = 8;
+    pub const DEN_EXP: usize = 9;
+}
+
+/// Word offsets inside the four bin edges [`band_edges`] writes.
+mod edge {
+    /// Lower edge of the whole harmonic band.
+    pub const BAND_LO: usize = 0;
+    /// Upper edge of the whole harmonic band.
+    pub const BAND_HI: usize = 1;
+    /// Lower edge of the band's central half.
+    pub const CENTRE_LO: usize = 2;
+    /// Upper edge of the band's central half.
+    pub const CENTRE_HI: usize = 3;
+}
+
 /// One frame of fundamental tracking: find the fundamental, guard against an
 /// octave error, update the continuity tracker, and publish the mid-frame
 /// pitch/voicing pair.
 ///
 /// Pitch values here are the fundamental in 1/512ths of a `corr` bin.
 /// `track` is the seven-word continuity state that [`pitch_continuity_update`]
-/// owns; this routine reads words 2 (smoothed pitch), 4 (predicted pitch),
-/// 5 (prediction confidence) and 6 (stable-run count), and clears word 6
-/// when `first` is zero. `par` is a ten-word parameter block holding two
-/// histories:
+/// owns ([`tracker`] names its words); this routine reads the smoothed pitch,
+/// the predicted pitch, the prediction confidence and the stable-run count,
+/// and clears the stable-run count when `first` is zero. `par` is the
+/// ten-word pitch history ([`hist`] names its words), holding two rows:
 ///
-/// | word | 0 | 1 | 2 | 3 | 4 |
+/// | slot | 0 | 1 | 2 | 3 | 4 |
 /// |---|---|---|---|---|---|
-/// | pitch | current | mid-frame | previous | previous mid-frame | two back |
-///
-/// | word | 5 | 6 | 7 | 8 | 9 |
-/// |---|---|---|---|---|---|
-/// | voicing | current | mid-frame | previous | previous mid-frame | two back |
+/// | [`hist::PITCH`] | current | mid-frame | previous | previous mid-frame | two back |
+/// | [`hist::RATIO`] | current | mid-frame | previous | previous mid-frame | two back |
 ///
 /// The voicing words are unvoiced ratios in Q15: small means voiced.
 ///
 /// Flow:
 ///
-/// 1. Both histories shift down one frame (`[4]←[2]`, `[3]←[1]`, `[2]←[0]` and
-///    `[9]←[7]`, `[8]←[6]`, `[7]←[5]`), oldest first so nothing is clobbered.
+/// 1. Both histories shift down one frame (slot 4 from slot 2, 3 from 1 and
+///    2 from 0), oldest first so nothing is clobbered.
 /// 2. `first` is the previous frame's band-voicing bitmap; when it is zero the
-///    stable-run count `track[6]` is cleared.
+///    stable-run count [`tracker::STABLE_RUN`] is cleared.
 /// 3. The peak search of [`refine_pitch_by_harmonics`] starts at bin 4 by
 ///    default. Once the run count exceeds 2 it starts at bin 5 if the
-///    smoothed pitch `track[2]` and the previous pitch are both at least
-///    `0x2000`, and at bin 6 if both are at least `0x2400`: a fundamental
-///    that has been steadily high excludes the lowest bins, so a sub-harmonic
-///    cannot be picked. The history has already shifted, so the previous
-///    pitch is read at `par[2]`.
+///    smoothed pitch [`tracker::SMOOTHED`] and the previous pitch are both at
+///    least `0x2000`, and at bin 6 if both are at least `0x2400`: a
+///    fundamental that has been steadily high excludes the lowest bins, so a
+///    sub-harmonic cannot be picked. The history has already shifted, so the
+///    previous pitch is read at [`hist::PITCH_PREV`].
 /// 4. The refined value is clamped to `[0x666, 0x3e00]`, the codec's pitch
 ///    range.
 /// 5. [`pitch_halve_decision`] applies the octave-error guard, returning the
-///    pitch for `par[0]` and the frame's voicing ratio for `par[5]`.
-///    `*flag_out` is then cleared unconditionally.
+///    pitch for [`hist::PITCH`] and the frame's voicing ratio for
+///    [`hist::RATIO`]. `*flag_out` is then cleared unconditionally.
 /// 6. [`pitch_continuity_update`] advances the continuity tracker from the new
 ///    pitch and voicing and their previous values.
-/// 7. The mid-frame outputs `par[1]` (pitch) and `par[6]` (voicing) are chosen
-///    by a three-way rule on the current and previous voicing (`0x3333` is
-///    0.4, `0x199a` is 0.2):
+/// 7. The mid-frame outputs [`hist::PITCH_MID`] and [`hist::RATIO_MID`] are
+///    chosen by a three-way rule on the current and previous voicing
+///    (`0x3333` is 0.4, `0x199a` is 0.2):
 ///    * current above 0.4 and previous below it (the frame turned unvoiced):
 ///      take the previous frame's pitch and voicing;
 ///    * previous above 0.4 with the current at or below it, or previous above
@@ -80,19 +154,21 @@ pub(crate) fn pitch_track_frame(
     flag_out: &mut i16,
 ) -> u32 {
     // Both histories shift down together, oldest slot first.
-    for k in (5..=7).rev() {
-        par[k - 3] = par[k - 5];
-        par[k + 2] = par[k];
+    for slot in (2..hist::SLOTS).rev() {
+        par[hist::PITCH + slot] = par[hist::PITCH + slot - 2];
+        par[hist::RATIO + slot] = par[hist::RATIO + slot - 2];
     }
 
     if first == 0 {
-        track[6] = 0;
+        track[tracker::STABLE_RUN] = 0;
     }
 
+    let smoothed = track[tracker::SMOOTHED];
+    let prev_pitch = par[hist::PITCH_PREV];
     let mut lo: i16 = 4;
-    if track[6] > 2 {
-        if track[2] < 0x2400 || par[2] < 0x2400 {
-            if track[2] > 0x1fff && par[2] > 0x1fff {
+    if track[tracker::STABLE_RUN] > 2 {
+        if smoothed < 0x2400 || prev_pitch < 0x2400 {
+            if smoothed > 0x1fff && prev_pitch > 0x1fff {
                 lo = 5;
             }
         } else {
@@ -109,45 +185,56 @@ pub(crate) fn pitch_track_frame(
         pitch = 0x3e00;
     }
 
-    let alt = if track[6] < 1 { track[2] } else { par[2] };
+    let alt = if track[tracker::STABLE_RUN] < 1 {
+        smoothed
+    } else {
+        prev_pitch
+    };
 
-    let mut ratio = par[5];
+    let mut ratio = par[hist::RATIO];
     let ret = pitch_halve_decision(
         &mut ratio,
         pitch as i32,
         corr,
         spec,
-        track[4],
-        track[5],
-        track[6],
-        track[2],
+        track[tracker::PREDICTED],
+        track[tracker::CONFIDENCE],
+        track[tracker::STABLE_RUN],
+        smoothed,
         alt,
-        par[2],
-        par[7],
+        prev_pitch,
+        par[hist::RATIO_PREV],
         first,
     );
-    par[5] = ratio;
-    par[0] = ret as i16;
+    par[hist::RATIO] = ratio;
+    par[hist::PITCH] = ret as i16;
     *flag_out = 0;
 
-    pitch_continuity_update(track, par[0], par[5], par[2], par[7]);
+    pitch_continuity_update(
+        track,
+        par[hist::PITCH],
+        par[hist::RATIO],
+        par[hist::PITCH_PREV],
+        par[hist::RATIO_PREV],
+    );
 
-    let cur_v = par[5];
-    let prev_v = par[7];
+    let cur_v = par[hist::RATIO];
+    let prev_v = par[hist::RATIO_PREV];
     if cur_v > 0x3333 && prev_v < 0x3333 {
-        par[6] = prev_v;
-        par[1] = par[2];
+        par[hist::RATIO_MID] = prev_v;
+        par[hist::PITCH_MID] = par[hist::PITCH_PREV];
         return ret as u32;
     }
     if (prev_v < 0x3334 || cur_v > 0x3332) && (prev_v < 0x199b || (prev_v >> 1) <= cur_v) {
-        par[1] = ((par[2] as i32).wrapping_add(par[0] as i32) >> 1) as i16;
-        par[6] = ((cur_v as i32).wrapping_add(prev_v as i32) >> 1) as i16;
+        par[hist::PITCH_MID] =
+            ((par[hist::PITCH_PREV] as i32).wrapping_add(par[hist::PITCH] as i32) >> 1) as i16;
+        par[hist::RATIO_MID] = ((cur_v as i32).wrapping_add(prev_v as i32) >> 1) as i16;
         // The reference leaves the sign fill of `prev_v` in the high word on
         // this path; no caller looks at it.
         return (((prev_v >> 15) as u16 as u32) << 16) | ret as u32;
     }
-    par[1] = par[0];
-    par[6] = cur_v;
+    par[hist::PITCH_MID] = par[hist::PITCH];
+    par[hist::RATIO_MID] = cur_v;
     ret as u32
 }
 
@@ -157,15 +244,13 @@ pub(crate) fn pitch_track_frame(
 /// `ratio` and `prev_ratio` are the current and previous voicing ratios (Q15,
 /// small is voiced).
 ///
-/// State layout: `[0]` mantissa and `[1]` exponent of the pitch trend (the
-/// frame-to-frame change), `[2]` the smoothed pitch, `[3]` a long-term pitch
-/// mean, `[4]` the published prediction of the next pitch, `[5]` a confidence
-/// that is `0x7fff` when the prediction was just re-based and decays by 0.9
-/// per frame after that, `[6]` the count of consecutive frames whose pitch
-/// moved by less than 15 % (`|pitch - prev_pitch| < 0.15·pitch`).
+/// The state layout is given by [`tracker`]: the pitch trend as a mantissa
+/// and exponent, the smoothed pitch, a long-term pitch mean, the published
+/// prediction of the next pitch, the prediction's confidence, and the count
+/// of consecutive stable frames (`|pitch - prev_pitch| < 0.15·pitch`).
 ///
-/// * `[2]` moves by `0.3·pitch + 0.7·old`, but only on a strongly voiced
-///   frame (`ratio < 0x0ccd`, 0.1).
+/// * The smoothed pitch moves by `0.3·pitch + 0.7·old`, but only on a
+///   strongly voiced frame (`ratio < 0x0ccd`, 0.1).
 /// * When both frames are voiced (both ratios below `0x199a`, 0.2) and the
 ///   pitch is stable by the 15 % test, the tracker re-bases: the trend becomes
 ///   the normalised `pitch - prev_pitch`, the base becomes `pitch`, the
@@ -190,9 +275,9 @@ fn pitch_continuity_update(
     prev_pitch: i16,
     prev_ratio: i16,
 ) {
-    let mut smooth = st[2];
-    let mut mean = st[3];
-    let mut base = st[4];
+    let mut smooth = st[tracker::SMOOTHED];
+    let mut mean = st[tracker::MEAN];
+    let mut base = st[tracker::PREDICTED];
 
     if ratio < 0xccd {
         smooth = ((((pitch as i32).wrapping_mul(0x4ccc))
@@ -213,7 +298,11 @@ fn pitch_continuity_update(
         d
     };
     let thr = (pitch as i32).wrapping_mul(0x999a) >> 2;
-    let run = if mag < thr { st[6].wrapping_add(1) } else { 0 };
+    let run = if mag < thr {
+        st[tracker::STABLE_RUN].wrapping_add(1)
+    } else {
+        0
+    };
 
     let mant;
     let exp;
@@ -229,11 +318,11 @@ fn pitch_continuity_update(
             >> 16) as i16;
         base = pitch;
     } else {
-        let u = (st[0] as i32).wrapping_mul(0xcccc);
+        let u = (st[tracker::TREND] as i32).wrapping_mul(0xcccc);
         let sh: i16 = if u == 0 { 0 } else { norm_scan(u) as i16 };
-        exp = st[1].wrapping_sub(sh);
+        exp = st[tracker::TREND_EXP].wrapping_sub(sh);
         mant = (((u as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
-        confidence = (((st[5] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
+        confidence = (((st[tracker::CONFIDENCE] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
     }
 
     let m = mant as i32;
@@ -259,13 +348,13 @@ fn pitch_continuity_update(
         out = 0x3e00;
     }
 
-    st[4] = out;
-    st[5] = confidence;
-    st[1] = exp;
-    st[2] = smooth;
-    st[0] = mant;
-    st[3] = mean;
-    st[6] = run;
+    st[tracker::PREDICTED] = out;
+    st[tracker::CONFIDENCE] = confidence;
+    st[tracker::TREND_EXP] = exp;
+    st[tracker::SMOOTHED] = smooth;
+    st[tracker::TREND] = mant;
+    st[tracker::MEAN] = mean;
+    st[tracker::STABLE_RUN] = run;
 }
 
 /// Estimate the fundamental from the peaks of `corr` by weighted least
@@ -290,7 +379,7 @@ fn pitch_continuity_update(
 /// * [`update_ratio_accum`] folds `(k, weight, measured position)` into a
 ///   running `Σ k·w·p / Σ k²·w` — the closed-form weighted least-squares
 ///   estimate of the fundamental — and writes the new estimate straight back
-///   into the accumulator's first two words, so the next harmonic is projected
+///   into the fit state's [`fit::EST`] pair, so the next harmonic is projected
 ///   from the refined value.
 ///
 /// At most 15 harmonics are used. The result is the estimate requantised to
@@ -303,46 +392,47 @@ fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
     let v = parabolic_peak(peak, corr, n);
     let s = norm_bsr_or_zero(v) as i16;
 
-    // st[0..10]: fundamental mantissa/exponent, per-harmonic confidence pair,
-    // per-harmonic position pair, and the two accumulators.
+    // The fit state, laid out as `fit` names it. The seed is both the first
+    // estimate and the first harmonic's measured position.
     let mut st = [0i16; 10];
-    st[0] = high16(v.wrapping_shl(s as u32 & 0x1f));
-    st[1] = 0xf - s;
-    st[4] = st[0];
-    st[5] = st[1];
+    st[fit::EST] = high16(v.wrapping_shl(s as u32 & 0x1f));
+    st[fit::EST_EXP] = 0xf - s;
+    st[fit::POS] = st[fit::EST];
+    st[fit::POS_EXP] = st[fit::EST_EXP];
 
     let mut edges = [0i16; 4];
-    let mut k: i16 = 1;
-    loop {
+    for k in 1..0x10i16 {
         // `band_edges` takes a 32-bit exponent but uses only its low word; the
         // reference passes whatever follows the exponent in the high word.
-        let exp = ((st[2] as u16 as u32) << 16 | st[1] as u16 as u32) as i32;
-        if band_edges(&mut edges, st[0], exp, k, n) == 1 {
+        let exp = ((st[fit::WEIGHT] as u16 as u32) << 16 | st[fit::EST_EXP] as u16 as u32) as i32;
+        if band_edges(&mut edges, st[fit::EST], exp, k, n) == 1 {
             break;
         }
-        let width1 = edges[3].wrapping_sub(edges[2]).wrapping_add(1);
+        let centre_lo = edges[edge::CENTRE_LO];
+        let centre_width = edges[edge::CENTRE_HI]
+            .wrapping_sub(centre_lo)
+            .wrapping_add(1);
         if k > 1 {
-            let p = argmax(&corr[edges[2] as usize..], width1).wrapping_add(edges[2]);
+            let p = argmax(&corr[centre_lo as usize..], centre_width).wrapping_add(centre_lo);
             let v = parabolic_peak(p, corr, n);
             let s = norm_bsr_or_zero(v) as i16;
-            st[5] = 0xf - s;
-            st[4] = high16(v.wrapping_shl(s as u32 & 0x1f));
+            st[fit::POS_EXP] = 0xf - s;
+            st[fit::POS] = high16(v.wrapping_shl(s as u32 & 0x1f));
         }
-        let width0 = edges[1].wrapping_sub(edges[0]).wrapping_add(1);
-        let s0 = sum_i16(&corr[edges[0] as usize..], width0);
-        let s1 = sum_i16(&corr[edges[2] as usize..], width1);
+        let band_lo = edges[edge::BAND_LO];
+        let band_width = edges[edge::BAND_HI].wrapping_sub(band_lo).wrapping_add(1);
+        let s0 = sum_i16(&corr[band_lo as usize..], band_width);
+        let s1 = sum_i16(&corr[centre_lo as usize..], centre_width);
         let mut e: i16 = 0;
-        st[2] = ratio_percent(s1 as u32, s0, &mut e);
-        st[3] = e;
+        st[fit::WEIGHT] = ratio_percent(s1 as u32, s0, &mut e);
+        st[fit::WEIGHT_EXP] = e;
         update_ratio_accum(k, &mut st);
-
-        k = k.wrapping_add(1);
-        if k >= 0x10 {
-            break;
-        }
     }
 
-    high16(shift32(up16(st[0]), st[1].wrapping_sub(6)))
+    high16(shift32(
+        up16(st[fit::EST]),
+        st[fit::EST_EXP].wrapping_sub(6),
+    ))
 }
 
 /// Project a fundamental to one of its harmonics and return the bin windows
@@ -350,13 +440,14 @@ fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
 ///
 /// The fundamental is the mantissa `scale` at exponent `exp` (only the low
 /// 16 bits of `exp` are used). With `f` the fundamental in bins and `h` the
-/// harmonic number `harmonic`, the routine writes, in this order:
+/// harmonic number `harmonic`, the routine writes, in this order (the words
+/// of `out` are named in [`edge`]):
 ///
-/// * `out[1] = ⌊(h + 0.5)·f⌋`, the upper edge of the harmonic's band. If it
+/// * `BAND_HI = ⌊(h + 0.5)·f⌋`, the upper edge of the harmonic's band. If it
 ///   is at or beyond `limit` the routine returns 1 at once, leaving the other
 ///   three words untouched;
-/// * `out[0] = ⌊(h - 0.5)·f⌋ + 1`, the band's lower edge;
-/// * `out[2] = ⌊(h - 0.25)·f⌋ + 1` and `out[3] = ⌊(h + 0.25)·f⌋`, the
+/// * `BAND_LO = ⌊(h - 0.5)·f⌋ + 1`, the band's lower edge;
+/// * `CENTRE_LO = ⌊(h - 0.25)·f⌋ + 1` and `CENTRE_HI = ⌊(h + 0.25)·f⌋`, the
 ///   central half of the band.
 ///
 /// The offsets are applied to the *normalised* harmonic number (`h + 0.5`
@@ -365,7 +456,7 @@ fn refine_pitch_by_harmonics(corr: &[i16], lo: i16, n: i16) -> i16 {
 /// requantised by `exp`.
 ///
 /// Returns 0 when the central window holds at least one bin
-/// (`out[2] <= out[3]`) and 1 when the harmonic is not usable: past `limit`,
+/// (`CENTRE_LO <= CENTRE_HI`) and 1 when the harmonic is not usable: past `limit`,
 /// or an empty central window.
 ///
 /// Reference routine: `0x1031b410`.
@@ -381,7 +472,7 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, harmonic: i16, limit: i16) 
         (high16(norm) as i32).wrapping_mul(k).wrapping_mul(2),
         sh,
     ));
-    out[1] = centre;
+    out[edge::BAND_HI] = centre;
     if centre >= limit {
         return 1;
     }
@@ -389,14 +480,14 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, harmonic: i16, limit: i16) 
     let step = q.wrapping_neg() as i16;
 
     norm = norm.wrapping_add(shift32(0x4000_0000, step).wrapping_mul(-2));
-    out[0] = high16(shift32(
+    out[edge::BAND_LO] = high16(shift32(
         (high16(norm) as i32).wrapping_mul(k).wrapping_mul(2),
         sh,
     ))
     .wrapping_add(1);
 
     norm = norm.wrapping_add(shift32(0x2000_0000, step));
-    out[2] = high16(shift32(
+    out[edge::CENTRE_LO] = high16(shift32(
         (high16(norm) as i32).wrapping_mul(k).wrapping_mul(2),
         sh,
     ))
@@ -407,8 +498,8 @@ fn band_edges(out: &mut [i16], scale: i16, exp: i32, harmonic: i16, limit: i16) 
         (high16(top) as i32).wrapping_mul(k).wrapping_mul(2),
         sh,
     ));
-    out[3] = hi;
-    if out[2] <= hi {
+    out[edge::CENTRE_HI] = hi;
+    if out[edge::CENTRE_LO] <= hi {
         return 0;
     }
     1
@@ -451,13 +542,13 @@ fn parabolic_peak(peak: i16, y: &[i16], n: i16) -> i32 {
 /// [`refine_pitch_by_harmonics`]: a running ratio of two block-floating-point
 /// accumulators.
 ///
-/// `st` is a ten-word state: `[0]`/`[1]` the ratio and its exponent, `[2]`/`[3]`
-/// the weight and `[4]`/`[5]` the measured value for this step, `[6]`/`[7]`
-/// the numerator accumulator and `[8]`/`[9]` the denominator accumulator.
+/// `st` is the ten-word state [`fit`] names: the ratio, this step's weight
+/// and measured value, and the numerator and denominator accumulators, each
+/// a mantissa and an exponent.
 ///
-/// Each call folds harmonic number `x` in: `x·st[2]` is normalised, then
-/// multiplied by `st[4]` and accumulated into the numerator, while
-/// `x·st[2]·x` — the squared term — is accumulated into the denominator. The
+/// Each call folds harmonic number `x` in: `x·weight` is normalised, then
+/// multiplied by the measured value and accumulated into the numerator, while
+/// `x·weight·x` — the squared term — is accumulated into the denominator. The
 /// ratio is only re-divided when the denominator mantissa is strictly
 /// positive, which keeps a zero divisor away from [`div_norm`].
 ///
@@ -465,34 +556,42 @@ fn parabolic_peak(peak: i16, y: &[i16], n: i16) -> i32 {
 fn update_ratio_accum(x: i16, st: &mut [i16]) {
     let p = x as i32;
 
-    let m1 = (st[2] as i32).wrapping_mul(p).wrapping_mul(2);
+    let m1 = (st[fit::WEIGHT] as i32).wrapping_mul(p).wrapping_mul(2);
     let n1 = if m1 == 0 { 0u16 } else { norm_scan(m1) as u16 };
-    let ex = st[3].wrapping_sub(n1 as i16).wrapping_add(0xf);
+    let ex = st[fit::WEIGHT_EXP]
+        .wrapping_sub(n1 as i16)
+        .wrapping_add(0xf);
     let v = (((m1 as u32) << (n1 as u32 & 0x1f)) as i32 >> 16) as i16;
 
-    let m2 = (st[4] as i32).wrapping_mul(v as i32).wrapping_mul(2);
+    let m2 = (st[fit::POS] as i32).wrapping_mul(v as i32).wrapping_mul(2);
     let n2 = if m2 == 0 { 0u16 } else { norm_scan(m2) as u16 };
-    let e2 = st[5].wrapping_sub(n2 as i16).wrapping_add(ex);
+    let e2 = st[fit::POS_EXP].wrapping_sub(n2 as i16).wrapping_add(ex);
     let mant2 = (((m2 as u32) << (n2 as u32 & 0x1f)) as i32 >> 16) as i16;
-    let mut e7 = st[7];
-    let r = add_norm(st[6], st[7], mant2, e2, &mut e7);
-    st[7] = e7;
-    st[6] = r;
+    let mut num_e = st[fit::NUM_EXP];
+    let r = add_norm(st[fit::NUM], st[fit::NUM_EXP], mant2, e2, &mut num_e);
+    st[fit::NUM_EXP] = num_e;
+    st[fit::NUM] = r;
 
     let m3 = (v as i32).wrapping_mul(p).wrapping_mul(2);
     let n3 = if m3 == 0 { 0u16 } else { norm_scan(m3) as u16 };
     let e3 = (ex as u16 as i32).wrapping_sub(n3 as i32).wrapping_add(0xf) as i16;
     let mant3 = (((m3 as u32) << (n3 as u32 & 0x1f)) as i32 >> 16) as i16;
-    let mut e9 = st[9];
-    let den = add_norm(st[8], st[9], mant3, e3, &mut e9);
-    st[9] = e9;
-    st[8] = den;
+    let mut den_e = st[fit::DEN_EXP];
+    let den = add_norm(st[fit::DEN], st[fit::DEN_EXP], mant3, e3, &mut den_e);
+    st[fit::DEN_EXP] = den_e;
+    st[fit::DEN] = den;
 
     if den > 0 {
-        let mut e1 = st[1];
-        let q = div_norm((st[6] as i32) << 16, st[7], den, st[9], &mut e1);
-        st[1] = e1;
-        st[0] = q;
+        let mut est_e = st[fit::EST_EXP];
+        let q = div_norm(
+            (st[fit::NUM] as i32) << 16,
+            st[fit::NUM_EXP],
+            den,
+            st[fit::DEN_EXP],
+            &mut est_e,
+        );
+        st[fit::EST_EXP] = est_e;
+        st[fit::EST] = q;
     }
 }
 
@@ -809,8 +908,8 @@ fn band_energy_walk(
     while (next as i16) <= 0x80 {
         if (span as i16) > 0 {
             let base = (pos as i16) as i32 as usize;
-            for k in 0..span as usize {
-                acc64(&mut lo, &mut hi, table[base + k] as u32);
+            for &bin in &table[base..base + span as usize] {
+                acc64(&mut lo, &mut hi, bin as u32);
             }
         }
         let mid = acc32.wrapping_add(half);
@@ -823,8 +922,8 @@ fn band_energy_walk(
         let cnt = 0x80u16.wrapping_sub(pos);
         if (cnt as i16) > 0 {
             let base = (pos as i16) as i32 as usize;
-            for k in 0..cnt as usize {
-                acc64(&mut lo, &mut hi, table[base + k] as u32);
+            for &bin in &table[base..base + cnt as usize] {
+                acc64(&mut lo, &mut hi, bin as u32);
             }
         }
     }
