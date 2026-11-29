@@ -8,7 +8,62 @@ use crate::engine::fixed::{
     sar64, shift32, shl64, shl_sat, up16, write_i32,
 };
 use crate::engine::math::{log2_q, pow2_scaled};
-use crate::engine::vector::copy16;
+
+/// Word offsets inside the level and noise tracker block (`S_TRACKERS`,
+/// state `+0x938`), which every routine here is handed as `state`. Each doc
+/// gives the byte offset from the start of that block.
+mod lvl {
+    /// Byte `+0x00` — the sixteen band energies of the previous step, as
+    /// `i32` word pairs.
+    pub const PREV_ENERGY: usize = 0x00;
+    /// Byte `+0x44` — the classification history: one activity bit per step,
+    /// the newest in bit 0.
+    pub const ACTIVE_MASK: usize = 0x44 / 2;
+    /// Byte `+0x48` — the long-term level, in 1/256 dB.
+    pub const LONG_TERM: usize = 0x48 / 2;
+    /// Byte `+0x4a` — this step's log mean energy, in 1/256 dB.
+    pub const FRAME_LEVEL: usize = 0x4a / 2;
+    /// Byte `+0x4c` — the classification gate; only its low byte is used.
+    pub const GATE: usize = 0x4c / 2;
+    /// Byte `+0x4e` — the floor hold length: the value the band hold
+    /// countdowns are reloaded with.
+    pub const FLOOR_HOLD: usize = 0x4e / 2;
+    /// Byte `+0x50` — the background level, in 1/256 dB.
+    pub const BACKGROUND: usize = 0x50 / 2;
+    /// Byte `+0x52` — the sixteen band noise-floor mantissas.
+    pub const NOISE_FLOOR: usize = 0x52 / 2;
+    /// Byte `+0x72` — the sixteen band noise-floor exponents.
+    pub const NOISE_FLOOR_EXP: usize = 0x72 / 2;
+    /// Byte `+0x92` — the sixteen running-minimum mantissas.
+    pub const NOISE_MIN: usize = 0x92 / 2;
+    /// Byte `+0xb2` — the sixteen running-minimum exponents.
+    pub const NOISE_MIN_EXP: usize = 0xb2 / 2;
+    /// Byte `+0xd2` — the sixteen band hold countdowns.
+    pub const NOISE_HOLD: usize = 0xd2 / 2;
+    /// Byte `+0xf2` — the block exponent of [`PREV_ENERGY`].
+    pub const PREV_ENERGY_EXP: usize = 0xf2 / 2;
+    /// Byte `+0xf4` — the energy-weighted mean distance of the low six bands
+    /// above their noise floors.
+    pub const WEIGHTED_DIST: usize = 0xf4 / 2;
+    /// Byte `+0xf6` — the classified level: six steps, newest first.
+    pub const CLASS_LEVEL: usize = 0xf6 / 2;
+    /// Words in the [`CLASS_LEVEL`] history.
+    pub const CLASS_LEVEL_N: usize = 6;
+    /// Byte `+0x102` — how far each band pair stands above its noise floor:
+    /// three steps of [`PAIR_DIST_ROW`] words, newest first.
+    pub const PAIR_DIST: usize = 0x102 / 2;
+    /// Words per [`PAIR_DIST`] row: one per band pair.
+    pub const PAIR_DIST_ROW: usize = 8;
+    /// Byte `+0x132` — band 0's own distance above its noise floor: three
+    /// steps, newest first.
+    pub const BAND0_DIST: usize = 0x132 / 2;
+    /// Byte `+0x138` — the startup counter: steps since reset, saturating
+    /// at 8.
+    pub const STARTUP: usize = 0x138 / 2;
+    /// Byte `+0x13a` — the mean-level word: the smoothed mean of the sixteen
+    /// band log energies.
+    pub const MEAN_LEVEL: usize = 0x13a / 2;
+}
 
 /// Advance the encoder's level and noise trackers by one step.
 ///
@@ -18,15 +73,14 @@ use crate::engine::vector::copy16;
 /// with the sixteen sub-band energies accumulated over that half-frame, so a
 /// "step" below is a half-frame.
 ///
-/// 1. **Age the history.** Three eight-word blocks at `state[0x81]`,
-///    `state[0x89]` and `state[0x91]` (bytes `0x102`, `0x112`, `0x122`) are a
+/// 1. **Age the history.** The three rows at [`lvl::PAIR_DIST`] are a
 ///    three-step history of how far each band pair stands above its noise
-///    floor; they are shifted one step older, oldest first. The six words
-///    `state[0x7b..=0x80]` (the classified level) and the three at
-///    `state[0x99..=0x9b]` (band 0's own distance) are shifted the same way.
+///    floor; they are shifted one step older. The six words at
+///    [`lvl::CLASS_LEVEL`] (the classified level) and the three at
+///    [`lvl::BAND0_DIST`] (band 0's own distance) are shifted the same way.
 /// 2. **Frame energy.** [`log_mean_energy`] reduces the sixteen
-///    band energies to one log level, stored at `state[0x25]` (byte `0x4a`).
-/// 3. **Gain schedule.** When the long-term level `state[0x24]` is below
+///    band energies to one log level, stored at [`lvl::FRAME_LEVEL`].
+/// 3. **Gain schedule.** When the long-term level [`lvl::LONG_TERM`] is below
 ///    `-0x1400` the gain handed to the band tracker is
 ///    `2^((level + 0x1400)·0.332 / 256) · 0.5437`, the argument
 ///    `(level + 0x1400)·0.332` being floored at `-0x352`; otherwise it is the
@@ -36,18 +90,19 @@ use crate::engine::vector::copy16;
 ///    1/256 dB, and 0.332 is `log2(10)/10`, so the first arm is 0.5437 times
 ///    the linear power ratio of `level` to `-0x1400`.
 /// 4. **Band tracker.** [`noise_floor_tracker`] does the actual per-band
-///    work. It is handed the hold length `state[0x27]` and returns the
+///    work. It is handed the hold length [`lvl::FLOOR_HOLD`] and returns the
 ///    gain-weighted mean distance of the bands above their noise floors,
 ///    with a scaled peak distance through its out-parameter.
 /// 5. **Level smoothing and classification.** [`smooth_level`] updates the
 ///    long-term level, choosing its rate from the tracker's return value; the
 ///    larger of that value and the peak then goes through [`level_penalty`],
-///    whose result is stored at `state[0x7b]` and whose return value is this
+///    whose result is stored at [`lvl::CLASS_LEVEL`] and whose return value is this
 ///    step's classification bit. A zero bit — the half-frame counts as
 ///    background — also runs [`update_smoothed_level`].
-/// 6. **Bookkeeping.** The startup counter at `state[0x9c]` saturates at 8 (the
-///    band tracker uses `< 8` to mean "still initialising"), and the
-///    classification bit is shifted into the history word `state[0x22]`.
+/// 6. **Bookkeeping.** The startup counter [`lvl::STARTUP`] saturates at 8
+///    (the band tracker uses `< 8` to mean "still initialising"), and the
+///    classification bit is shifted into the history word
+///    [`lvl::ACTIVE_MASK`].
 ///
 /// `bands` is the sixteen 32-bit band energies at block exponent `exp`; `den`
 /// is the number of transforms they were accumulated over. It is the divisor
@@ -57,25 +112,22 @@ use crate::engine::vector::copy16;
 /// Reference routine: `0x1031d810`.
 pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den: i16) {
     // 1. age the histories
-    for k in 0..5usize {
-        state[0x80 - k] = state[0x7f - k];
-    }
-    let mut blk = 0x91usize;
-    let mut sc = 0x9busize;
-    for _ in 0..2 {
-        let (lo, hi) = state.split_at_mut(blk);
-        copy16(hi, &lo[blk - 8..], 8);
-        state[sc] = state[sc - 1];
-        blk -= 8;
-        sc -= 1;
-    }
+    state.copy_within(
+        lvl::CLASS_LEVEL..lvl::CLASS_LEVEL + lvl::CLASS_LEVEL_N - 1,
+        lvl::CLASS_LEVEL + 1,
+    );
+    state.copy_within(
+        lvl::PAIR_DIST..lvl::PAIR_DIST + 2 * lvl::PAIR_DIST_ROW,
+        lvl::PAIR_DIST + lvl::PAIR_DIST_ROW,
+    );
+    state.copy_within(lvl::BAND0_DIST..lvl::BAND0_DIST + 2, lvl::BAND0_DIST + 1);
 
     // 2. frame energy
-    state[0x25] = log_mean_energy(bands, exp, den) as i16;
+    state[lvl::FRAME_LEVEL] = log_mean_energy(bands, exp, den) as i16;
 
     // 3. gain schedule
-    let gain = if state[0x24] < -0x1400 {
-        let d = (state[0x24] as i32).wrapping_add(0x1400) as i16;
+    let gain = if state[lvl::LONG_TERM] < -0x1400 {
+        let d = (state[lvl::LONG_TERM] as i32).wrapping_add(0x1400) as i16;
         let s = high16((d as i32).wrapping_mul(0x550a));
         let arg = if s < -0x352 { -0x352 } else { s };
         let p = pow2_scaled(arg, 7, 0) as i16;
@@ -86,7 +138,7 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
 
     // 4. band tracker
     let mut peak: i16 = 0;
-    let passthru = state[0x27];
+    let passthru = state[lvl::FLOOR_HOLD];
     let level_u = noise_floor_tracker(state, bands, exp as i16, den, passthru, &mut peak, gain);
     let level_s = level_u as i16;
 
@@ -94,22 +146,22 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
     smooth_level(state, level_s);
     let mut level = if level_s < peak { peak } else { level_s };
     let pen = level_penalty(state, &mut level) as u16;
-    state[0x7b] = level;
+    state[lvl::CLASS_LEVEL] = level;
     if pen == 0 {
         update_smoothed_level(state);
     }
 
     // 6. bookkeeping
-    if state[0x9c] < 8 {
-        state[0x9c] = state[0x9c].wrapping_add(1);
+    if state[lvl::STARTUP] < 8 {
+        state[lvl::STARTUP] = state[lvl::STARTUP].wrapping_add(1);
     }
-    state[0x22] = state[0x22].wrapping_mul(2) | (pen as i16);
+    state[lvl::ACTIVE_MASK] = state[lvl::ACTIVE_MASK].wrapping_mul(2) | (pen as i16);
 }
 
-/// Attack/release smoother for the long-term level at state word `0x24`
-/// (byte `0x48`), driven by the frame's log energy at word `0x25` (byte
-/// `0x4a`). `level` is the band tracker's frame measure and only selects the
-/// rate; "new" below is word `0x25` and "old" word `0x24`.
+/// Attack/release smoother for the long-term level [`lvl::LONG_TERM`],
+/// driven by the frame's log energy [`lvl::FRAME_LEVEL`]. `level` is the band
+/// tracker's frame measure and only selects the rate; "new" below is the
+/// frame's log energy and "old" the long-term level.
 ///
 /// Three coefficient pairs are selected by how loud the frame is and whether
 /// the level is rising:
@@ -136,8 +188,8 @@ pub(crate) fn frame_tracker_step(state: &mut [i16], bands: &[i32], exp: i32, den
 ///
 /// Reference routine: `0x1031ea20`.
 fn smooth_level(state: &mut [i16], level: i16) {
-    let cur = state[0x25];
-    let prev = state[0x24];
+    let cur = state[lvl::FRAME_LEVEL];
+    let prev = state[lvl::LONG_TERM];
 
     let (m1, ebase, m2): (i32, i32, i32) = if cur > prev {
         if level > 0x4000 && cur > -0x2800 {
@@ -160,7 +212,7 @@ fn smooth_level(state: &mut [i16], level: i16) {
             (prev as i32).wrapping_mul(0xfd70),
         )
     } else if prev <= -0x2800 {
-        state[0x24] = prev;
+        state[lvl::LONG_TERM] = prev;
         return;
     } else {
         (
@@ -179,25 +231,25 @@ fn smooth_level(state: &mut [i16], level: i16) {
 
     let mut e: i16 = 0;
     let r = add_norm(a, e1, b, (7i32.wrapping_sub(n2 as i32)) as i16, &mut e);
-    state[0x24] = (shift32((r as i32) << 16, e.wrapping_sub(7)) >> 16) as i16;
+    state[lvl::LONG_TERM] = (shift32((r as i32) << 16, e.wrapping_sub(7)) >> 16) as i16;
 }
 
-/// One step of the background-level smoother held at `state+0x50`.
+/// One step of the background-level smoother, [`lvl::BACKGROUND`].
 ///
-/// `new = 0.8 · st[0x25] · 2^4 + 0.9 · st[0x28] · 2^7` — that is,
+/// `new = 0.8 · frame · 2^4 + 0.9 · old · 2^7` — that is,
 /// `0.1·frame + 0.9·old` — computed in block floating point (`0xcccc` and
-/// `0xe666` are *unsigned* Q16 0.8 and 0.9) and written back to `st[0x28]`
-/// requantised to exponent 7. A requantising right shift of more than 30
-/// leaves only the sign.
+/// `0xe666` are *unsigned* Q16 0.8 and 0.9) and written back requantised to
+/// exponent 7. A requantising right shift of more than 30 leaves only the
+/// sign.
 ///
-/// `st[0x25]` (byte `0x4a`) is the frame's log energy. The caller runs this
-/// only on frames classed as background.
+/// `frame` is the frame's log energy, [`lvl::FRAME_LEVEL`]. The caller runs
+/// this only on frames classed as background.
 ///
 /// Reference routine: `0x1031ebf0`.
 fn update_smoothed_level(st: &mut [i16]) {
-    let a = (st[0x25] as i32).wrapping_mul(0xcccc);
+    let a = (st[lvl::FRAME_LEVEL] as i32).wrapping_mul(0xcccc);
     let na = norm_bsr_or_zero(a) as u16 as u32;
-    let b = (st[0x28] as i32).wrapping_mul(0xe666);
+    let b = (st[lvl::BACKGROUND] as i32).wrapping_mul(0xe666);
     let nb = norm_bsr_or_zero(b) as u16 as u32;
 
     let mut e: i16 = 0;
@@ -209,7 +261,7 @@ fn update_smoothed_level(st: &mut [i16]) {
         &mut e,
     );
     let sh = e.wrapping_sub(7);
-    st[0x28] = if sh >= 0 {
+    st[lvl::BACKGROUND] = if sh >= 0 {
         high16(((m as i32) << 16).wrapping_shl(sh as u32 & 0x1f))
     } else if sh < -0x1e {
         m >> 0xf
@@ -220,15 +272,16 @@ fn update_smoothed_level(st: &mut [i16]) {
 
 /// Apply the frame-classification penalty to a level word.
 ///
-/// Reads the long-term level `state[0x24]`, the frame's log energy
-/// `state[0x25]`, the background level `state[0x28]`, the classification
-/// history `state[0x22]`, the gate word `state[0x26]` and the startup counter
-/// `state[0x9c]`, and subtracts a penalty from `*level`, working in Q16.
+/// Reads the long-term level [`lvl::LONG_TERM`], the frame's log energy
+/// [`lvl::FRAME_LEVEL`], the background level [`lvl::BACKGROUND`], the
+/// classification history [`lvl::ACTIVE_MASK`], the gate word [`lvl::GATE`]
+/// and the startup counter [`lvl::STARTUP`], and subtracts a penalty from
+/// `*level`, working in Q16.
 ///
-/// Nothing is subtracted unless the gate — the low byte of `state[0x26]`,
-/// sign-extended and scaled by 256 — exceeds −0x5a00 and is at least
-/// `state[0x25]`. Then, with `d = state[0x25] - state[0x24]`, the first
-/// matching case applies:
+/// Nothing is subtracted unless the gate — the low byte of the gate word,
+/// sign-extended and scaled by 256 — exceeds −0x5a00 and is at least the
+/// frame's log energy. Then, with `d` the frame's log energy less the
+/// long-term level, the first matching case applies:
 ///
 /// * startup counter below 8: `0x3800`;
 /// * `d` above about −0x1400 (`-0x13fffb00` in Q16) and either the previous
@@ -248,18 +301,18 @@ fn update_smoothed_level(st: &mut [i16]) {
 ///
 /// Reference routine: `0x1031e080`.
 fn level_penalty(state: &[i16], level: &mut i16) -> i32 {
-    let s48 = state[0x24] as i32;
-    let s4a = state[0x25];
-    let flags = state[0x22] as u16;
+    let s48 = state[lvl::LONG_TERM] as i32;
+    let s4a = state[lvl::FRAME_LEVEL];
+    let flags = state[lvl::ACTIVE_MASK] as u16;
     let d = ((s4a as i32) << 16).wrapping_sub(s48 << 16);
-    let t = (((state[0x26] as i32) << 24) >> 16) as i16;
+    let t = (((state[lvl::GATE] as i32) << 24) >> 16) as i16;
     let mut acc = (*level as i32) << 16;
 
     if t > -0x5a00 && s4a <= t {
-        if state[0x9c] < 8 {
+        if state[lvl::STARTUP] < 8 {
             acc = acc.wrapping_sub(0x3800_0000);
         } else if d > -0x13ff_fb00
-            && ((flags & 1) != 0 || s48.wrapping_sub(state[0x28] as i32) < 0x800)
+            && ((flags & 1) != 0 || s48.wrapping_sub(state[lvl::BACKGROUND] as i32) < 0x800)
         {
             acc = acc.wrapping_sub(0x0999_8000);
         } else if d > -0x1400_0000 {
@@ -350,33 +403,34 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
 ///
 /// This is the per-step update that turns the sixteen sub-band energies into
 /// each band's log energy and noise floor, and into the measures built on the
-/// distance between the two. Offsets into `state` in this doc are bytes. The
-/// shape first:
+/// distance between the two. The shape first:
 ///
 /// **Set-up.** `0x5b95 / count` (a [`div_norm`] of the constant `0x5b950000`
 /// by the normalised `count`, the number of transforms the energies were
 /// accumulated over) is a scale factor carried into every band.
 /// [`band_gain_envelope`] builds the sixteen
-/// per-band gains from the retained floors at state `0x52` / `0x72`. A
-/// tracking step `0.2 · (lvl - ref)` is derived from the long-term and
-/// background levels at state `0x48` / `0x50` and clamped into
+/// per-band gains from the retained floors at [`lvl::NOISE_FLOOR`] /
+/// [`lvl::NOISE_FLOOR_EXP`]. A tracking step `0.2 · (lvl - ref)` is derived
+/// from the long-term and background levels ([`lvl::LONG_TERM`],
+/// [`lvl::BACKGROUND`]) and clamped into
 /// `[0x100, 0x200]` (1.0 to 2.0 at exponent 7); a long-term level of
 /// `-0x1900` or less (very quiet) forces the maximum step.
 ///
 /// **Per band `i` of 16.** The new energy `new[i]` and the previous step's
-/// energy `state[i]` (exponent at state `0xf2`) are normalised and summed
-/// ([`add_norm`]), and [`log_scaled_product`] takes the base-2 logarithm of
-/// that sum times the scale factor — this is the band's log energy, the
-/// quantity everything downstream works in. The band's floor (state `0x52` /
-/// `0x72`) and running minimum (state `0x92` / `0xb2`) then update by one of
-/// three paths:
+/// energy at [`lvl::PREV_ENERGY`] (exponent at [`lvl::PREV_ENERGY_EXP`]) are
+/// normalised and summed ([`add_norm`]), and [`log_scaled_product`] takes the
+/// base-2 logarithm of that sum times the scale factor — this is the band's
+/// log energy, the quantity everything downstream works in. The band's floor
+/// ([`lvl::NOISE_FLOOR`] / [`lvl::NOISE_FLOOR_EXP`]) and running minimum
+/// ([`lvl::NOISE_MIN`] / [`lvl::NOISE_MIN_EXP`]) then update by one of three
+/// paths:
 ///
-/// * startup counter at state `0x138` below 8: [`startup_floor_mean`] makes
+/// * startup counter [`lvl::STARTUP`] below 8: [`startup_floor_mean`] makes
 ///   the floor the running mean of the log energies seen so far;
 /// * otherwise, if the log energy is below the floor plus the tracking step
 ///   ([`mant_exp_lt`]): [`blend_toward`] moves the floor towards it;
 /// * otherwise the band stands above its floor, and the floor is held while
-///   the band's countdown at state `0xd2` runs. [`track_level_ar`] follows
+///   the band's countdown at [`lvl::NOISE_HOLD`] runs. [`track_level_ar`] follows
 ///   the minimum of the log energy meanwhile; when the countdown reaches
 ///   zero that minimum is promoted to the floor and the search restarts from
 ///   the maximum, `0x7fff @ 2^5`.
@@ -391,16 +445,18 @@ fn log_mean_energy(v: &[i32], exp: i32, den: i16) -> i32 {
 /// into the peak over adjacent band pairs.
 ///
 /// **Outputs.** The signed distances of each band pair are summed
-/// ([`add_norm`]) and written as eight words from state `0x102`; band 0's own
-/// distance goes to state `0x132`; the mean of the sixteen log energies
-/// drives the mean-level word at state `0x13a` through a `0.602 / 0.8`
+/// ([`add_norm`]) and written as the newest row of [`lvl::PAIR_DIST`]; band
+/// 0's own distance goes to [`lvl::BAND0_DIST`]; the mean of the sixteen log
+/// energies drives the mean-level word [`lvl::MEAN_LEVEL`] through a
+/// `0.602 / 0.8`
 /// one-pole (whose weights do not sum to one: it settles at
 /// `0.602 / 0.2` = 3.01 times its input, and 3.01 is `10·log10(2)`, so the
 /// word is the mean log energy in the levels' 1/256 dB units, up to a
 /// constant offset);
-/// state `0xf4` receives the energy-weighted mean
-/// distance, `*peak` 0.2 of the pair peak, and `0xf2` the input exponent for
-/// the next step's retained energies. The return value is the gain-weighted
+/// [`lvl::WEIGHTED_DIST`] receives the energy-weighted mean
+/// distance, `*peak` 0.2 of the pair peak, and [`lvl::PREV_ENERGY_EXP`] the
+/// input exponent for the next step's retained energies. The return value is
+/// the gain-weighted
 /// mean distance, in Q15 at exponent 3, rounded with saturation.
 ///
 /// Domain: the divides inside want non-degenerate inputs — a zero `count` or a
@@ -429,7 +485,6 @@ fn noise_floor_tracker(
     let mut wsum_e: i16 = 10;
     let mut prev_m: i16 = 0;
     let mut prev_e: i16 = 0;
-    let mut out_at: usize = 0x81; // state + 0x102
 
     *peak = 0;
 
@@ -449,17 +504,17 @@ fn noise_floor_tracker(
     {
         let mut m = [0i16; 16];
         let mut e = [0i16; 16];
-        m.copy_from_slice(&state[0x29..0x39]);
-        e.copy_from_slice(&state[0x39..0x49]);
+        m.copy_from_slice(&state[lvl::NOISE_FLOOR..lvl::NOISE_FLOOR + 16]);
+        e.copy_from_slice(&state[lvl::NOISE_FLOOR_EXP..lvl::NOISE_FLOOR_EXP + 16]);
         band_gain_envelope(&m, &e, &mut env);
     }
 
     // Tracking step, clamped into [0x100, 0x200].
-    let lvl = state[0x24];
-    let step: i32 = if lvl < -0x18ff {
+    let long_term = state[lvl::LONG_TERM];
+    let step: i32 = if long_term < -0x18ff {
         0x200
     } else {
-        let d = (lvl as i32).wrapping_sub(state[0x28] as i32) as i16;
+        let d = (long_term as i32).wrapping_sub(state[lvl::BACKGROUND] as i32) as i16;
         let t = (((d as i32).wrapping_mul(0x3332)) >> 16) as i16;
         if t > 0x200 {
             0x200
@@ -473,10 +528,10 @@ fn noise_floor_tracker(
     let mut sum: i64 = 0;
     for band in 0..16i16 {
         let i = band as usize;
-        let f2 = state[0x79] as u16; // state + 0xf2
+        let f2 = state[lvl::PREV_ENERGY_EXP] as u16;
 
         let a = new[i];
-        let b = read_i32(state, 2 * i);
+        let b = read_i32(state, lvl::PREV_ENERGY + 2 * i);
         let na = (norm_bsr_or_zero(a) as i16) as u16;
         let nb = (norm_bsr_or_zero(b) as i16) as u16;
         let mut e_sum: i16 = 0;
@@ -489,10 +544,10 @@ fn noise_floor_tracker(
         ) as u16;
         e_sum = e_sum.wrapping_sub(1);
 
-        let mut floor_m = state[0x29 + i] as u16; // retained floor mantissa
-        let mut floor_e = state[0x39 + i] as u16; // retained floor exponent
-        let mut min_m = state[0x49 + i] as u16; // running minimum mantissa
-        let mut min_e = state[0x59 + i] as u16; // running minimum exponent
+        let mut floor_m = state[lvl::NOISE_FLOOR + i] as u16;
+        let mut floor_e = state[lvl::NOISE_FLOOR_EXP + i] as u16;
+        let mut min_m = state[lvl::NOISE_MIN + i] as u16;
+        let mut min_e = state[lvl::NOISE_MIN_EXP + i] as u16;
 
         let mut d_mant: i16 = 0;
         let mut d_exp: i16 = 0;
@@ -511,7 +566,7 @@ fn noise_floor_tracker(
         let mut thr_e: i16 = 0;
         let thr = add_norm(floor_m as i16, floor_e as i16, step as i16, 7, &mut thr_e) as u16;
 
-        let hang = state[0x9c]; // startup counter, state + 0x138
+        let hang = state[lvl::STARTUP];
         let ret: u16;
         if hang < 8 {
             let mut c = min_m as i16;
@@ -544,7 +599,7 @@ fn noise_floor_tracker(
             min_m = oa as u16;
             min_e = ob as u16;
         } else {
-            let age = state[0x69 + i]; // hold countdown, state + 0xd2
+            let age = state[lvl::NOISE_HOLD + i];
             if age > 0 {
                 let mut m = min_m as i16;
                 let mut e = min_e as i16;
@@ -562,12 +617,12 @@ fn noise_floor_tracker(
             }
         }
 
-        state[0x69 + i] = ret as i16;
-        state[0x49 + i] = min_m as i16;
-        state[0x59 + i] = min_e as i16;
-        state[0x29 + i] = floor_m as i16;
-        state[0x39 + i] = floor_e as i16;
-        write_i32(state, 2 * i, new[i]);
+        state[lvl::NOISE_HOLD + i] = ret as i16;
+        state[lvl::NOISE_MIN + i] = min_m as i16;
+        state[lvl::NOISE_MIN_EXP + i] = min_e as i16;
+        state[lvl::NOISE_FLOOR + i] = floor_m as i16;
+        state[lvl::NOISE_FLOOR_EXP + i] = floor_e as i16;
+        write_i32(state, lvl::PREV_ENERGY + 2 * i, new[i]);
 
         let mut diff_m: i16 = 0;
         let mut diff_e: i16 = 0;
@@ -605,8 +660,8 @@ fn noise_floor_tracker(
             band,
             gain,
             env[i],
-            state[0x24],
-            state[0x28],
+            state[lvl::LONG_TERM],
+            state[lvl::BACKGROUND],
         );
 
         let dm = diff_m;
@@ -619,12 +674,11 @@ fn noise_floor_tracker(
             let r = add_norm(prev_m, prev_e, dm, de, &mut e);
             prev_m = r;
             prev_e = e;
-            state[out_at] = high16(shift32(up16(r), e.wrapping_sub(7)));
-            out_at += 1;
+            state[lvl::PAIR_DIST + i / 2] = high16(shift32(up16(r), e.wrapping_sub(7)));
         }
 
         if band == 0 {
-            state[0x99] = high16(shift32(up16(dm), de.wrapping_sub(5)));
+            state[lvl::BAND0_DIST] = high16(shift32(up16(dm), de.wrapping_sub(5)));
         }
 
         sum = sum.wrapping_add(shift32(up16(log_m), log_e.wrapping_sub(7)) as i64);
@@ -634,15 +688,15 @@ fn noise_floor_tracker(
     // 0x9a1c/2^16 = 0.602 on the frame mean, 0xcccc/2^16 = 0.8 on the retained
     // value, so it settles at about three times the mean.
     let mean = (((sum >> 4) as i32).wrapping_add(0x0700_0000) >> 16) as i16;
-    state[0x9d] = high16(
+    state[lvl::MEAN_LEVEL] = high16(
         (mean as i32)
             .wrapping_mul(0x9a1c)
-            .wrapping_add((state[0x9d] as i32).wrapping_mul(0xcccc)),
+            .wrapping_add((state[lvl::MEAN_LEVEL] as i32).wrapping_mul(0xcccc)),
     );
 
     let mut e88: i16 = 0;
     let q = div_norm(up16(dist_m), dist_e, wsum_m, wsum_e, &mut e88);
-    state[0x7a] = high16(shl_sat(up16(q), e88.wrapping_sub(2)));
+    state[lvl::WEIGHTED_DIST] = high16(shl_sat(up16(q), e88.wrapping_sub(2)));
 
     let v = shl_sat((*peak as i32).wrapping_mul(0x3332), peak_e.wrapping_sub(3));
     let r = v.wrapping_add(0x8000);
@@ -667,7 +721,7 @@ fn noise_floor_tracker(
     } else {
         r
     };
-    state[0x79] = new_exp;
+    state[lvl::PREV_ENERGY_EXP] = new_exp;
     (r >> 16) as u16
 }
 
@@ -838,8 +892,8 @@ fn log_scaled_product(
 /// Reference routine: `0x1031d4f0`.
 fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
     let mut acc: i64 = 0;
-    for i in 0..16usize {
-        let v = shift32((mant[i] as i32) << 16, exp[i].wrapping_sub(5));
+    for (&m, &e) in mant[..16].iter().zip(&exp[..16]) {
+        let v = shift32((m as i32) << 16, e.wrapping_sub(5));
         acc = acc.wrapping_add(v as i64);
     }
     let t = ((((acc as u64) >> 4) as u32) as i32) >> 16;
@@ -851,9 +905,9 @@ fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
 
     let mut ramp = (mean.wrapping_add(0x2800) as u32).wrapping_shl(16) as i32;
     let mut total = 0i32;
-    for i in 0..16usize {
-        let x = ((mant[i].wrapping_neg() as i32) << 16) as i64;
-        let s = exp[i].wrapping_sub(5) as i32;
+    for ((o, &m), &e) in out[..16].iter_mut().zip(&mant[..16]).zip(&exp[..16]) {
+        let x = ((m.wrapping_neg() as i32) << 16) as i64;
+        let s = e.wrapping_sub(5) as i32;
         let sv = if s < 0 {
             sar64(x, (-s) as u32 as u8)
         } else {
@@ -862,7 +916,7 @@ fn band_gain_envelope(mant: &[i16], exp: &[i16], out: &mut [i16]) {
         let mut v = high16(sv.wrapping_add(ramp));
         v = v.clamp(0x400, 0x2800);
         ramp = ramp.wrapping_sub(0x266_6000);
-        out[i] = v;
+        *o = v;
         total = total.wrapping_add(v as i32);
     }
     let g = div32_half(0x3ff_ffff, (total >> 4) as i16) as i16;
