@@ -214,6 +214,9 @@ fn quantize_coeff_blocks(
         // Skip the block-mean slot.
         vi += 1;
         if (per_block as i16) > 0 {
+            // `weight[j]` is read only for a coefficient that has bits, so
+            // the loop is counted rather than run over the table.
+            #[allow(clippy::needless_range_loop)]
             for j in 0..per_block as usize {
                 let bits = allocs[ai];
                 ai += 1;

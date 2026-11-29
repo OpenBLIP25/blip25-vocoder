@@ -284,11 +284,7 @@ pub(crate) fn pow2_vector(dst: &mut [i16], out_exp: &mut i16, src: &[i16], n: u1
     fill16(dst, 0, n as i16);
     let mut exps = [0i16; 56];
     let len = if (n as i16) > 0 { n as usize } else { 0 };
-    for ((d, &s), e) in dst[..len]
-        .iter_mut()
-        .zip(&src[..len])
-        .zip(&mut exps[..len])
-    {
+    for ((d, &s), e) in dst[..len].iter_mut().zip(&src[..len]).zip(&mut exps[..len]) {
         *d = high16(pow2_frac(((s as i32) << 16) >> 10, e));
     }
     let mut mx = exps[0];

@@ -11,6 +11,9 @@ use crate::engine::bfp::{
     add_norm, add_recip_split, ceil_and_residual, div_norm, frac_at_exp, ratio_round, sqrt_norm,
     sub_norm,
 };
+use crate::engine::decode::state::{
+    V_ONSET_EXP, V_ONSET_POS, V_PHASE, V_PHASE_TERMS, V_TABLE, V_TABLE_EXP,
+};
 use crate::engine::fft::inverse_real_fft;
 use crate::engine::fixed::{
     high16, norm_bsr_or_zero, norm_scan, norm_scan_or_zero, read_i32, shift32, shift_trunc_mag16,
@@ -90,8 +93,8 @@ pub(crate) fn synthesise_voiced_subframe(
     kmin_freq: i16,
     cos_tbl: &[i16],
 ) {
-    let mut last_pos = state[0xaa];
-    let mut last_exp = state[0xab];
+    let mut last_pos = state[V_ONSET_POS];
+    let mut last_exp = state[V_ONSET_EXP];
     let prev_voiced = (((read_i32(prev, 4) as u32) & 0x5555_5555) != 0) as i16;
     let cur_voiced = (((read_i32(cur, 4) as u32) & 0x5555_5555) != 0) as i16;
 
@@ -107,7 +110,7 @@ pub(crate) fn synthesise_voiced_subframe(
         &mut fade_exp,
     ) as u16 as i16;
 
-    let mut pitch = read_i32(state, 0xa8);
+    let mut pitch = read_i32(state, V_PHASE);
     let mut pitch_a = pitch;
     let (mut ra, mut rb, mut f_half, mut f_dbl) = (0i16, 0i16, 0i16, 0i16);
     let refined = plan_pitch_track(
@@ -135,13 +138,13 @@ pub(crate) fn synthesise_voiced_subframe(
     }
 
     if prev_voiced != 0 && ((refined >> 16) as i16) > 0 {
-        let exp = state[0xe5] as u16 as i32;
+        let exp = state[V_TABLE_EXP] as u16 as i32;
         lay_pitch_cycles(
             &mut buf,
             &mut last_pos,
             &mut last_exp,
             prev[6],
-            &state[0xe6..],
+            &state[V_TABLE..],
             exp,
             pitch,
             rb,
@@ -162,13 +165,13 @@ pub(crate) fn synthesise_voiced_subframe(
     // index of the first harmonic collected.
     let kmin = ratio_round(kmin_freq, cur[6]) as u16 as i16;
     let voiced_cnt = {
-        let (head, tail) = state.split_at_mut(0xe5);
+        let (head, tail) = state.split_at_mut(V_TABLE_EXP);
         let (ex, spec) = tail.split_at_mut(1);
         build_voiced_spectrum(
             spec,
             &mut ex[0],
             ((neg_w0 << 0xb) >> 0x10) as i16,
-            &head[0xad..],
+            &head[V_PHASE_TERMS..],
             cur_tags,
             &cur[8..],
             cur[0x42] as u16 as i32,
@@ -182,13 +185,13 @@ pub(crate) fn synthesise_voiced_subframe(
     if voiced_cnt != 0 {
         let v = (((cur[7] as i32) << 16) >> 8).wrapping_add((nsig - 0x10) << 16);
         let sh2 = norm_bsr_or_zero(v) as u16;
-        let exp = state[0xe5] as u16 as i32;
+        let exp = state[V_TABLE_EXP] as u16 as i32;
         lay_pitch_cycle(
             &mut buf,
             high16(v.wrapping_shl(sh2 as u32)),
             (0x0fu16.wrapping_sub(sh2)) as i16,
             cur[6],
-            &state[0xe6..],
+            &state[V_TABLE..],
             exp,
             cos_tbl,
         );
@@ -199,10 +202,10 @@ pub(crate) fn synthesise_voiced_subframe(
         if f_half == 0 {
             if f_dbl != 0 {
                 cb = (((rb as i32) << 16) >> 0x11) as i16;
-                let half = read_i32(state, 0xa8) >> 1;
+                let half = read_i32(state, V_PHASE) >> 1;
                 ca = (((ra as i32) << 16) >> 0x11) as i16;
-                out_acc = (saved.wrapping_sub(read_i32(state, 0xa8)) >> 1).wrapping_add(half);
-                write_i32(state, 0xa8, half);
+                out_acc = (saved.wrapping_sub(read_i32(state, V_PHASE)) >> 1).wrapping_add(half);
+                write_i32(state, V_PHASE, half);
                 pitch = half;
             }
         } else {
@@ -216,13 +219,13 @@ pub(crate) fn synthesise_voiced_subframe(
 
         let neg_w0 = ((cur[6] as i32) << 5).wrapping_neg();
         {
-            let (head, tail) = state.split_at_mut(0xe5);
+            let (head, tail) = state.split_at_mut(V_TABLE_EXP);
             let (ex, spec) = tail.split_at_mut(1);
             build_voiced_spectrum(
                 spec,
                 &mut ex[0],
                 ((neg_w0 << 0xb) >> 0x10) as i16,
-                &head[0xad..],
+                &head[V_PHASE_TERMS..],
                 cur_tags,
                 &cur[8..],
                 cur[0x42] as u16 as i32,
@@ -232,13 +235,13 @@ pub(crate) fn synthesise_voiced_subframe(
                 cos_tbl,
             );
         }
-        let exp = state[0xe5] as u16 as i32;
+        let exp = state[V_TABLE_EXP] as u16 as i32;
         lay_pitch_cycle(
             &mut buf,
-            state[0xaa],
-            state[0xab],
+            state[V_ONSET_POS],
+            state[V_ONSET_EXP],
             cur[6],
-            &state[0xe6..],
+            &state[V_TABLE..],
             exp,
             cos_tbl,
         );
@@ -248,7 +251,7 @@ pub(crate) fn synthesise_voiced_subframe(
                 &mut last_pos,
                 &mut last_exp,
                 cur[6],
-                &state[0xe6..],
+                &state[V_TABLE..],
                 exp,
                 pitch,
                 cb,
@@ -260,14 +263,15 @@ pub(crate) fn synthesise_voiced_subframe(
         }
     }
 
-    write_i32(state, 0xa8, out_acc.wrapping_sub((count as i32) << 16));
+    write_i32(state, V_PHASE, out_acc.wrapping_sub((count as i32) << 16));
     mac_ramp(acc, &buf, fade_step, fade_exp, n);
     for i in 0..84usize {
         write_i32(state, 2 * i, buf[n as usize + i]);
     }
 
     if prev_voiced == 0 && cur_voiced == 0 {
-        write_i32(state, 0xaa, 0);
+        // Clears the position and its exponent together.
+        write_i32(state, V_ONSET_POS, 0);
         return;
     }
     let sh3 = norm_bsr_or_zero(nq) as u16;
@@ -276,9 +280,9 @@ pub(crate) fn synthesise_voiced_subframe(
         (0x0fu16.wrapping_sub(sh3)) as i16,
         last_pos,
         last_exp,
-        &mut state[0xab],
+        &mut state[V_ONSET_EXP],
     );
-    state[0xaa] = m;
+    state[V_ONSET_POS] = m;
 }
 
 /// Set up the pitch track for one half-frame and advance the phase
@@ -423,7 +427,7 @@ fn octave_up_track(
     st: &mut [i16],
 ) {
     let io0 = *io;
-    let prev = read_i32(st, 0xa8);
+    let prev = read_i32(st, V_PHASE);
     let mut v = prev.wrapping_mul(2);
     if high16(v) > 0 {
         v = v.wrapping_sub(0x10000);
@@ -440,14 +444,14 @@ fn octave_up_track(
             (0u32.wrapping_sub(4).wrapping_sub(nw)) as u16 as i16,
             &mut ex,
         );
-        st[0xab] = ex;
-        st[0xaa] = q;
+        st[V_ONSET_EXP] = ex;
+        st[V_ONSET_POS] = q;
     }
-    write_i32(st, 0xa8, v);
+    write_i32(st, V_PHASE, v);
     *out = v;
     *dbl_wrap = high16((*dbl_wrap as i32) << 0x11);
     *dbl_sat = high16(shl_sat((*dbl_sat as i32) << 16, 1));
-    *io = read_i32(st, 0xa8).wrapping_add((io0.wrapping_sub(prev)).wrapping_mul(2));
+    *io = read_i32(st, V_PHASE).wrapping_add((io0.wrapping_sub(prev)).wrapping_mul(2));
 }
 
 /// Accumulate a linearly faded-out copy of `src` into `dst`.
@@ -466,15 +470,15 @@ fn ramp_mix(dst: &mut [i32], src: &[i32], step: i16, step_exp: i16, n: i16) {
     }
     let base = (step as i32).wrapping_mul(0x10000);
     let mut acc: i32 = 0;
-    for i in 0..n as usize {
-        let x = src[i];
+    let n = n as usize;
+    for (d, &x) in dst[..n].iter_mut().zip(&src[..n]) {
         let g = high16(acc) as i32;
         let y = (high16(x) as i32)
             .wrapping_mul(g)
             .wrapping_mul(-2)
             .wrapping_sub(((((x as u32) & 0xffff).wrapping_mul(g as u32)) as i32) >> 15)
             .wrapping_add(x);
-        dst[i] = y.saturating_add(dst[i]);
+        *d = y.saturating_add(*d);
         acc = acc.saturating_add(shift32(base, step_exp));
     }
 }
@@ -494,12 +498,12 @@ fn mac_ramp(dst: &mut [i32], src: &[i32], step: i16, shift: i16, n: i16) {
     }
     let base = (step as i32) << 16;
     let mut phase = 0i32;
-    for i in 0..n as usize {
-        let s = src[i];
+    let n = n as usize;
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
         let g = (phase >> 16) as i16 as i32;
         let lo = ((s as u32 & 0xffff).wrapping_mul(g as u32) as i32) >> 15;
         let hi = ((s >> 16) as i16 as i32).wrapping_mul(g).wrapping_mul(2);
-        dst[i] = dst[i].saturating_add(lo.wrapping_add(hi));
+        *d = d.saturating_add(lo.wrapping_add(hi));
         phase = shift32(base, shift).saturating_add(phase);
     }
 }
@@ -561,12 +565,12 @@ fn build_voiced_spectrum(
     let mut cnt: i16 = 0;
     if kmin < kmax {
         let sh = (e as i16).wrapping_neg();
-        let mut idx = kmin as u16 as usize;
-        let mut kp1 = (kmin as u16).wrapping_add(1);
-        let mut left = kmax.wrapping_sub(kmin) as u16;
-        loop {
+        let first = kmin as u16 as usize;
+        let count = kmax.wrapping_sub(kmin) as u16 as usize;
+        for idx in first..first + count {
             if tags[idx] == tag {
-                let k = kp1 as i16 as i32;
+                // The harmonic number, one above its index.
+                let k = (idx + 1) as i32;
                 let phase = (phase_step as i32)
                     .wrapping_mul(k)
                     .wrapping_add(0x20)
@@ -584,12 +588,6 @@ fn build_voiced_spectrum(
                 let p2 = (cos_tbl[ci2] as i32).wrapping_mul(m).wrapping_mul(2);
                 cnt = cnt.wrapping_add(1);
                 spec[k as usize * 2 + 1] = high16(shift32(p2, sh));
-            }
-            kp1 = kp1.wrapping_add(1);
-            idx += 1;
-            left = left.wrapping_sub(1);
-            if left == 0 {
-                break;
             }
         }
     }
@@ -643,8 +641,9 @@ fn lay_pitch_cycles(
     solve_quad_ramp(&mut pos, &mut pexp, x0, a, k, c, count);
 
     if (count as i16) > 0 {
-        for i in 0..(count as usize) {
-            lay_pitch_cycle(dst, pos[i], pexp[i], step, table, exp, cos_tbl);
+        let onsets = count as usize;
+        for (&p, &e) in pos[..onsets].iter().zip(&pexp[..onsets]) {
+            lay_pitch_cycle(dst, p, e, step, table, exp, cos_tbl);
         }
     }
 
@@ -683,10 +682,11 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
     let ac = (a as i32).wrapping_mul(c as i32).wrapping_mul(2);
     let c2 = (c as i32).wrapping_mul(c as i32).wrapping_mul(2);
 
-    let mut i: i16 = 0;
-    for slot in 0..count as usize {
-        i = i.wrapping_add(1);
-        let t = (i as i32).wrapping_mul(0x10000).wrapping_sub(x0);
+    let count = count as usize;
+    let slots = out[..count].iter_mut().zip(&mut exps[..count]);
+    // `onset` counts the onsets from 1.
+    for (onset, (out_slot, exp_slot)) in (1i32..).zip(slots) {
+        let t = onset.wrapping_mul(0x10000).wrapping_sub(x0);
         let n1 = norm_bsr_or_zero(t) as u16;
         let u = (high16(t.wrapping_shl(n1 as u32 & 0x1f)) as i32)
             .wrapping_mul(c as i32)
@@ -741,8 +741,8 @@ fn solve_quad_ramp(out: &mut [i16], exps: &mut [i16], x0: i32, a: i16, k: i16, c
             e = (0xfu32.wrapping_sub(n9 as u32) & 0xffff) as i16;
             v = high16(c32.wrapping_shl(n9 as u32 & 0x1f));
         }
-        out[slot] = v;
-        exps[slot] = e;
+        *out_slot = v;
+        *exp_slot = e;
     }
 }
 
@@ -914,9 +914,10 @@ fn add_wavetable_run(
     }
     let inc = ((step as i32) << 16) >> 11;
     let mut tp = taper_phase;
-    let mut p = *cursor;
+    let start = *cursor;
+    let end = start + n as usize;
 
-    for _ in 0..n {
+    for slot in &mut dst[start..end] {
         let acc = *phase;
         *phase = acc.wrapping_add(inc);
 
@@ -940,14 +941,13 @@ fn add_wavetable_run(
         }
 
         let v = shift32(v, shift);
-        let cur = dst[p];
+        let cur = *slot;
         let r = cur.wrapping_add(v);
-        dst[p] = if ((r ^ cur) & (r ^ v)) < 0 {
+        *slot = if ((r ^ cur) & (r ^ v)) < 0 {
             (0x7fff_ffffu32).wrapping_add((v < 0) as u32) as i32
         } else {
             r
         };
-        p += 1;
     }
-    *cursor = p;
+    *cursor = end;
 }

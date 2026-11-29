@@ -194,13 +194,11 @@ pub(crate) fn detect_tone_frame(
 
     let mut peak = lin[0];
     let mut peak_i: i16 = 0;
-    let mut i: i16 = 1;
-    while i < n as i16 {
+    for i in 1..n as i16 {
         if peak < lin[i as usize] {
             peak = lin[i as usize];
             peak_i = i;
         }
-        i += 1;
     }
 
     if voiced_dibit(p, peak_i) == 1 && peak_i <= 10 {
@@ -224,18 +222,9 @@ pub(crate) fn detect_tone_frame(
             let mut forced = 0i16;
             let lo;
             let hi;
-            let mut matched = false;
-            if peak_i == 1 && (prev_code as u16).wrapping_sub(0x14) < 3 {
-                let d = hist[2];
-                let mut k: i16 = 0;
-                while k < 2 {
-                    if hist[k as usize] != d {
-                        matched = true;
-                        break;
-                    }
-                    k += 1;
-                }
-            }
+            let matched = peak_i == 1
+                && (prev_code as u16).wrapping_sub(0x14) < 3
+                && (hist[0] != hist[2] || hist[1] != hist[2]);
             if matched {
                 forced = 1;
                 lo = 0x14i32;
@@ -391,11 +380,7 @@ fn nearest_codeword(
     to: i16,
     table: &[u16],
 ) {
-    if from > to {
-        return;
-    }
-    let mut i = from;
-    loop {
+    for i in from..=to {
         let x = table[i as u16 as usize] ^ pattern;
         if (x as u32) & 0xfc00 == 0 {
             let d = popcount_low(x as u32, 10) as i16;
@@ -404,10 +389,6 @@ fn nearest_codeword(
                 *best_idx = i;
             }
         }
-        if i == to {
-            break;
-        }
-        i = i.wrapping_add(1);
     }
 }
 
@@ -445,14 +426,11 @@ pub(crate) fn tone_frame_fixup(p: &mut [i16], cos_tbl: &[i16]) {
     let ia = tone_slot(class, code, 0, cos_tbl) as u16 as i16;
     let ib = tone_slot(class, code, 1, cos_tbl) as u16 as i16;
 
-    let n = p[2];
-    let mut i: i16 = 0;
-    while i < n {
+    for i in 0..p[2] {
         if i != ia && i != ib {
             let x = p[8 + i as usize] as i32;
             p[8 + i as usize] = (x.wrapping_mul(0xa3c) >> 16) as i16;
         }
-        i += 1;
     }
 
     if p[1] >= 0x80 && p[1] < 0xa0 {
