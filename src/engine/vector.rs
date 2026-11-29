@@ -402,6 +402,7 @@ pub(crate) fn peak_exp_unflagged(vals: &[i16], flags: &[i16], n: i16) -> i32 {
 /// maximum.
 ///
 /// Reference routine: `0x1031a520`.
+#[inline(always)]
 pub(crate) fn cplx_block_exp(x: &[i16], n: i16) -> i32 {
     let mut max = 0x0100_0000i32;
     if n > 0 {

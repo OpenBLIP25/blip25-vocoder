@@ -171,21 +171,31 @@ the fixtures.
 
 ## Performance
 
-On the development machine (x86-64, one core), `cargo bench` over the speech
-corpus measures about 76 µs per frame to encode and 19 µs per frame to decode,
-at every rate. A frame is 20 ms of audio, so that is roughly 260 and 1,050
-times real time.
+On the development machine (x86-64 with AVX2, one core), `cargo bench` over the
+speech corpus measures about 72 µs per frame to encode and 17.5 µs per frame to
+decode, at every rate. A frame is 20 ms of audio, so that is roughly 280 and
+1,140 times real time.
 
 The hot loops are plain Rust written so that the compiler vectorises them, so
 the build target decides which vector instructions are used. A default x86-64
-build is limited to SSE2. Building for AVX2 takes a further 15 to 20% off both
-figures and produces the same output, which CI checks:
+build is limited to SSE2, except that the FFT and filter-bank loops are
+compiled a second time for AVX2 and that copy is used when the processor has
+it (the `runtime-avx2` feature, on by default). Without AVX2, or with the
+feature off, the figures are about 76 and 19 µs.
+
+Building the whole crate for AVX2 is faster again, about 64 and 16 µs, and
+produces the same output, which CI checks:
 
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
 64-bit ARM builds use NEON by default and need no flag.
+
+`runtime-avx2` is the only thing in the crate that uses `unsafe`: a single call
+into the AVX2 copy of a loop, after the CPU check. Turn the feature off
+(`default-features = false`) and the crate is built under
+`#![forbid(unsafe_code)]`.
 
 The engine does not allocate. The `Vocoder` methods that return a `Vec`
 allocate exactly that; the `_into` methods allocate nothing.

@@ -92,6 +92,11 @@
 //!
 //! ## Cargo features
 //!
+//! - `runtime-avx2` (on by default) — on x86-64, use AVX2 for the FFT and
+//!   filter-bank loops when the processor has it, checked at run time. Output
+//!   is identical with or without it. It is the crate's only use of `unsafe`:
+//!   one call into the AVX2 copy of a loop, made after the CPU check. With the
+//!   feature off the crate is compiled under `#![forbid(unsafe_code)]`.
 //! - `serde` (off by default) — derive `Serialize` / `Deserialize` on
 //!   the diagnostic types in [`vocoder`] ([`vocoder::Rate`],
 //!   [`vocoder::FrameStats`], [`vocoder::AnalysisStats`],
@@ -111,7 +116,11 @@
 //! [`PATENT_NOTICE.md`]: https://github.com/openBLIP25/blip25-vocoder/blob/main/PATENT_NOTICE.md
 //! [`ATTRIBUTION.md`]: https://github.com/openBLIP25/blip25-vocoder/blob/main/ATTRIBUTION.md
 
-#![forbid(unsafe_code)]
+// Unsafe code is forbidden outright unless `runtime-avx2` is on. With it on,
+// the one call that needs `unsafe` (see `avx2_dispatched!` in the engine)
+// opts out of a crate-wide `deny`.
+#![cfg_attr(not(feature = "runtime-avx2"), forbid(unsafe_code))]
+#![cfg_attr(feature = "runtime-avx2", deny(unsafe_code))]
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
 // Doc comments cross-reference crate-internal (`pub(crate)`) helpers by name;

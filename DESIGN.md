@@ -87,6 +87,15 @@ mounts `src/engine/mod.rs` as its root module, and CI builds it for
 `thumbv7em-none-eabi`, a target with no `std` and no allocator. A stray `std::`
 path or allocation in the engine fails that build.
 
+On x86-64 a few of the engine's loops (the FFT, its butterfly kernels and the
+filter-bank sums) are defined through `avx2_dispatched!` in
+`src/engine/mod.rs`. The macro compiles the same safe body twice, once for the
+build's own instruction set and once for AVX2, and calls the AVX2 copy when
+the processor reports it. The arithmetic is integer and identical in both, so
+the output cannot differ; CI runs the output tests with the `runtime-avx2`
+feature on and off. The call into the AVX2 copy is the crate's one `unsafe`
+block. The `no_std` mount never sees it.
+
 The engine's target is the reference vocoder's output. A change that scores
 better on a spectral or perceptual metric but moves the output away from the
 reference is a regression.

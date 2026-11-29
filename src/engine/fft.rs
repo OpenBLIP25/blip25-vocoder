@@ -5,63 +5,68 @@ use crate::engine::fixed::high16;
 use crate::engine::tables;
 use crate::engine::vector::cplx_block_exp;
 
-/// The complete in-place radix-2 FFT.
-///
-/// `buf` holds `2^log2n` interleaved `(re, im)` pairs, and the return value is
-/// the block exponent of the result given that of the input, `exp_in`.
-///
-/// Growth is controlled pass by pass. The headroom of the block is measured
-/// with [`cplx_block_exp`] at the start and again before every other pass
-/// (in between it is assumed to drop by two bits per pass). A block that
-/// still has headroom (more than 1) runs the plain pass; otherwise the
-/// halving pass runs and the block exponent is credited (see
-/// [`radix2_pass`]). The first pass scales by 1, 1/2 or 1/4 for a headroom of
-/// 2 or more, 0..=1, or negative. Each halving is accumulated as the 16-bit
-/// pattern `0xffff` — reproduced literally, because the reference adds it
-/// into a 32-bit accumulator without sign extension — and the total is
-/// subtracted from `exp_in`. The result is therefore `exp_in` plus the number
-/// of halvings only in its low 16 bits, which is the part callers use.
-///
-/// Structure: [`bit_reverse`], then [`bfly_pairs`] for the first (twiddle-free)
-/// pass, then `log2n - 1` twiddled passes with the span doubling each time.
-///
-/// Domain: `3 <= log2n <= 7` — the bit-reversal tables cover 8 to 128 points.
-/// (The debug assertion also admits 2, but [`bit_reverse`] has no 4-point
-/// table and would permute such a block with the 128-point one.)
-///
-/// Reference routine: `0x1031a370`.
-pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
-    let size = (1i32 << ((log2n as u8) & 0x1f)) as i16;
-    let mut be = cplx_block_exp(buf, size) as i16;
-    let mut acc: u32 = 0;
-    if be < 2 {
-        acc = 0xffff_ffff;
-    }
-    if be < 0 {
-        acc = acc.wrapping_sub(1);
-    }
-    bit_reverse(buf, size);
-    bfly_pairs(buf, size, acc as i16);
-    acc &= 0xffff;
+avx2_dispatched! {
+    /// The complete in-place radix-2 FFT.
+    ///
+    /// `buf` holds `2^log2n` interleaved `(re, im)` pairs, and the return value is
+    /// the block exponent of the result given that of the input, `exp_in`.
+    ///
+    /// Growth is controlled pass by pass. The headroom of the block is measured
+    /// with [`cplx_block_exp`] at the start and again before every other pass
+    /// (in between it is assumed to drop by two bits per pass). A block that
+    /// still has headroom (more than 1) runs the plain pass; otherwise the
+    /// halving pass runs and the block exponent is credited (see
+    /// [`radix2_pass`]). The first pass scales by 1, 1/2 or 1/4 for a headroom of
+    /// 2 or more, 0..=1, or negative. Each halving is accumulated as the 16-bit
+    /// pattern `0xffff` — reproduced literally, because the reference adds it
+    /// into a 32-bit accumulator without sign extension — and the total is
+    /// subtracted from `exp_in`. The result is therefore `exp_in` plus the number
+    /// of halvings only in its low 16 bits, which is the part callers use.
+    ///
+    /// Structure: [`bit_reverse`], then [`bfly_pairs`] for the first (twiddle-free)
+    /// pass, then `log2n - 1` twiddled passes with the span doubling each time.
+    ///
+    /// Domain: `3 <= log2n <= 7` — the bit-reversal tables cover 8 to 128 points.
+    /// (The debug assertion also admits 2, but [`bit_reverse`] has no 4-point
+    /// table and would permute such a block with the 128-point one.)
+    ///
+    /// The helpers it calls are inlined into it, so that on x86-64 the whole
+    /// transform exists in an AVX2 copy as well (see `avx2_dispatched!`).
+    ///
+    /// Reference routine: `0x1031a370`.
+    pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
+        let size = (1i32 << ((log2n as u8) & 0x1f)) as i16;
+        let mut be = cplx_block_exp(buf, size) as i16;
+        let mut acc: u32 = 0;
+        if be < 2 {
+            acc = 0xffff_ffff;
+        }
+        if be < 0 {
+            acc = acc.wrapping_sub(1);
+        }
+        bit_reverse(buf, size);
+        bfly_pairs(buf, size, acc as i16);
+        acc &= 0xffff;
 
-    // `bit_reverse` only has tables up to 128 points, and the stage twiddles
-    // stop at span 64; beyond that the transform was never defined.
-    debug_assert!((2..=7).contains(&log2n), "fft: log2n {log2n} out of range");
-    let data = &mut buf[..2 * size as usize];
-    for pass in 1..log2n {
-        be = be.wrapping_sub(2);
-        if (pass & 1) == 0 {
-            be = cplx_block_exp(data, size) as i16;
+        // `bit_reverse` only has tables up to 128 points, and the stage twiddles
+        // stop at span 64; beyond that the transform was never defined.
+        debug_assert!((2..=7).contains(&log2n), "fft: log2n {log2n} out of range");
+        let data = &mut buf[..2 * size as usize];
+        for pass in 1..log2n {
+            be = be.wrapping_sub(2);
+            if (pass & 1) == 0 {
+                be = cplx_block_exp(data, size) as i16;
+            }
+            let span = 1usize << pass;
+            if be <= 1 {
+                radix2_pass::<16>(data, span);
+                acc = acc.wrapping_add(0xffff);
+            } else {
+                radix2_pass::<15>(data, span);
+            }
         }
-        let span = 1usize << pass;
-        if be <= 1 {
-            radix2_pass::<16>(data, span);
-            acc = acc.wrapping_add(0xffff);
-        } else {
-            radix2_pass::<15>(data, span);
-        }
+        exp_in.wrapping_sub(acc as i32)
     }
-    exp_in.wrapping_sub(acc as i32)
 }
 
 /// In-place bit-reversal permutation for an FFT of `size` points.
@@ -74,6 +79,7 @@ pub(crate) fn fft(buf: &mut [i16], exp_in: i32, log2n: i16) -> i32 {
 /// 256-word buffer.
 ///
 /// Reference routine: `0x1031a870`.
+#[inline(always)]
 fn bit_reverse(buf: &mut [i16], size: i16) {
     let swaps: &[[u8; 2]] = match size {
         8 => &SWAPS8,
@@ -213,35 +219,36 @@ fn radix2_pass<const SH: u32>(data: &mut [i16], span: usize) {
     }
 }
 
-/// One group of [`radix2_pass`]: `even` and `odd` are its two halves and the
-/// rotor slices the factor pairs for the pass (see [`stage_rotors`]). The
-/// rotation is `c*re + (-s)*im`, identical to `c*re - s*im` modulo 2^32.
-///
-/// Deliberately not inlined. As a function of its own, the two `&mut` halves
-/// are known not to overlap and the loop vectorises unconditionally. Inlined
-/// into the loop over groups, the compiler instead guards the vector code
-/// with an overlap test taken across *all* groups, where the even and odd
-/// halves interleave, so the test always fails and every butterfly runs
-/// through the scalar fallback.
-#[inline(never)]
-fn radix2_group<const SH: u32>(
-    even: &mut [i16],
-    odd: &mut [i16],
-    rotor_re: &[i16],
-    rotor_im: &[i16],
-) {
-    let rotors = rotor_re.chunks_exact(2).zip(rotor_im.chunks_exact(2));
-    let points = even.chunks_exact_mut(2).zip(odd.chunks_exact_mut(2));
-    for ((e, o), (rr, ri)) in points.zip(rotors) {
-        let (re, im) = (o[0] as i32, o[1] as i32);
-        let t = (re * rr[0] as i32).wrapping_add(im * rr[1] as i32);
-        let u = (re * ri[0] as i32).wrapping_add(im * ri[1] as i32);
-        let half_re = (e[0] as i32) << 15;
-        let half_im = (e[1] as i32) << 15;
-        e[0] = (half_re.wrapping_add(t) >> SH) as i16;
-        o[0] = (half_re.wrapping_sub(t) >> SH) as i16;
-        e[1] = (half_im.wrapping_add(u) >> SH) as i16;
-        o[1] = (half_im.wrapping_sub(u) >> SH) as i16;
+avx2_dispatched! {
+    /// One group of [`radix2_pass`]: `even` and `odd` are its two halves and the
+    /// rotor slices the factor pairs for the pass (see [`stage_rotors`]). The
+    /// rotation is `c*re + (-s)*im`, identical to `c*re - s*im` modulo 2^32.
+    ///
+    /// Deliberately not inlined. As a function of its own, the two `&mut` halves
+    /// are known not to overlap and the loop vectorises unconditionally. Inlined
+    /// into the loop over groups, the compiler instead guards the vector code
+    /// with an overlap test taken across *all* groups, where the even and odd
+    /// halves interleave, so the test always fails and every butterfly runs
+    /// through the scalar fallback.
+    fn radix2_group<const SH: u32>(
+        even: &mut [i16],
+        odd: &mut [i16],
+        rotor_re: &[i16],
+        rotor_im: &[i16],
+    ) {
+        let rotors = rotor_re.chunks_exact(2).zip(rotor_im.chunks_exact(2));
+        let points = even.chunks_exact_mut(2).zip(odd.chunks_exact_mut(2));
+        for ((e, o), (rr, ri)) in points.zip(rotors) {
+            let (re, im) = (o[0] as i32, o[1] as i32);
+            let t = (re * rr[0] as i32).wrapping_add(im * rr[1] as i32);
+            let u = (re * ri[0] as i32).wrapping_add(im * ri[1] as i32);
+            let half_re = (e[0] as i32) << 15;
+            let half_im = (e[1] as i32) << 15;
+            e[0] = (half_re.wrapping_add(t) >> SH) as i16;
+            o[0] = (half_re.wrapping_sub(t) >> SH) as i16;
+            e[1] = (half_im.wrapping_add(u) >> SH) as i16;
+            o[1] = (half_im.wrapping_sub(u) >> SH) as i16;
+        }
     }
 }
 
@@ -278,6 +285,7 @@ fn radix2_lanes<const SH: u32, const L: usize>(data: &mut [i16], rr: &[i16; L], 
 /// FFT passes. `n` counts complex points; `ceil(n/2)` groups are processed.
 ///
 /// Reference routine: `0x1031aa20`.
+#[inline(always)]
 fn bfly_pairs(x: &mut [i16], n: i16, mode: i16) {
     if n <= 0 {
         return;
@@ -471,24 +479,25 @@ fn fft_butterfly_pass(buf: &mut [i16], a_off: usize, b_off: usize, n: u16) {
     );
 }
 
-/// The butterflies of [`fft_butterfly_pass`]: `fwd` is walked forwards and
-/// `back` backwards, a complex point at a time. Kept out of line for the same
-/// reason as [`radix2_group`]: as separate `&mut` arguments the two runs are
-/// known to be disjoint, which is what lets the loop vectorise.
-#[inline(never)]
-fn merge_rotate(fwd: &mut [i16], back: &mut [i16], rotor_re: &[i16], rotor_im: &[i16]) {
-    let rotors = rotor_re.chunks_exact(2).zip(rotor_im.chunks_exact(2));
-    let points = fwd.chunks_exact_mut(2).zip(back.rchunks_exact_mut(2));
-    for ((a, b), (rr, ri)) in points.zip(rotors) {
-        let (b_re, b_im) = (b[0] as i32, b[1] as i32);
-        let half_re = (a[0] as i32) << 15;
-        let half_im = (a[1] as i32) << 15;
-        let rot_re = (b_re * rr[0] as i32).wrapping_add(b_im * rr[1] as i32);
-        let rot_im = (b_re * ri[0] as i32).wrapping_add(b_im * ri[1] as i32);
-        a[0] = (half_re.wrapping_add(rot_re) >> 16) as i16;
-        b[0] = (half_re.wrapping_sub(rot_re) >> 16) as i16;
-        a[1] = (half_im.wrapping_add(rot_im) >> 16) as i16;
-        b[1] = (rot_im.wrapping_sub(half_im) >> 16) as i16;
+avx2_dispatched! {
+    /// The butterflies of [`fft_butterfly_pass`]: `fwd` is walked forwards and
+    /// `back` backwards, a complex point at a time. Kept out of line for the same
+    /// reason as [`radix2_group`]: as separate `&mut` arguments the two runs are
+    /// known to be disjoint, which is what lets the loop vectorise.
+    fn merge_rotate(fwd: &mut [i16], back: &mut [i16], rotor_re: &[i16], rotor_im: &[i16]) {
+        let rotors = rotor_re.chunks_exact(2).zip(rotor_im.chunks_exact(2));
+        let points = fwd.chunks_exact_mut(2).zip(back.rchunks_exact_mut(2));
+        for ((a, b), (rr, ri)) in points.zip(rotors) {
+            let (b_re, b_im) = (b[0] as i32, b[1] as i32);
+            let half_re = (a[0] as i32) << 15;
+            let half_im = (a[1] as i32) << 15;
+            let rot_re = (b_re * rr[0] as i32).wrapping_add(b_im * rr[1] as i32);
+            let rot_im = (b_re * ri[0] as i32).wrapping_add(b_im * ri[1] as i32);
+            a[0] = (half_re.wrapping_add(rot_re) >> 16) as i16;
+            b[0] = (half_re.wrapping_sub(rot_re) >> 16) as i16;
+            a[1] = (half_im.wrapping_add(rot_im) >> 16) as i16;
+            b[1] = (rot_im.wrapping_sub(half_im) >> 16) as i16;
+        }
     }
 }
 

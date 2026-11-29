@@ -10,5 +10,8 @@
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(no_std_guard)");
     println!("cargo::rustc-cfg=no_std_guard");
+    // The engine tests this feature of the main crate. This crate has no such
+    // feature, so the run-time AVX2 dispatch is never part of this mount.
+    println!("cargo::rustc-check-cfg=cfg(feature, values(\"runtime-avx2\"))");
     println!("cargo::rerun-if-changed=build.rs");
 }

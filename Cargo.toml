@@ -38,7 +38,14 @@ include = [
 ]
 
 [features]
-default = ["encode", "decode"]
+default = ["encode", "decode", "runtime-avx2"]
+## On x86-64, compile the FFT and filter-bank loops a second time for AVX2 and
+## use that copy when the processor reports AVX2 at run time. Output is
+## identical either way. This is the only thing in the crate that needs
+## `unsafe` (one call, after the CPU check); with the feature off the crate is
+## built under `#![forbid(unsafe_code)]`. No effect on other architectures or
+## in a build that already targets AVX2.
+runtime-avx2 = []
 ## `encode` and `decode` no longer gate anything: the whole API is always
 ## built. Both names are kept so that an existing
 ## `default-features = false, features = ["decode"]` dependency still resolves.
@@ -88,9 +95,11 @@ clap = { version = "4", features = ["derive"] }
 hound = "3"
 
 [workspace.lints.rust]
-# `src/lib.rs` forbids unsafe code in the library outright. `deny` extends the
-# rule to tests, benches, examples and the conformance crate, where one test
-# (the counting allocator in `tests/alloc_count.rs`) opts out explicitly.
+# `src/lib.rs` forbids unsafe code in the library outright unless the
+# `runtime-avx2` feature is on, when it denies it and the one dispatch macro in
+# `src/engine/mod.rs` opts out. `deny` extends the rule to tests, benches,
+# examples and the conformance crate, where one test (the counting allocator
+# in `tests/alloc_count.rs`) opts out explicitly.
 unsafe_code = "deny"
 missing_docs = "warn"
 # `no_std_guard` is set by `conformance/no-std-guard`, which mounts

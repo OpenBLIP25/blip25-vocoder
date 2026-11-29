@@ -28,6 +28,12 @@ and the drift snapshot all still match. Nothing in the public API was removed.
   `DecodeError` and `EncodeError`, and `ConvertError`.
 - `MbeParamsError::LengthMismatch`, returned by `MbeParams::new` when the
   voicing or amplitude slice does not match the harmonic count.
+- The `runtime-avx2` feature, on by default. On x86-64 the FFT and filter-bank
+  loops are also compiled for AVX2, and that copy runs when the processor
+  reports AVX2: about 5% faster encoding and 9% faster decoding, with identical
+  output. It introduces the crate's only `unsafe`, one call made after the CPU
+  check; with the feature off the crate is still built under
+  `#![forbid(unsafe_code)]`.
 - Criterion benchmarks (`cargo bench`) over the speech corpus: encode, decode,
   soft decode, info-vector decode, the wire layers alone, and rate conversion.
 - `tests/drift_snapshot.rs`, which pins output for bit errors, concealment,

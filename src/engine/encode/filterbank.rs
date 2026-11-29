@@ -113,12 +113,7 @@ pub(crate) fn subband_filterbank(
     // The sums are taken tap by tap across all forty bins at once (see
     // `SplitSums`); each is exact in 64 bits.
     assert_eq!(ns, 0x28, "subband_filterbank: only the 40-bin size exists");
-    let mut asc = SplitSums::new();
-    let mut desc = SplitSums::new();
-    for tap in 0..20 {
-        asc.add_scaled(&FB40_ASC[tap], x[tap]);
-        desc.add_scaled(&FB40_DESC[tap], x[39 - tap]);
-    }
+    let (asc, desc) = fb40_sums(x);
     let mut bin_exp = [0i16; 64];
     for bin in 0..40 {
         // The doubling and the per-bin sign pattern are applied once here.
@@ -155,6 +150,22 @@ pub(crate) fn subband_filterbank(
         }
     }
     -0x20
+}
+
+avx2_dispatched! {
+    /// Stage 2 of [`subband_filterbank`]: the forty bin sums over the
+    /// ascending input and the forty over the descending input, `x` being the
+    /// 40 folded words. Twenty taps each, taken a tap at a time across all
+    /// bins.
+    fn fb40_sums(x: &[i16]) -> (SplitSums, SplitSums) {
+        let mut asc = SplitSums::new();
+        let mut desc = SplitSums::new();
+        for tap in 0..20 {
+            asc.add_scaled(&FB40_ASC[tap], x[tap]);
+            desc.add_scaled(&FB40_DESC[tap], x[39 - tap]);
+        }
+        (asc, desc)
+    }
 }
 
 /// Forty running sums of `i16 * i16` products, built up one input word at a

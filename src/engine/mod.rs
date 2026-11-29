@@ -48,6 +48,54 @@
 // its buffers, their exponents and its tables as separate arguments.
 #![allow(clippy::too_many_arguments)]
 
+/// Define a function whose body is compiled twice on x86-64: once for the
+/// instruction set the crate is built for, and once for AVX2, chosen on each
+/// call from what the processor reports.
+///
+/// The body is ordinary safe code and is the same in both copies; only the
+/// instructions the compiler may use differ, so the two cannot produce
+/// different results. The single `unsafe` block is the call into the AVX2
+/// copy, made only after AVX2 has been detected.
+///
+/// On other architectures, in builds that already assume AVX2, with the
+/// `runtime-avx2` feature off, and in the `no_std` mount of this module, the
+/// function is just its body. Either way it is never inlined: the loops this
+/// is used for vectorise only as functions of their own (see
+/// `fft::radix2_group`).
+macro_rules! avx2_dispatched {
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident $(<const $c:ident: $ct:ty>)? ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block
+    ) => {
+        $(#[$meta])*
+        #[inline(never)]
+        $vis fn $name $(<const $c: $ct>)? ($($arg: $ty),*) $(-> $ret)? {
+            #[inline(always)]
+            fn body $(<const $c: $ct>)? ($($arg: $ty),*) $(-> $ret)? $body
+
+            #[cfg(all(
+                feature = "runtime-avx2",
+                target_arch = "x86_64",
+                not(target_feature = "avx2"),
+                not(no_std_guard)
+            ))]
+            #[allow(unsafe_code)]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn avx2 $(<const $c: $ct>)? ($($arg: $ty),*) $(-> $ret)? {
+                    body $(::<$c>)? ($($arg),*)
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: `avx2` requires only that the processor supports
+                    // AVX2, which was checked on the line above.
+                    return unsafe { avx2 $(::<$c>)? ($($arg),*) };
+                }
+            }
+            body $(::<$c>)? ($($arg),*)
+        }
+    };
+}
+
 pub mod tables;
 
 mod amplitudes;
