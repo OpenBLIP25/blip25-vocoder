@@ -22,6 +22,8 @@
 //! generation. Adding a new wire format or a new codec generation must
 //! not require any change here.
 
+// An empty placeholder that shipped in 1.0.0; kept so the path still resolves.
+#[doc(hidden)]
 pub mod quantize;
 
 use core::f32::consts::PI;
@@ -51,60 +53,62 @@ const L_CAP: usize = L_MAX as usize;
 /// Storage is fixed-size (stack-allocated, no heap). Entries for `l > L`
 /// are implementation detail and must not be read.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "Unvalidated")
+)]
 pub struct MbeParams {
     /// Fundamental frequency in radians/sample. Range `(0, π)`.
     omega_0: f32,
     /// Harmonic count. Invariant: `L_MIN <= l <= L_MAX`.
     l: u8,
     /// Per-harmonic voicing. Index `l-1` holds `v_l`; entries `>= l` unused.
-    #[cfg_attr(feature = "serde", serde(with = "serde_l_cap_bool"))]
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_as_slice"))]
     voiced: [bool; L_CAP],
     /// Per-harmonic spectral amplitudes. Index `l-1` holds `M_l`;
     /// entries `>= l` unused.
-    #[cfg_attr(feature = "serde", serde(with = "serde_l_cap_f32"))]
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_as_slice"))]
     amplitudes: [f32; L_CAP],
 }
 
+/// serde has no impl for arrays this long; a slice serializes the same way.
 #[cfg(feature = "serde")]
-mod serde_l_cap_bool {
-    use super::L_CAP;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(v: &[bool; L_CAP], s: S) -> Result<S::Ok, S::Error> {
-        v.as_slice().serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[bool; L_CAP], D::Error> {
-        let v = Vec::<bool>::deserialize(d)?;
-        if v.len() != L_CAP {
-            return Err(serde::de::Error::invalid_length(
-                v.len(),
-                &format!("{L_CAP}").as_str(),
-            ));
-        }
-        let mut out = [false; L_CAP];
-        out.copy_from_slice(&v);
-        Ok(out)
-    }
+fn serialize_as_slice<S, T>(v: &[T; L_CAP], s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+    T: serde::Serialize,
+{
+    serde::Serialize::serialize(v.as_slice(), s)
+}
+
+/// The serialized form of [`MbeParams`], before its invariants are checked.
+///
+/// Deserialization goes through [`MbeParams::new`], so data from outside
+/// cannot produce a value the accessors would index out of bounds on.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "MbeParams")]
+struct Unvalidated {
+    omega_0: f32,
+    l: u8,
+    voiced: Vec<bool>,
+    amplitudes: Vec<f32>,
 }
 
 #[cfg(feature = "serde")]
-mod serde_l_cap_f32 {
-    use super::L_CAP;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(v: &[f32; L_CAP], s: S) -> Result<S::Ok, S::Error> {
-        v.as_slice().serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; L_CAP], D::Error> {
-        let v = Vec::<f32>::deserialize(d)?;
-        if v.len() != L_CAP {
-            return Err(serde::de::Error::invalid_length(
-                v.len(),
-                &format!("{L_CAP}").as_str(),
-            ));
+impl TryFrom<Unvalidated> for MbeParams {
+    type Error = MbeParamsError;
+
+    fn try_from(raw: Unvalidated) -> Result<Self, Self::Error> {
+        let n = usize::from(raw.l);
+        if raw.voiced.len() != L_CAP || raw.amplitudes.len() != L_CAP {
+            return Err(MbeParamsError::LengthMismatch);
         }
-        let mut out = [0.0f32; L_CAP];
-        out.copy_from_slice(&v);
-        Ok(out)
+        if n > L_CAP {
+            return Err(MbeParamsError::HarmonicCountOutOfRange);
+        }
+        Self::new(raw.omega_0, raw.l, &raw.voiced[..n], &raw.amplitudes[..n])
     }
 }
 
@@ -118,7 +122,22 @@ pub enum MbeParamsError {
     HarmonicCountOutOfRange,
     /// A spectral amplitude was negative or non-finite.
     InvalidAmplitude,
+    /// The voicing or amplitude slice does not hold one entry per harmonic.
+    LengthMismatch,
 }
+
+impl core::fmt::Display for MbeParamsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::OmegaOutOfRange => "fundamental frequency is outside (0, π)",
+            Self::HarmonicCountOutOfRange => "harmonic count is outside 9..=56",
+            Self::InvalidAmplitude => "a spectral amplitude is negative or not finite",
+            Self::LengthMismatch => "voicing or amplitude count does not match the harmonic count",
+        })
+    }
+}
+
+impl std::error::Error for MbeParamsError {}
 
 impl MbeParams {
     /// Construct from `ω₀`, `L`, and per-harmonic voicing and amplitude
@@ -131,6 +150,10 @@ impl MbeParams {
     /// pair analytically from `b₀` (BABA-A §6.1 Eqs. 46–47); half-rate
     /// AMBE+2 derives them by lookup (Annex L). Either way the wire side
     /// owns the pairing, and the two are kept as supplied.
+    ///
+    /// # Errors
+    ///
+    /// An [`MbeParamsError`] naming the first invariant the inputs break.
     pub fn new(
         omega_0: f32,
         l: u8,
@@ -145,7 +168,7 @@ impl MbeParams {
         }
         let n = l as usize;
         if voiced.len() != n || amplitudes.len() != n {
-            return Err(MbeParamsError::HarmonicCountOutOfRange);
+            return Err(MbeParamsError::LengthMismatch);
         }
         for &m in amplitudes {
             if !m.is_finite() || m < 0.0 {
@@ -180,6 +203,7 @@ impl MbeParams {
     /// use [`Self::silence_half_rate`] instead. Mixing them silently fails
     /// at `halfrate::dequantize::quantize` with
     /// `DecodeError::BadPitch`.
+    #[must_use]
     pub fn silence() -> Self {
         Self {
             omega_0: 4.0 * PI / 39.5,
@@ -201,6 +225,7 @@ impl MbeParams {
     /// quantizer and wants a "no-content" placeholder frame
     /// (analysis-encoder silence dispatch, erasure substitution,
     /// preroll output, etc).
+    #[must_use]
     pub fn silence_half_rate() -> Self {
         // The b̂₀=0 row of the Annex L table gives the largest
         // half-rate ω₀ in canonical form. Hardcoded here to avoid a
@@ -219,12 +244,14 @@ impl MbeParams {
 
     /// Fundamental frequency in radians/sample.
     #[inline]
+    #[must_use]
     pub fn omega_0(&self) -> f32 {
         self.omega_0
     }
 
     /// Number of harmonics `L`.
     #[inline]
+    #[must_use]
     pub fn harmonic_count(&self) -> u8 {
         self.l
     }
@@ -234,6 +261,7 @@ impl MbeParams {
     /// Panics in debug builds if `l` is out of range; in release builds
     /// returns `false` for out-of-range indices.
     #[inline]
+    #[must_use]
     pub fn voiced(&self, l: u8) -> bool {
         debug_assert!(l >= 1 && l <= self.l, "harmonic index out of range");
         *self.voiced.get(l as usize - 1).unwrap_or(&false)
@@ -241,6 +269,7 @@ impl MbeParams {
 
     /// Spectral amplitude `M_l` for harmonic `l`. Indexed `1..=L`.
     #[inline]
+    #[must_use]
     pub fn amplitude(&self, l: u8) -> f32 {
         debug_assert!(l >= 1 && l <= self.l, "harmonic index out of range");
         *self.amplitudes.get(l as usize - 1).unwrap_or(&0.0)
@@ -248,14 +277,28 @@ impl MbeParams {
 
     /// Slice of voicing decisions `v_1..v_L`.
     #[inline]
+    #[must_use]
     pub fn voiced_slice(&self) -> &[bool] {
         &self.voiced[..self.l as usize]
     }
 
     /// Slice of spectral amplitudes `M_1..M_L`.
     #[inline]
+    #[must_use]
     pub fn amplitudes_slice(&self) -> &[f32] {
         &self.amplitudes[..self.l as usize]
+    }
+
+    /// Move the fundamental, keeping `L`, voicing and amplitudes. The caller
+    /// keeps `omega_0` inside `(0, π)`.
+    pub(crate) fn set_omega_0(&mut self, omega_0: f32) {
+        debug_assert!(omega_0 > 0.0 && omega_0 < PI, "ω₀ out of range");
+        self.omega_0 = omega_0;
+    }
+
+    /// The voicing decisions `v_1..v_L`, for rewriting in place.
+    pub(crate) fn voiced_slice_mut(&mut self) -> &mut [bool] {
+        &mut self.voiced[..self.l as usize]
     }
 
     /// Compute the harmonic count `L` implied by `ω₀` per BABA-A §6.1
@@ -268,6 +311,7 @@ impl MbeParams {
     /// Clamped to `[L_MIN, L_MAX]`. The inner floor rounds `π/ω₀` to
     /// the nearest integer with a 0.25 offset before the 0.9254 scale,
     /// so this is **not** the same as `floor(π/ω₀)` — do not simplify.
+    #[must_use]
     pub fn harmonic_count_for(omega_0: f32) -> u8 {
         // `!(omega_0 > 0.0)` deliberately also catches NaN (NaN <= 0.0 is false); do not rewrite
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -387,5 +431,25 @@ mod tests {
             assert_eq!(p.voiced(i), voiced[i as usize - 1]);
             assert_eq!(p.amplitude(i), amps[i as usize - 1]);
         }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trips_and_rejects_values_the_constructor_would() {
+        let voiced: Vec<bool> = (0..12).map(|i| i % 3 == 0).collect();
+        let amps: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
+        let p = MbeParams::new(0.2, 12, &voiced, &amps).unwrap();
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<MbeParams>(&json).unwrap(), p);
+
+        // A harmonic count past the storage must be an error, not a value
+        // whose accessors index out of bounds.
+        let too_many = json.replace("\"l\":12", "\"l\":200");
+        assert_ne!(too_many, json);
+        assert!(serde_json::from_str::<MbeParams>(&too_many).is_err());
+
+        let bad_omega = json.replace("\"omega_0\":0.2", "\"omega_0\":9.0");
+        assert_ne!(bad_omega, json);
+        assert!(serde_json::from_str::<MbeParams>(&bad_omega).is_err());
     }
 }

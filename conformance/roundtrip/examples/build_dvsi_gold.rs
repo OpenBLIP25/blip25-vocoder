@@ -1,12 +1,13 @@
-//! One-shot regeneration of `tests/dvsi_gold.bin` from reference captures.
+//! Build `tests/dvsi_gold.bin` from reference captures.
 //!
-//! The fixture is committed, so this only needs running if the capture set
-//! changes. It reads a directory of reference-produced artifacts — none of
-//! which are redistributable — and writes the compact form the conformance
-//! test replays. See `tests/dvsi_gold.rs` for the layout it emits.
+//! The fixture is git-ignored: it is derived from reference-vocoder output,
+//! which is not redistributable, so each maintainer builds it locally. This
+//! reads a directory of captures and writes the compact form that
+//! `tests/dvsi_gold.rs` replays; the layout is documented there.
 //!
 //! ```sh
-//! cargo run --release -p blip25-vocoder --example build_dvsi_gold -- <capture-dir>
+//! cargo run --release -p blip25-conformance-roundtrip \
+//!     --example build_dvsi_gold -- <capture-dir> [vector]
 //! ```
 //!
 //! `<capture-dir>` must contain, for the vector named by the optional second
@@ -22,17 +23,10 @@
 //!   imbe/<vec>.bits            those bits, 12 bytes/frame
 //! ```
 
+use blip25_conformance_roundtrip::corpus::{repo_root, RATES};
 use blip25_vocoder::vocoder::{Rate, Transcoder};
 use std::fs;
 use std::path::Path;
-
-/// Rates in the order `tests/dvsi_gold.rs` expects them.
-const RATES: [Rate; 4] = [
-    Rate::FullRate7200x4400,
-    Rate::FullRate4400x4400,
-    Rate::HalfRate3600x2450,
-    Rate::HalfRate2450x2450,
-];
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -53,7 +47,7 @@ fn main() {
     out.extend(&pcm);
 
     for rate in RATES {
-        let frame_bytes = rate.fec_frame_bytes();
+        let frame_bytes = rate.frame_bytes();
         let src: Vec<&[u8]> = match rate {
             Rate::FullRate7200x4400 | Rate::FullRate4400x4400 => imbe.chunks_exact(11).collect(),
             _ => ambe.chunks_exact(7).collect(),
@@ -79,7 +73,7 @@ fn main() {
         out.extend(&bits);
     }
 
-    let dest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dvsi_gold.bin");
+    let dest = repo_root().join("tests/dvsi_gold.bin");
     fs::write(&dest, &out).expect("write fixture");
     println!(
         "wrote {} bytes ({n_frames} frames) to {}",

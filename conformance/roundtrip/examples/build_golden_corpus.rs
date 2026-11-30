@@ -1,19 +1,17 @@
-//! Regenerate `tests/golden_corpus.bin` — the shippable regression corpus.
+//! Regenerate `tests/golden_corpus.bin`, the regression corpus that ships
+//! with the crate.
 //!
-//! **This fixture is not an oracle.** Every byte in it was produced by this
-//! crate, so it can only ever answer "is the output still what it was when
-//! this was built", never "is the output correct". Correctness is established
+//! Every byte in the fixture was produced by this crate, so it detects change
+//! and cannot show that the output is correct. Correctness is established
 //! against the reference vocoder by `tests/dvsi_gold.rs`, whose fixture is not
-//! redistributable and stays in the repository. This corpus exists so that the
-//! drift and cross-platform questions have an answer anyone can run — a
-//! consumer, CI on aarch64, a downstream packager — without that data.
+//! redistributable.
 //!
-//! Regenerate only when the codec output is *intended* to change, and re-run
+//! Regenerate only when the codec output is meant to change, and run
 //! `dvsi_gold` first: a regenerated corpus agrees with whatever the code does
 //! at the moment it runs, including a mistake.
 //!
 //! ```sh
-//! cargo run --release -p blip25-vocoder --example build_golden_corpus -- \
+//! cargo run --release -p blip25-conformance-roundtrip --example build_golden_corpus -- \
 //!     <osr-dir> [seconds-per-speaker]
 //! ```
 //!
@@ -24,24 +22,18 @@
 //! Repository". That credit is carried in `ATTRIBUTION.md` and in the fixture
 //! header.
 //!
-//! Speech alone does not exercise the codec. Harvard sentences are clean
-//! studio voice: they never reach tone synthesis, the silence descriptor, or
-//! the level extremes. Synthetic sources covering those are appended here —
-//! they are signal generation, owe nothing to anyone, and are reproducible
-//! from the constants below.
+//! Harvard sentences are clean studio voice and never reach tone synthesis,
+//! the silence descriptor or the level extremes. Synthetic sources covering
+//! those are appended; they are generated from the constants below.
 
+use blip25_conformance_roundtrip::codec::{decode_all, encode_all};
+use blip25_conformance_roundtrip::corpus::{repo_root, RATES};
+use blip25_conformance_roundtrip::dibits;
+use blip25_conformance_roundtrip::io::read_wav;
 use blip25_vocoder::vocoder::{FrameStatus, Rate, Vocoder, FRAME_SAMPLES};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::Path;
-
-/// Rates in the order `tests/golden_corpus.rs` replays them.
-const RATES: [Rate; 4] = [
-    Rate::FullRate7200x4400,
-    Rate::FullRate4400x4400,
-    Rate::HalfRate3600x2450,
-    Rate::HalfRate2450x2450,
-];
 
 const SAMPLE_RATE: usize = 8_000;
 
@@ -70,7 +62,7 @@ fn main() {
     assert!(!wavs.is_empty(), "no .wav files in {}", dir.display());
 
     for path in &wavs {
-        let pcm = read_wav_8k_mono(path);
+        let pcm = read_wav(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         sources.push((name, loudest_window(&pcm, window)));
     }
@@ -101,12 +93,8 @@ fn main() {
 
         // Encode side: every wire byte this crate emits, at all four rates.
         for rate in RATES {
-            let mut tx = Vocoder::new(rate);
-            let mut wire: Vec<u8> = Vec::new();
-            for frame in pcm.chunks_exact(FRAME_SAMPLES) {
-                wire.extend(tx.encode_pcm(frame).expect("frame length"));
-            }
-            out.extend((rate.fec_frame_bytes() as u16).to_le_bytes());
+            let wire = encode_all(rate, pcm);
+            out.extend((rate.frame_bytes() as u16).to_le_bytes());
             out.extend((wire.len() as u32).to_le_bytes());
             out.extend(&wire);
         }
@@ -115,16 +103,7 @@ fn main() {
         // rates, and once more through `decode_info` under a severity the
         // wire path cannot express, so concealment is covered too.
         for rate in [Rate::FullRate7200x4400, Rate::HalfRate3600x2450] {
-            let mut tx = Vocoder::new(rate);
-            let mut wire: Vec<u8> = Vec::new();
-            for frame in pcm.chunks_exact(FRAME_SAMPLES) {
-                wire.extend(tx.encode_pcm(frame).expect("frame length"));
-            }
-            let mut rx = Vocoder::new(rate);
-            let mut pcm_out: Vec<i16> = Vec::new();
-            for f in wire.chunks_exact(rate.fec_frame_bytes()) {
-                pcm_out.extend(rx.decode_bits(f).expect("frame length"));
-            }
+            let pcm_out = decode_all(rate, &encode_all(rate, pcm));
             out.extend((pcm_out.len() as u32).to_le_bytes());
             for s in &pcm_out {
                 out.extend(s.to_le_bytes());
@@ -140,7 +119,7 @@ fn main() {
     let mut conceal: Vec<i16> = Vec::new();
     for (i, frame) in probe.chunks_exact(FRAME_SAMPLES).enumerate() {
         let bits = tx.encode_pcm(frame).expect("frame length");
-        let info = blip25_vocoder::halfrate::frame::decode_frame(&unpack_dibits(&bits)).info;
+        let info = blip25_vocoder::halfrate::frame::decode_frame(&dibits::unpack(&bits)).info;
         // 0, 1, .. 15, then LOST every 17th frame.
         let status = if i % 17 == 16 {
             FrameStatus::LOST
@@ -154,20 +133,9 @@ fn main() {
         out.extend(s.to_le_bytes());
     }
 
-    let dest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_corpus.bin");
+    let dest = repo_root().join("tests/golden_corpus.bin");
     fs::write(&dest, &out).expect("write fixture");
     eprintln!("wrote {} ({} bytes)", dest.display(), out.len());
-}
-
-/// 36 dibits from a 9-byte half-rate frame, MSB-first.
-fn unpack_dibits(bytes: &[u8]) -> [u8; 36] {
-    let mut d = [0u8; 36];
-    for (i, slot) in d.iter_mut().enumerate() {
-        let hi = (bytes[(2 * i) / 8] >> (7 - ((2 * i) % 8))) & 1;
-        let lo = (bytes[(2 * i + 1) / 8] >> (7 - ((2 * i + 1) % 8))) & 1;
-        *slot = (hi << 1) | lo;
-    }
-    d
 }
 
 /// The frame-aligned window with the most energy — speech, not leading silence.
@@ -241,38 +209,4 @@ fn synthetic_sources(window: usize) -> Vec<(String, Vec<i16>)> {
                 .collect()
         }),
     ]
-}
-
-/// Minimal RIFF reader: 8 kHz mono 16-bit PCM only, which is what the corpus is.
-fn read_wav_8k_mono(path: &Path) -> Vec<i16> {
-    let b = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert!(
-        &b[0..4] == b"RIFF" && &b[8..12] == b"WAVE",
-        "not a WAV: {}",
-        path.display()
-    );
-    let (mut at, mut data) = (12usize, None);
-    while at + 8 <= b.len() {
-        let id = &b[at..at + 4];
-        let sz = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
-        let body = at + 8;
-        if id == b"fmt " {
-            let ch = u16::from_le_bytes(b[body + 2..body + 4].try_into().unwrap());
-            let rate = u32::from_le_bytes(b[body + 4..body + 8].try_into().unwrap());
-            let bits = u16::from_le_bytes(b[body + 14..body + 16].try_into().unwrap());
-            assert_eq!(
-                (ch, rate, bits),
-                (1, 8000, 16),
-                "{}: want 8 kHz mono 16-bit",
-                path.display()
-            );
-        } else if id == b"data" {
-            data = Some(&b[body..(body + sz).min(b.len())]);
-        }
-        at = body + sz + (sz & 1);
-    }
-    data.unwrap_or_else(|| panic!("{}: no data chunk", path.display()))
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect()
 }

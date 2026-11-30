@@ -2,10 +2,8 @@
 //! vocoder.
 //!
 //! This crate is a thin `#[wasm_bindgen]` shim over the public
-//! [`blip25_vocoder::vocoder`] decode API. It builds against the crate with
-//! `default-features = false, features = ["decode"]`, so the encoder and its
-//! analysis pipeline are compiled out entirely — the wasm binary proves that
-//! the decoder stands alone.
+//! [`blip25_vocoder::vocoder`] decode API. Nothing here calls the encoder, so
+//! the linker drops it and its analysis pipeline from the wasm binary.
 //!
 //! The JS side constructs a [`WasmDecoder`] with a rate code, then feeds it one
 //! wire frame at a time (or a whole concatenated bitstream) and gets back 8 kHz
@@ -64,7 +62,7 @@ impl WasmDecoder {
     /// bitstream on this boundary.
     #[wasm_bindgen(getter, js_name = frameBytes)]
     pub fn frame_bytes(&self) -> usize {
-        self.rate.fec_frame_bytes()
+        self.rate.frame_bytes()
     }
 
     /// PCM samples produced per decoded frame (always 160 at 8 kHz / 20 ms).

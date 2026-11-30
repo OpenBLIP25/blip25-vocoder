@@ -2,12 +2,8 @@
 
 The P25 MBE decoder, in a browser. Send it AMBE+2 or IMBE frames, get PCM back.
 
-Decode only: `blip25-vocoder` is built with `default-features = false, features =
-["decode"]`, so the encoder and its analysis chain are compiled out entirely.
-
-```
-104 KB wasm   ·   405x realtime   ·   bit-exact with the reference vocoder
-```
+Decode only: the shim never calls the encoder, so the linker drops it and its
+analysis chain from the wasm binary.
 
 ## Build
 
@@ -40,9 +36,7 @@ Rate code 3 takes the 7 octets in **natural / AMBE_d order** —
 zero pad. This is the layout P25 encrypts and the one mbelib / DSD / MMDVM and
 an IDAS-NXDN wire use. It is **not** the reference chip's r34 column
 interleave. A consumer that applies that permutation before calling
-`decodeFrame` gets fully garbled audio, not degraded audio — measured at 3440
-RMS against a 41301 peak error on the reference vectors, versus exactly zero
-without it.
+`decodeFrame` gets garbled audio.
 
 The codec runs at 8 kHz (`sampleRateHz()`); resample or set your `AudioContext`
 accordingly.
@@ -80,7 +74,9 @@ node verify/verify.mjs /tmp/pkg-node ../tests/dvsi_gold.bin
 
 It decodes the reference's own payloads and compares every sample against the
 reference's own decoded audio, for both codecs. Both must be sample-exact. The
-fixture is committed, so this needs no emulator and no reference binary.
+fixture is a capture of the reference vocoder and is not in the repository, so
+this check runs only where a maintainer has built it (see
+`conformance/roundtrip/examples/build_dvsi_gold.rs`).
 
 ## The bundled demo
 

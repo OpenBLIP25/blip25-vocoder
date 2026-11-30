@@ -7,7 +7,7 @@
 // reference's 31.25 Hz raster: `l1 * f0 == I_D * 31.25`, to within the table's
 // 4-decimal rounding of a non-terminating `f0`. That is not a derivation of the
 // table — it is the invariant the reference decoder's own synthesis obeys
-// (`decode_tone_frame` hands `I_D` straight to `pitch_config_init`, which takes
+// (`decode_tone_frame` hands `I_D` straight to `build_tone_params`, which takes
 // `l1 = ceil(I_D / 12.8)` and the fundamental as `I_D * 31.25 / l1`), and
 // `annex_t_single_tone_raster` pins it. The dual-tone rows from `I_D` 128 up are
 // off-raster by construction and are not covered by it.

@@ -30,7 +30,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let n = from.fec_frame_bytes();
+    let n = from.frame_bytes();
     for chunk in payload.chunks(n) {
         let _ = t.transcode(chunk);
     }

@@ -2,13 +2,14 @@
 //
 // TIA-102.BABA-A Annex data, with the reference hardware assignment where it
 // deviates from the published standard. û₃ bits 5..8 (the four PRBA LSBs,
-// b̂₃(0) and b̂₄(0..2)) follow the shipping the reference codec, NOT BABA-A Table 18 as
-// printed: the published Table 18 rotates those four one position and does not
-// match hardware (confirmed against two the reference implementations; the published
-// order is also what JMBE carries). Do NOT "correct" them back to the spec.
+// b̂₃(0) and b̂₄(0..2)) follow the shipping reference codec, NOT BABA-A Table 18
+// as printed: the published Table 18 rotates those four one position and does
+// not match hardware (confirmed against two reference implementations; the
+// published order is also what JMBE carries). Do NOT "correct" them back to the
+// spec.
 // Read verbatim: do not reformat, "clean up", or reconstruct from a formula.
 
-pub(crate) const AMBE_BIT_MAP: [BitMap; 49] = [
+pub(crate) static AMBE_BIT_MAP: [BitMap; 49] = [
     BitMap { src_param: 2, src_bit: 1, dst_vec: 0, dst_bit: 0 },
     BitMap { src_param: 2, src_bit: 2, dst_vec: 0, dst_bit: 1 },
     BitMap { src_param: 2, src_bit: 3, dst_vec: 0, dst_bit: 2 },

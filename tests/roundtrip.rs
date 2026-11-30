@@ -1,26 +1,17 @@
-//! Property tests — invariants that must hold across the pipeline.
+//! Rate-conversion sanity checks over a fixed pitch sweep.
 //!
-//! These run on synthetic inputs only; no reference material required, so
-//! they stay CI-safe.
+//! Nine synthetic voiced frames, one per pitch in [`PITCH_SWEEP`], go through
+//! the parameter-domain converters, and the result is checked for pitch (within
+//! one grid step) and voicing (at least 75% of harmonics agree). The inputs are
+//! fixed, so these are regression checks on a few known points and not a
+//! property test: they catch a broken pitch table, an off-by-one in the
+//! priority map or a sign flip in the DCT, and say nothing about speech
+//! quality. `conformance/roundtrip` measures that.
 //!
-//! ## Rate-conversion regression net
-//!
-//! Builds a stream of voice-like MbeParams frames across a pitch
-//! sweep that stays inside both the full-rate (BABA-A §1.3.1 Eqs.
-//! 46–47, `b̂₀ ∈ [0, 207]`) and half-rate (Annex L, 120 entries)
-//! grids with comfortable margin, then measures parameter distortion
-//! through the converters. Thresholds are picked from empirical
-//! observation on the reference `alert` — loose enough for the quantizer's
-//! lossy gain/DCT stages, tight enough to catch structural regressions
-//! (e.g. a broken pitch table, a priority-map off-by-one, a sign flip
-//! in `disassemble_hoc_matrix`).
-//!
-//! **Boundary behaviour** — inputs at the extreme edges of either
-//! grid can fall outside the opposite grid after requantization
-//! (e.g. half-rate ω₀=0.051051 maps to full-rate b̂₀=207 → 0.050979,
-//! which is below the half-rate minimum). The test set therefore stays
-//! inside the intersection of the two grids; boundary behaviour is out
-//! of scope here.
+//! The sweep stays inside both pitch grids. A frame at the edge of one grid can
+//! requantize to a pitch outside the other (half-rate ω₀ = 0.051051 maps to
+//! full-rate b̂₀ = 207, which is 0.050979, below the half-rate minimum); the
+//! last test covers that case.
 
 use blip25_vocoder::fullrate::dequantize::{
     dequantize as dequantize_full, quantize as quantize_full, DecoderState,
@@ -36,7 +27,7 @@ use blip25_vocoder::halfrate::frame::{
     decode_frame as decode_half_frame, encode_frame as encode_half_frame,
 };
 use blip25_vocoder::mbe_params::MbeParams;
-use blip25_vocoder::rate_conversion::{FullToHalfConverter, HalfToFullConverter};
+use blip25_vocoder::rate_conversion::{ConvertError, FullToHalfConverter, HalfToFullConverter};
 
 /// Pitch sweep staying well inside both grids' interior (excludes the
 /// top/bottom boundary rows where cross-grid rounding can fall off).
@@ -238,19 +229,25 @@ fn full_round_trip_converges_within_grid_step() {
 }
 
 #[test]
-fn silence_does_not_panic_either_converter() {
-    // Silence: all unvoiced, zero amplitudes. MbeParams::silence()
-    // sits at the top of the full-rate grid (ω₀ = 4π/39.5), which is
-    // above the half-rate grid top. The converter may legitimately
-    // return HalfPitchOutOfRange — the invariant is just that nothing
-    // panics.
+fn silence_converts_or_is_rejected_for_pitch() {
+    // `MbeParams::silence()` sits at the top of the full-rate pitch grid
+    // (ω₀ = 4π/39.5), above the top of the half-rate grid. The converter may
+    // clamp it or reject it, but the only acceptable rejection is the pitch
+    // one, and an accepted frame must come back as a decodable half-rate frame.
     let params = MbeParams::silence();
     let mut enc_state = DecoderState::new();
     let mut conv = FullToHalfConverter::new();
+    let mut dst_state = HalfDecoderState::new();
     for _ in 0..3 {
         let b = quantize_full(&params, &mut enc_state).unwrap();
         let u = prioritize_full(&b, params.harmonic_count());
-        let dibits = encode_full_frame(&u);
-        let _ = conv.convert(&dibits);
+        match conv.convert(&encode_full_frame(&u)) {
+            Ok(dibits) => {
+                let frame = decode_half_frame(&dibits);
+                assert_eq!(frame.error_total(), 0, "converter emitted a damaged frame");
+                dequantize_half(&frame.info, &mut dst_state).expect("output must dequantize");
+            }
+            Err(e) => assert_eq!(e, ConvertError::HalfPitchOutOfRange),
+        }
     }
 }

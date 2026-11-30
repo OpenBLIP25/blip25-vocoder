@@ -4,23 +4,19 @@
 //! `cross_rate_compare` scores rate conversion in bits, and bits understate a
 //! level error. The half → full tone arm builds its full-rate frame from a
 //! magnitude envelope measured by re-analysing the synthesised tone through the
-//! engine, anchored on the Eq. 209 amplitude the frame asked for, so no
-//! converted tone frame lands on the gain codebook floor. It is not at reference
-//! parity: converted tone frames sit a median 2.65 dB (alltone) and 5.60 dB
-//! (DTMF) below the reference converter, the sweep stem is at parity
-//! (−0.01 dB), and the transmitted gain word disagrees with the reference on
-//! 98–99.8% of tone frames. On the wire that is one field out of nine; in the
-//! air it is a DTMF digit several dB quieter than the reference converter sends.
+//! engine, anchored on the Eq. 209 amplitude the frame asked for. It is not at
+//! reference parity: the gain word differs from the reference on nearly every
+//! tone frame. On the wire that is one field out of nine; on the air it is a
+//! DTMF digit several dB quieter than the reference converter sends. Recorded
+//! results are in `docs/implementation-notes.md`.
 //!
-//! So this measures the level error the way a listener meets it: decode both our
-//! converted frames and the reference's converted frames through the bit-exact
-//! engine and report the **broadband level difference in dB per frame**. Tone
-//! frames and voice frames are reported apart, because the voice population is
-//! the control — the same measurement over frames the tone arm never touches
-//! should read near zero, and if it does not, the number above is measuring
-//! something else.
+//! This measures the level error as a listener meets it: decode our converted
+//! frames and the reference's converted frames through the engine and report
+//! the broadband level difference in dB per frame. Tone frames and voice
+//! frames are reported apart. The voice population is the control: the same
+//! measurement over frames the tone arm never touches should read near zero.
 //!
-//! Three levels are reported, and the middle one is the point:
+//! Two comparisons are reported:
 //!
 //! ```text
 //!   ours            vs  reference-converted   <- the defect
@@ -38,14 +34,19 @@
 //! frames are tones), and the info-only rate shares the parameter maths with the
 //! FEC-bearing one.
 //!
-//! The corpus is not redistributable and is gitignored; without it this prints
-//! what is missing and exits 0.
+//! The corpus is not redistributable. `--vectors <dir>` or `BLIP25_VECTORS`
+//! names the directory that contains `tv-rc/`; the default is
+//! `reference-material/Vectors` in the repository.
 //!
 //! ```sh
 //! cargo run --release -p blip25-conformance-roundtrip \
-//!     --example tone_level_audible -- [tv-rc-dir] [--csv out.csv]
+//!     --example tone_level_audible -- [--vectors <dir>] [--csv out.csv]
 //! ```
 
+use blip25_conformance_roundtrip::corpus::{rate_conversion_vectors, Args};
+use blip25_conformance_roundtrip::dibits::unpack as dibits;
+use blip25_conformance_roundtrip::io::write_csv;
+use blip25_conformance_roundtrip::metrics::{Stats as Db, DB_PER_LOG2};
 use blip25_vocoder::fullrate::dequantize::{decode_gain, pitch_decode as full_pitch_decode};
 use blip25_vocoder::fullrate::frame::decode_frame as decode_full;
 use blip25_vocoder::fullrate::priority::deprioritize as deprioritize_full;
@@ -65,25 +66,10 @@ const STEMS: [&str; 3] = ["dam", "alltone", "sine0_4k"];
 /// where a frame whose magnitude envelope is mostly zeros lands.
 const GAIN_FLOOR_INDEX: u16 = 0;
 
-/// dB per unit of the Annex E gain table, which is a base-2 logarithm.
-const DB_PER_LOG2: f64 = 20.0 * core::f64::consts::LOG10_2;
-
 /// Full-scale for a 16-bit sample, so levels read as dBFS.
 const FULL_SCALE: f64 = 32768.0;
 
 // --------------------------------------------------------------------- helpers
-
-/// Unpack MSB-first packed bytes into one dibit per slot. `N` is twice the byte
-/// count: 9 bytes -> 36 dibits (half rate), 18 bytes -> 72 dibits (full rate).
-fn dibits<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = (bytes[(2 * i) / 8] >> (7 - ((2 * i) % 8))) & 1;
-        let lo = (bytes[(2 * i + 1) / 8] >> (7 - ((2 * i + 1) % 8))) & 1;
-        *slot = (hi << 1) | lo;
-    }
-    out
-}
 
 /// Which kind each frame of a half-rate bitstream is, by the wire's own §2.10.1
 /// signature dispatch.
@@ -113,7 +99,7 @@ fn full_params(frame: &[u8]) -> Option<(Vec<u16>, u8)> {
 fn levels_dbfs(rate: Rate, wire: &[u8]) -> Vec<f64> {
     let mut rx = Vocoder::new(rate);
     let mut out = Vec::new();
-    for f in wire.chunks_exact(rate.fec_frame_bytes()) {
+    for f in wire.chunks_exact(rate.frame_bytes()) {
         // A frame the decoder rejects contributes no samples, so it reads as the
         // silence floor rather than being dropped and shifting the alignment.
         let pcm = rx.decode_bits(f).unwrap_or_default();
@@ -144,7 +130,7 @@ fn our_conversion(chain: &[Rate], wire: &[u8]) -> (Vec<u8>, usize) {
         let mut tc = Transcoder::new(from, to).expect("chain leg is a supported direction");
         let erasure = to.erasure_frame();
         let mut out = Vec::new();
-        for f in cur.chunks_exact(from.fec_frame_bytes()) {
+        for f in cur.chunks_exact(from.frame_bytes()) {
             match tc.transcode(f) {
                 Ok(d) => out.extend(d),
                 Err(_) => {
@@ -160,79 +146,26 @@ fn our_conversion(chain: &[Rate], wire: &[u8]) -> (Vec<u8>, usize) {
 
 // ----------------------------------------------------------------------- stats
 
-/// A signed dB population, summarised the way an audible defect wants reading:
-/// the median says what a typical frame does, and the extreme says how bad the
-/// worst one gets. Mean alone hides a bimodal population.
-#[derive(Default)]
-struct Db {
-    v: Vec<f64>,
-}
-
-impl Db {
-    fn push(&mut self, x: f64) {
-        self.v.push(x);
+/// One line summarising a signed dB population. The sign carries meaning:
+/// negative is our output being quieter than the reference. The median says
+/// what a typical frame does and the worst says how bad the extreme gets.
+fn line(db: &Db, label: &str) -> String {
+    if db.n() == 0 {
+        return format!("  {label:<34}      (no frames)");
     }
-    fn n(&self) -> usize {
-        self.v.len()
-    }
-    fn mean(&self) -> f64 {
-        if self.v.is_empty() {
-            return 0.0;
-        }
-        self.v.iter().sum::<f64>() / self.v.len() as f64
-    }
-    fn median(&self) -> f64 {
-        if self.v.is_empty() {
-            return 0.0;
-        }
-        let mut s = self.v.clone();
-        s.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
-        s[s.len() / 2]
-    }
-    /// The entry furthest from zero, signed — "worst" for a level error means
-    /// largest magnitude in either direction, but the sign carries the meaning
-    /// (negative = our output is quieter).
-    fn worst(&self) -> f64 {
-        self.v
-            .iter()
-            .copied()
-            .fold(0.0f64, |acc, x| if x.abs() > acc.abs() { x } else { acc })
-    }
-    /// Frames quieter than `db` below their reference.
-    fn quieter_than(&self, db: f64) -> usize {
-        self.v.iter().filter(|&&x| x < -db).count()
-    }
-    /// Frames further than `db` from their reference in EITHER direction.
-    fn off_by_more_than(&self, db: f64) -> usize {
-        self.v.iter().filter(|&&x| x.abs() > db).count()
-    }
-    /// Median of |error| — a two-sided accuracy figure.
-    fn median_abs(&self) -> f64 {
-        if self.v.is_empty() {
-            return 0.0;
-        }
-        let mut s: Vec<f64> = self.v.iter().map(|x| x.abs()).collect();
-        s.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
-        s[s.len() / 2]
-    }
-    fn line(&self, label: &str) -> String {
-        if self.v.is_empty() {
-            return format!("  {label:<34}      (no frames)");
-        }
-        format!(
-            "  {label:<34} {:>7} frames   mean {:>8.2}  median {:>8.2}  worst {:>8.2}   \
-             >6dB down {:>6}  >20dB down {:>6}   |med| {:>7.2}  |>6dB| {:>6}  |>20dB| {:>6}",
-            self.n(),
-            self.mean(),
-            self.median(),
-            self.worst(),
-            self.quieter_than(6.0),
-            self.quieter_than(20.0),
-            self.median_abs(),
-            self.off_by_more_than(6.0),
-            self.off_by_more_than(20.0),
-        )
-    }
+    format!(
+        "  {label:<34} {:>7} frames   mean {:>8.2}  median {:>8.2}  worst {:>8.2}   \
+         >6dB down {:>6}  >20dB down {:>6}   |med| {:>7.2}  |>6dB| {:>6}  |>20dB| {:>6}",
+        db.n(),
+        db.mean(),
+        db.median(),
+        db.worst(),
+        db.count(|x| x < -6.0),
+        db.count(|x| x < -20.0),
+        db.median_abs(),
+        db.count(|x| x.abs() > 6.0),
+        db.count(|x| x.abs() > 20.0),
+    )
 }
 
 /// Per-field agreement between two full-rate bitstreams, split by frame class.
@@ -397,25 +330,10 @@ struct Row {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut root = PathBuf::from("reference-material/Vectors/tv-rc");
-    let mut csv: Option<PathBuf> = None;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--csv" => csv = args.next().map(PathBuf::from),
-            other => root = PathBuf::from(other),
-        }
-    }
-    if !root.join("cmprc.txt").exists() {
-        println!(
-            "SKIP: no reference rate-conversion corpus at {}.\n\
-             It is not ours to redistribute; point this at a local copy:\n  \
-             cargo run --release -p blip25-conformance-roundtrip \\\n    \
-             --example tone_level_audible -- <tv-rc-dir>",
-            root.display()
-        );
-        return;
-    }
+    let mut args = Args::from_env();
+    let root = rate_conversion_vectors(&mut args, "cmprc.txt");
+    let csv = args.value("--csv").map(PathBuf::from);
+    args.finish();
 
     let mut rows = Vec::new();
     for hop in &HOPS {
@@ -441,7 +359,24 @@ fn main() {
     dtmf(&root);
 
     if let Some(path) = csv {
-        write_csv(&path, &rows);
+        let lines = rows.iter().map(|r| {
+            format!(
+                "{},{},{},{},{:.3},{:.3},{:.3}",
+                r.hop,
+                r.stem,
+                r.frames,
+                r.tone_frames,
+                r.tone_mean_db,
+                r.tone_worst_db,
+                r.voice_mean_db
+            )
+        });
+        write_csv(
+            &path,
+            "hop,stem,frames,tone_frames,tone_mean_db,tone_worst_db,voice_mean_db",
+            lines,
+        )
+        .expect("write csv");
         println!("\nwrote {}", path.display());
     }
 }
@@ -458,8 +393,8 @@ fn score_hop(root: &Path, hop: &Hop, stem: &str) -> Option<Row> {
 
     let src_rate = hop.chain[0];
     let dst_rate = *hop.chain.last().expect("chain is non-empty");
-    let in_bytes = src_rate.fec_frame_bytes();
-    let out_bytes = dst_rate.fec_frame_bytes();
+    let in_bytes = src_rate.frame_bytes();
+    let out_bytes = dst_rate.frame_bytes();
     let frames = (src.len() / in_bytes).min(want.len() / out_bytes);
     if frames == 0 {
         return None;
@@ -543,9 +478,9 @@ fn score_hop(root: &Path, hop: &Hop, stem: &str) -> Option<Row> {
              both agree on {agree}"
         );
     }
-    println!("{}", tone.line("tone frames, ours - reference"));
-    println!("{}", voice_near.line("voice control, next to a tone"));
-    println!("{}", voice_far.line("voice control, isolated"));
+    println!("{}", line(&tone, "tone frames, ours - reference"));
+    println!("{}", line(&voice_near, "voice control, next to a tone"));
+    println!("{}", line(&voice_far, "voice control, isolated"));
     if tone.n() > 0 {
         println!(
             "    absolute mean level on tone frames: ours {:.2} dBFS, reference {:.2} dBFS",
@@ -670,10 +605,13 @@ fn ceiling(root: &Path) {
         }
 
         println!("\n  {stem}: {frames} frames");
-        println!("{}", ceil_tone.line("CEILING tone: ref-conv - ref-direct"));
-        println!("{}", gap_tone.line("ours tone:    ours     - ref-direct"));
-        println!("{}", ceil_voice.line("CEILING voice: ref-conv - direct"));
-        println!("{}", gap_voice.line("ours voice:    ours     - direct"));
+        println!(
+            "{}",
+            line(&ceil_tone, "CEILING tone: ref-conv - ref-direct")
+        );
+        println!("{}", line(&gap_tone, "ours tone:    ours     - ref-direct"));
+        println!("{}", line(&ceil_voice, "CEILING voice: ref-conv - direct"));
+        println!("{}", line(&gap_voice, "ours voice:    ours     - direct"));
         f_ceil_tone.report("CEILING fields, tone", "ref-conv", "ref-direct");
         f_ceil_voice.report("CEILING fields, voice", "ref-conv", "ref-direct");
         f_ours_tone.report("our fields, tone", "ours", "ref-conv");
@@ -816,24 +754,6 @@ fn dtmf(root: &Path) {
             "\n  ALL DTMF: {tone_total} tone frames of {frame_total} across {} stems",
             stems.len()
         );
-        println!("{}", all.line("tone level, ours - ref-direct"));
+        println!("{}", line(&all, "tone level, ours - ref-direct"));
     }
-}
-
-fn write_csv(path: &Path, rows: &[Row]) {
-    let mut s =
-        String::from("hop,stem,frames,tone_frames,tone_mean_db,tone_worst_db,voice_mean_db\n");
-    for r in rows {
-        s.push_str(&format!(
-            "{},{},{},{},{:.3},{:.3},{:.3}\n",
-            r.hop,
-            r.stem,
-            r.frames,
-            r.tone_frames,
-            r.tone_mean_db,
-            r.tone_worst_db,
-            r.voice_mean_db
-        ));
-    }
-    fs::write(path, s).expect("write csv");
 }

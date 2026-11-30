@@ -2,6 +2,9 @@
 name = "no-std-guard"
 version = "0.0.0"
 edition = "2021"
+# The engine is written to the workspace MSRV; without this, clippy suggests
+# APIs newer than that.
+rust-version.workspace = true
 publish = false
 
 # Not a library anyone consumes. It exists to compile `src/engine/mod.rs` as the

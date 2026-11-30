@@ -2,11 +2,12 @@
 //
 // Decodes the reference vocoder's own payloads through the wasm binary and
 // compares, sample for sample, against the reference's own decoded audio. Both
-// come from the fixture `tests/dvsi_gold.bin`, so this needs nothing but the
-// repo — no emulator, no reference binary.
+// come from the fixture `tests/dvsi_gold.bin`, which is git-ignored and has to
+// be built locally (see conformance/roundtrip/examples/build_dvsi_gold.rs).
+// With the fixture present this needs no emulator and no reference binary.
 //
-// This is the same artifact the browser loads. Passing here means the browser
-// decodes bit-exactly, not merely plausibly.
+// This is the same artifact the browser loads, so passing here means the
+// browser decodes bit-exactly.
 //
 //   wasm-pack build --release --target nodejs --out-dir /tmp/pkg-node
 //   node verify/verify.mjs /tmp/pkg-node ../tests/dvsi_gold.bin

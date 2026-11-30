@@ -25,10 +25,9 @@ wasm-opt = false
 
 [dependencies]
 wasm-bindgen = "0.2"
-# Decode-only: this is the whole point — prove the lean, encoder-free decoder
-# builds and runs in the browser. `default-features = false` drops the encode
-# half of the public API (and its analysis pipeline) from the wasm binary.
-blip25-vocoder = { path = "..", default-features = false, features = ["decode"] }
+# This crate only decodes. The encoder is never called, so the linker drops it
+# from the wasm binary.
+blip25-vocoder = { path = ".." }
 
 [profile.release]
 # Size-first: the decoder ships to a browser. `opt-level = "s"` + fat LTO +

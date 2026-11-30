@@ -7,7 +7,7 @@
 // published standard. Read verbatim: do not reformat, "clean up", or
 // reconstruct these values from a formula.
 
-pub(crate) const IMBE_HOC_ENTRIES: [HocAlloc; 1272] = [
+pub(crate) static IMBE_HOC_ENTRIES: [HocAlloc; 1272] = [
     HocAlloc { c_i: 4, c_k: 2, b_m: 8, b_m_bits: 9 },
     HocAlloc { c_i: 5, c_k: 2, b_m: 9, b_m_bits: 8 },
     HocAlloc { c_i: 6, c_k: 2, b_m: 10, b_m_bits: 7 },
@@ -1283,7 +1283,7 @@ pub(crate) const IMBE_HOC_ENTRIES: [HocAlloc; 1272] = [
 ];
 
 /// `(offset, len)` pairs into IMBE_HOC_ENTRIES, indexed by `L − 9`.
-pub(crate) const IMBE_HOC_OFFSETS: [(u32, u32); 48] = [
+pub(crate) static IMBE_HOC_OFFSETS: [(u32, u32); 48] = [
     (0, 3),
     (3, 4),
     (7, 5),

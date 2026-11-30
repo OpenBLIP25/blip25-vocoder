@@ -1,7 +1,6 @@
 # Releasing
 
-This repository publishes one crate: `blip25-vocoder`. Everything else in the
-tree is development scaffolding that never leaves it.
+This repository publishes one crate, `blip25-vocoder`.
 
 > **Publishing is irreversible.** A version can be yanked but never deleted, and
 > a crate name can never be reclaimed. This crate ships a patent-encumbered,
@@ -11,100 +10,97 @@ tree is development scaffolding that never leaves it.
 
 ## One-time setup
 
-1. A crates.io API token in repo secrets as `CARGO_REGISTRY_TOKEN`
+1. A crates.io API token in the repository secrets as `CARGO_REGISTRY_TOKEN`
    (Settings → Secrets and variables → Actions).
-2. Publishing a crate name for the first time needs a token with the
-   **publish-new** scope. Afterwards publish-update is enough.
+2. The first publish of a crate name needs a token with the **publish-new**
+   scope. After that, publish-update is enough.
 
 ## What ships
 
-The `include` list in `Cargo.toml` is an allowlist, so the published `.crate`
-is much smaller than the repository. It ships `src/**/*.rs`, `Cargo.toml`,
-`LICENSE`, `README.md`, the three README-documented examples
-(`vocoder_demo`, `vocoder_bench`, `foreign_protocol`), the self-contained tests
-(`no_panic_garbage`, `roundtrip`, `stream_soak`), and `golden_corpus.rs`
-together with its `golden_corpus.bin` fixture.
+The `include` list in `Cargo.toml` is an allowlist. It ships the library
+source, the three examples, the benchmark, every test that runs without
+external material (with `tests/golden_corpus.bin`), `LICENSE`, `README.md`,
+`CHANGELOG.md`, `PATENT_NOTICE.md` and `ATTRIBUTION.md`.
 
-It does **not** ship:
+It does not ship:
 
-- `tests/dvsi_gold.rs` / `tests/dvsi_gold.bin` and `tests/engine_golden.bin` —
-  fixtures captured from the reference vocoder, which are not ours to
-  redistribute.
-- the rest of `examples/` — instrumentation that hard-codes local paths to the
-  non-redistributable reference vector corpus and cannot run for anyone else.
-- `conformance/roundtrip` and `conformance/no-std-guard`, both `publish = false`.
-- `fuzz/` and `wasm/`, which are outside the workspace.
-- every Markdown file except `README.md`. A crates.io or docs.rs reader sees the
-  patent posture only through the notice at the top of the README, which links
-  back to `PATENT_NOTICE.md` in the repository. If that notice changes, the
-  README must change with it or the packaged crate understates the constraint.
+- `tests/dvsi_gold.rs`, whose fixture is a capture of the reference vocoder and
+  cannot be redistributed. Neither that fixture nor `tests/engine_golden.bin`
+  is in the repository.
+- `conformance/`, `fuzz/` and `wasm/`.
+- `DESIGN.md`, `INTEGRATION.md` and `docs/`. The README links to them on
+  GitHub.
 
 ## Release steps
 
-1. **Pick the version.** Semver: patch and minor bumps must be backward
-   compatible, and only a major bump may break the public API. The `semver` CI
-   job checks this against the last published release and fails if the bump is
-   too small.
+1. **Pick the version.** Patch and minor releases must be backward compatible.
+   The `semver` CI job compares against the last published release and fails if
+   the bump is too small.
 
-2. **Bump it in two places** in the root `Cargo.toml` — they must match:
-   - `[package] version`
-   - `[workspace.package] version`
+2. **Bump `version` under `[workspace.package]`** in the root `Cargo.toml`. It
+   is the only place the version is written.
 
-   The `blip25-vocoder` entry under `[workspace.dependencies]` carries the same
-   version and is how the `conformance/` members resolve the crate by path;
-   bump it too, or those members stop building.
+3. **Update `CHANGELOG.md`.** Move the `[Unreleased]` entries into a new
+   `## [X.Y.Z] - YYYY-MM-DD` section and update the links at the bottom. If the
+   release changes codec output, provenance or the legal position, say so at
+   the top of the section.
 
-3. **Update `CHANGELOG.md`**: move `[Unreleased]` content into a new
-   `## [X.Y.Z] - YYYY-MM-DD` section and add the compare link at the bottom.
-   If the release changes codec output, provenance, or the legal posture, say
-   so at the top of the section — that is what an existing user needs first.
+4. **Run the reference comparison. This step is mandatory and CI cannot do
+   it.** The captures of the reference vocoder are not redistributable, so CI
+   skips every test that compares against them. On a machine that has
+   `tests/dvsi_gold.bin` and `tests/engine_golden.bin`:
 
-4. **Verify locally** (all of these run in CI, but the publish is one-way):
+   ```bash
+   BLIP25_REQUIRE_GOLD=1 cargo test --workspace --release --all-features
+   ```
+
+   With the variable set, a missing capture fails where it would otherwise
+   skip. Do not release if this has not passed on the release commit. It is the
+   only check that the codec is still correct; the tests CI runs show only that
+   its output has not changed.
+
+5. **Run the remaining checks locally.** CI runs all of these, but the publish
+   cannot be undone:
 
    ```bash
    cargo test --workspace --release
-   cargo test --all-features --release
-   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+   cargo test -p blip25-vocoder --no-default-features --release
+   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p blip25-vocoder --all-features
    cargo deny check advisories bans licenses sources
-   cargo +1.85 build --all-features            # declared MSRV
+   cargo +1.85 build -p blip25-vocoder --all-features    # declared MSRV
    python3 .github/scripts/check_publishable.py
-   cargo package                               # full verify build
+   cargo package -p blip25-vocoder
    ```
 
-   `cargo package` is the one that matters most: it assembles the `.crate` from
-   the `include` list, unpacks it into `target/package/`, and builds it there
-   with nothing else from the repository present. A file the code needs but
-   `include` omits fails here rather than after upload.
+   `cargo package` assembles the tarball from the `include` list and builds it
+   in `target/package/` with nothing else from the repository present, so a
+   file that `include` omits fails here and not after upload.
+   `check_publishable.py` checks what that build does not: that the workspace
+   publishes exactly one crate, that every file a packaged source pulls in at
+   compile time is packaged, and that the licence, changelog and legal notices
+   ship.
 
-   `check_publishable.py` covers what a verify build cannot: it uses
-   `cargo metadata` and `cargo package --list`, neither of which touches the
-   registry, to confirm the workspace publishes exactly this one crate, that
-   every path dependency declares a version, that every compile-time
-   `include_bytes!`/`include_str!` target of a packaged source file is itself
-   packaged, and that `LICENSE` and `README.md` ship.
+6. **Commit to `main`** and wait for CI.
 
-5. **Commit to `main`**, wait for CI green.
-
-6. **Tag and push**:
+7. **Tag and push.**
 
    ```bash
-   git tag -a vX.Y.Z -m "…"
+   git tag -a vX.Y.Z -m "blip25-vocoder X.Y.Z"
    git push origin vX.Y.Z
    ```
 
-   `.github/workflows/publish.yml` fires on `v*`, re-verifies that the tag
-   matches the crate version, runs the tests, then publishes.
+   `.github/workflows/publish.yml` runs on `v*` tags. It checks that the tag
+   matches the crate version, runs the tests and publishes.
 
-7. **Confirm the upload.** Check that docs.rs built the release — it builds with
-   `all-features = true` per `[package.metadata.docs.rs]`, so a feature-gated
-   doc error can fail there after a clean publish. Fixing it needs a new patch
-   version; the uploaded one cannot be replaced.
+8. **Confirm the upload.** Check that docs.rs built the release. It builds with
+   all features, so a documentation error behind a feature can fail there after
+   a clean publish. Fixing that needs a new patch version.
 
 ## If a publish fails
 
 A failed `cargo publish` leaves nothing on the registry, so the version number
-is still free: fix the problem, delete and re-push the tag
+is still free. Fix the problem, delete and re-push the tag
 (`git push --delete origin vX.Y.Z`), and let the workflow run again.
 
-Once the upload succeeds the version is immutable. Any correction is a new
-version, and the bad one gets yanked rather than replaced.
+Once the upload succeeds the version is immutable. A correction is a new
+version, and the bad one is yanked.

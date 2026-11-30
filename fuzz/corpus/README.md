@@ -1,15 +1,14 @@
 # Fuzz seed corpus
 
-Hand-built starting inputs for the four `cargo fuzz` targets. These are
-committed on purpose: CI runs each target for 60 seconds
-(`.github/workflows/ci.yml`), and without seeds that entire budget goes into
-rediscovering frame structure a fuzzer cannot reach by luck — a valid
-Golay/Hamming FEC codeword, an Annex-T tone signature, a soft-decision LLR
-frame with correct signs.
+Starting inputs for the `cargo fuzz` targets. They are committed because CI
+runs each target for 60 seconds (`.github/workflows/ci.yml`), and without seeds
+that budget goes into rediscovering frame structure a fuzzer does not reach by
+chance: a valid Golay/Hamming codeword, an Annex T tone signature, a
+soft-decision frame with correct signs.
 
-**Read the selector-byte layout below before adding or editing a seed.** It is
-not the same in all four targets, and a wrong selector byte produces a file
-that still "works" while fuzzing an entirely different rate than its name says.
+Read the selector-byte layout below before adding or editing a seed. It differs
+between targets, and a wrong selector byte produces a file that still runs but
+fuzzes a different rate than its name says.
 
 ## Input encoding, per target
 
@@ -22,7 +21,7 @@ Each target reinterprets the raw libFuzzer byte string differently.
 ```
 
 * `sel` — **one** byte. `rate = RATES[sel % 4]`.
-* Payload is chunked at `rate.fec_frame_bytes()`; a short trailing chunk is
+* Payload is chunked at `rate.frame_bytes()`; a short trailing chunk is
   passed through and rejected as `WrongBitsLength`.
 * After the loop the target calls `reset()` and then `decode_bits(payload)` on
   the *whole* payload, so a single-frame seed also exercises the post-reset
@@ -53,8 +52,8 @@ Each target reinterprets the raw libFuzzer byte string differently.
   there, and the target instead makes a single whole-payload call that must
   return `SoftUnsupported`.
 
-**`RATES` order here is NOT the same as the other three — the middle two are
-swapped** (`fuzz_targets/decode_soft.rs`):
+`RATES` order here differs from the other façade targets: the middle two are
+swapped (`fuzz_targets/decode_soft.rs`):
 
 | `sel % 4` | rate | LLRs per frame |
 |---|---|---|
@@ -85,11 +84,42 @@ swapped** (`fuzz_targets/decode_soft.rs`):
 
 * **Two** selector bytes. `from = RATES[data[0] % 4]`, `to = RATES[data[1] % 4]`
   (same order as `decode_bits`).
-* Payload is chunked at `from.fec_frame_bytes()`.
+* Payload is chunked at `from.frame_bytes()`.
 * `Transcoder::new` accepts only these six pairs; anything else returns early
   and the seed does nothing:
   `FullRate7200x4400` ↔ `HalfRate3600x2450`, `FullRate7200x4400` ↔
   `FullRate4400x4400`, `HalfRate3600x2450` ↔ `HalfRate2450x2450`.
+
+### `fullrate_frame`, `halfrate_frame`
+
+No selector byte. The whole input is read several ways, each in whole chunks
+with any remainder dropped:
+
+| view | `fullrate_frame` | `halfrate_frame` |
+|---|---|---|
+| packed FEC frames | 18 bytes | 9 bytes |
+| packed no-FEC frames | — | 7 bytes |
+| raw bytes used as dibits, unmasked | 72 bytes | 36 bytes |
+| soft bits, each byte one `i8` | 144 bytes | 72 bytes |
+
+Every decoded frame is dequantized through one `DecoderState`, so the views
+share state in the order listed. The packed view also checks that re-encoding
+the decoded info vectors gives a frame that decodes to the same vectors with no
+errors. The seeds are 16 consecutive frames from `tests/golden_corpus.bin`
+(speech, DTMF, silence), which is long enough to fill every view.
+
+### `fec`
+
+```
+[word: u32 LE][info: u16 LE][pick 0][pick 1][pick 2] [soft 0][soft 1] …
+```
+
+* `word` goes to every hard decoder as an arbitrary received word.
+* `info` is encoded by each code, damaged at up to three positions chosen by
+  the `pick` bytes (`pick % width`; one position for Hamming), and must decode
+  back to `info` with the matching error count.
+* Each remaining byte is one `i8` soft bit, fed to the soft decoders in chunks
+  of 23, 24 and 15.
 
 ## What the seeds cover
 
@@ -126,11 +156,10 @@ Filenames carry a rate tag that the selector byte must resolve to —
 
 ## Regenerating
 
-The seeds were produced by a throwaway generator built **outside** this repo —
-a scratch crate with a path dependency on `blip25-vocoder`, run once and deleted.
-It is not committed: it is a one-shot data producer, not something the build
-should carry, and leaving it in the tree would invite someone to "fix" the
-corpus by re-running it instead of understanding why a seed changed.
+The seeds for the four façade targets were produced by a scratch crate outside
+this repository with a path dependency on `blip25-vocoder`, run once and
+deleted. It is not committed, so that a seed is changed by someone who
+understands why and not by re-running a generator.
 
 To rebuild it, create a scratch crate outside the repo depending on
 `blip25-vocoder` by path, and emit, per target:
@@ -146,7 +175,8 @@ To rebuild it, create a scratch crate outside the repo depending on
 * tone frames from `û₀ = (0x3F << 6) | (A_D >> 1)` and
   `û₃ = (I_D << 5) | ((A_D & 1) << 4)`, checked with
   `blip25_vocoder::halfrate::dequantize::classify_frame` before writing;
-* soft LLRs by expanding a hard frame MSB-first, bit 1 → `+mag`, bit 0 → `−mag`;
+* soft LLRs by expanding a hard frame MSB-first, bit 1 → `+mag`, bit 0 → `−mag`
+  (a positive soft bit is a hard 1);
 * no-FEC frames by running the FEC-bearing frame through
   `Transcoder::new(fec_rate, nofec_rate)` rather than re-implementing the
   packing.

@@ -57,10 +57,10 @@
 
 use core::f32::consts::PI;
 
-use crate::engine::{Mode, SpectrumProbe};
+use crate::engine::{Mode, SpectrumProbe, LOG_MAG_Q_SHIFT};
 
 use crate::halfrate::frame::{ToneParams, ANNEX_T};
-use crate::mbe_params::{MbeParams, L_MAX};
+use crate::mbe_params::{MbeParams, L_MAX, SAMPLE_RATE_HZ};
 
 /// Peak amplitude, in PCM counts, of each component of the synthesised probe
 /// signal.
@@ -71,6 +71,9 @@ use crate::mbe_params::{MbeParams, L_MAX};
 /// component tone cannot clip. Half of full scale satisfies both.
 const PROBE_PEAK: f64 = 16384.0;
 
+/// One unit of log₂ in the probe's Q11 log-magnitudes.
+const LOG_Q11_SCALE: f32 = (1u16 << LOG_MAG_Q_SHIFT) as f32;
+
 /// The harmonic-spacing step [`SpectrumProbe::harmonic_log_mags`] wants, as a
 /// Q11 increment over the 129-bin spectrum, for a fundamental of `omega_0`
 /// radians per sample.
@@ -79,7 +82,7 @@ const PROBE_PEAK: f64 = 16384.0;
 /// so a fundamental of `ω₀` sits `ω₀ · 128/π` bins up.
 fn step_q11(omega_0: f32) -> i16 {
     let bins = f64::from(omega_0) * 128.0 / f64::from(PI);
-    let q = (bins * 2048.0).round();
+    let q = (bins * f64::from(LOG_Q11_SCALE)).round();
     q.clamp(1.0, f64::from(i16::MAX)) as i16
 }
 
@@ -95,7 +98,7 @@ fn probe_of(row: ToneParams) -> SpectrumProbe {
     let mut freqs = [f0 * f64::from(l1), f0 * f64::from(l2)];
     let n_comp = if l1 == l2 { 1 } else { 2 };
     for f in freqs.iter_mut() {
-        *f *= 2.0 * f64::from(PI) / 8000.0;
+        *f *= 2.0 * f64::from(PI) / f64::from(SAMPLE_RATE_HZ);
     }
 
     let mut probe = SpectrumProbe::new(Mode::FullRate);
@@ -210,7 +213,7 @@ impl ToneEnvelopes {
         }
 
         let env = self.envelope(id, params.omega_0(), l);
-        let measured = f32::from(env.log_q11[anchor]) / 2048.0;
+        let measured = f32::from(env.log_q11[anchor]) / LOG_Q11_SCALE;
         let shift = target_log2 - measured;
 
         let mut amps = [0f32; L_MAX as usize];
@@ -218,7 +221,7 @@ impl ToneEnvelopes {
             .iter_mut()
             .zip(env.log_q11[..usize::from(l)].iter())
         {
-            *a = (f32::from(w) / 2048.0 + shift).exp2();
+            *a = (f32::from(w) / LOG_Q11_SCALE + shift).exp2();
         }
         MbeParams::new(
             params.omega_0(),
@@ -272,7 +275,6 @@ impl ToneEnvelopes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::LOG_MAG_Q_SHIFT;
     use crate::fullrate::dequantize::decode_gain;
     use crate::halfrate::dequantize::tone_to_mbe_params;
 
