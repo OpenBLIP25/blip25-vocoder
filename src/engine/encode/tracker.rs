@@ -3,67 +3,12 @@
 //! drives, and the activity classification built on them.
 
 use crate::engine::bfp::{add_norm, div32_half, div_norm, mant_exp_lt, norm_sum64, sub_norm};
+use crate::engine::encode::state::lvl;
 use crate::engine::fixed::{
     high16, norm_bsr, norm_bsr_or_zero, norm_scan, norm_scan_or_zero, popcount_bits, read_i32,
     sar64, shift32, shl64, shl_sat, up16, write_i32,
 };
 use crate::engine::math::{log2_q, pow2_scaled};
-
-/// Word offsets inside the level and noise tracker block (`S_TRACKERS`,
-/// state `+0x938`), which every routine here is handed as `state`. Each doc
-/// gives the byte offset from the start of that block.
-mod lvl {
-    /// Byte `+0x00` — the sixteen band energies of the previous step, as
-    /// `i32` word pairs.
-    pub const PREV_ENERGY: usize = 0x00;
-    /// Byte `+0x44` — the classification history: one activity bit per step,
-    /// the newest in bit 0.
-    pub const ACTIVE_MASK: usize = 0x44 / 2;
-    /// Byte `+0x48` — the long-term level, in 1/256 dB.
-    pub const LONG_TERM: usize = 0x48 / 2;
-    /// Byte `+0x4a` — this step's log mean energy, in 1/256 dB.
-    pub const FRAME_LEVEL: usize = 0x4a / 2;
-    /// Byte `+0x4c` — the classification gate; only its low byte is used.
-    pub const GATE: usize = 0x4c / 2;
-    /// Byte `+0x4e` — the floor hold length: the value the band hold
-    /// countdowns are reloaded with.
-    pub const FLOOR_HOLD: usize = 0x4e / 2;
-    /// Byte `+0x50` — the background level, in 1/256 dB.
-    pub const BACKGROUND: usize = 0x50 / 2;
-    /// Byte `+0x52` — the sixteen band noise-floor mantissas.
-    pub const NOISE_FLOOR: usize = 0x52 / 2;
-    /// Byte `+0x72` — the sixteen band noise-floor exponents.
-    pub const NOISE_FLOOR_EXP: usize = 0x72 / 2;
-    /// Byte `+0x92` — the sixteen running-minimum mantissas.
-    pub const NOISE_MIN: usize = 0x92 / 2;
-    /// Byte `+0xb2` — the sixteen running-minimum exponents.
-    pub const NOISE_MIN_EXP: usize = 0xb2 / 2;
-    /// Byte `+0xd2` — the sixteen band hold countdowns.
-    pub const NOISE_HOLD: usize = 0xd2 / 2;
-    /// Byte `+0xf2` — the block exponent of [`PREV_ENERGY`].
-    pub const PREV_ENERGY_EXP: usize = 0xf2 / 2;
-    /// Byte `+0xf4` — the energy-weighted mean distance of the low six bands
-    /// above their noise floors.
-    pub const WEIGHTED_DIST: usize = 0xf4 / 2;
-    /// Byte `+0xf6` — the classified level: six steps, newest first.
-    pub const CLASS_LEVEL: usize = 0xf6 / 2;
-    /// Words in the [`CLASS_LEVEL`] history.
-    pub const CLASS_LEVEL_N: usize = 6;
-    /// Byte `+0x102` — how far each band pair stands above its noise floor:
-    /// three steps of [`PAIR_DIST_ROW`] words, newest first.
-    pub const PAIR_DIST: usize = 0x102 / 2;
-    /// Words per [`PAIR_DIST`] row: one per band pair.
-    pub const PAIR_DIST_ROW: usize = 8;
-    /// Byte `+0x132` — band 0's own distance above its noise floor: three
-    /// steps, newest first.
-    pub const BAND0_DIST: usize = 0x132 / 2;
-    /// Byte `+0x138` — the startup counter: steps since reset, saturating
-    /// at 8.
-    pub const STARTUP: usize = 0x138 / 2;
-    /// Byte `+0x13a` — the mean-level word: the smoothed mean of the sixteen
-    /// band log energies.
-    pub const MEAN_LEVEL: usize = 0x13a / 2;
-}
 
 /// Advance the encoder's level and noise trackers by one step.
 ///

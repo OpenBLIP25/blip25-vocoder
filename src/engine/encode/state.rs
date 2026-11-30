@@ -34,42 +34,66 @@ pub(crate) const SPEC_ROW_WORDS: usize = 0x102;
 /// at `+0x626` and `+0x628`.
 pub(crate) const S_SPEC_EXP: usize = 0x624 / 2;
 
-/// `+0x630` — the pitch-continuity tracker's smoothed pitch (word 2 of the
-/// seven-word tracker at `+0x62c`). The packer steers its choice among the
-/// pitch slots towards it.
-pub(crate) const S_PITCH_TARGET: usize = 0x630 / 2;
+/// `+0x62c` — the seven-word pitch-continuity tracker; [`pitch_trk`] names
+/// the offsets inside it.
+pub(crate) const S_PITCH_TRK: usize = 0x62c / 2;
+
+/// `+0x630` — the pitch-continuity tracker's smoothed pitch
+/// ([`pitch_trk::SMOOTHED`]). The packer steers its choice among the pitch
+/// slots towards it.
+pub(crate) const S_PITCH_TARGET: usize = S_PITCH_TRK + pitch_trk::SMOOTHED;
+
+/// `+0x632` — the pitch-continuity tracker's long-term mean
+/// ([`pitch_trk::MEAN`]) and, in the next word, its prediction
+/// ([`pitch_trk::PREDICTED`]).
+pub(crate) const S_PITCH_MEAN: usize = S_PITCH_TRK + pitch_trk::MEAN;
 
 /// `+0x63a` — the pitch history: the fundamental at five half-frame slots
 /// (current, mid-frame, previous, previous mid-frame, two frames back), in
 /// units of 1/1024 of a spectrum bin. The packer picks its pitch from these,
 /// which is why they are called candidates. The AGC follower reads the sixth
 /// word from here (`+0x644`, the newest voicing ratio) as a confidence gate.
+/// [`hist`] names the offsets inside the ten-word history.
 pub(crate) const S_PITCH_CAND: usize = 0x63a / 2;
 
 /// `+0x644` — the voicing ratio of each of those five slots, Q15: small
-/// means voiced. The packer treats it as the slot's pitch error.
-pub(crate) const S_PITCH_ERR: usize = 0x644 / 2;
+/// means voiced ([`hist::RATIO`]). The packer treats it as the slot's pitch
+/// error.
+pub(crate) const S_PITCH_ERR: usize = S_PITCH_CAND + hist::RATIO;
 
 /// `+0x64e` — the band voicing measures: five slots of eight bands, Q15,
-/// small meaning voiced.
+/// small meaning voiced. It heads the band voicing working block; [`vb`]
+/// names the offsets inside it.
 pub(crate) const S_BANDS: usize = 0x64e / 2;
 
-/// `+0x69e` — the band energies that go with [`S_BANDS`]: five slots of
-/// eight mantissas, followed at `+0x6ee` by one block exponent per slot.
-pub(crate) const S_BAND_MAGS: usize = 0x69e / 2;
+/// `+0x69e` — the band energies that go with [`S_BANDS`] ([`vb::ENERGY`]):
+/// five slots of eight mantissas, followed at `+0x6ee` by one block exponent
+/// per slot.
+pub(crate) const S_BAND_MAGS: usize = S_BANDS + vb::ENERGY;
 
-/// `+0x6f8` — the spectral-envelope tracker.
+/// `+0x6ee` — block exponents of [`S_BAND_MAGS`] ([`vb::ENERGY_EXP`]), one
+/// per slot.
+pub(crate) const S_BAND_MAGS_EXP: usize = S_BANDS + vb::ENERGY_EXP;
+
+/// `+0x6f8` — the spectral-envelope tracker; [`env`] names the offsets
+/// inside it.
 pub(crate) const S_ENVELOPE: usize = 0x6f8 / 2;
 
-/// `+0x710` — the envelope tracker's band match scores (tracker word
-/// `0x0c`): three half-frames of eight error-to-energy ratios, newest first.
-pub(crate) const S_BAND_MATCH: usize = 0x710 / 2;
+/// `+0x70a` — the envelope tracker's three exponent words (tracker words
+/// 9..12), the first of which is [`env::ENERGY_EXP`].
+pub(crate) const S_ENVELOPE_EXP: usize = S_ENVELOPE + env::ENERGY_EXP;
 
-/// `+0x740` — block exponents of [`S_BAND_MATCH`], one per half-frame.
-pub(crate) const S_BAND_MATCH_EXP: usize = 0x740 / 2;
+/// `+0x710` — the envelope tracker's band match scores
+/// ([`env::BAND_MATCH`]): three half-frames of eight error-to-energy ratios,
+/// newest first.
+pub(crate) const S_BAND_MATCH: usize = S_ENVELOPE + env::BAND_MATCH;
 
-/// `+0x938` — the level and noise trackers. The AGC follower measures this
-/// block too.
+/// `+0x740` — block exponents of [`S_BAND_MATCH`]
+/// ([`env::BAND_MATCH_EXP`]), one per half-frame.
+pub(crate) const S_BAND_MATCH_EXP: usize = S_ENVELOPE + env::BAND_MATCH_EXP;
+
+/// `+0x938` — the level and noise trackers; [`lvl`] names the offsets
+/// inside the block. The AGC follower measures this block too.
 pub(crate) const S_TRACKERS: usize = 0x938 / 2;
 
 /// Words in the window the analysis stages are handed at [`S_TRACKERS`]. The
@@ -78,16 +102,16 @@ pub(crate) const S_TRACKERS: usize = 0x938 / 2;
 /// touch.
 pub(crate) const S_TRACKERS_WORDS: usize = 0x10c;
 
-/// `+0x97c` — the trackers' classification history (tracker byte `+0x44`):
+/// `+0x97c` — the trackers' classification history ([`lvl::ACTIVE_MASK`]):
 /// one activity bit per half-frame, the newest in bit 0. The packer reads
 /// bit `slot + 2` as slot `slot`'s activity bit.
-pub(crate) const S_ACTIVE_MASK: usize = 0x97c / 2;
+pub(crate) const S_ACTIVE_MASK: usize = S_TRACKERS + lvl::ACTIVE_MASK;
 
-/// `+0xab8` — the high-band activity flag (tracker byte `+0x180`), which the
-/// voicing stage sets from the tracked energy of the upper eight sub-bands.
-/// It is read by the sub-band weighting, the band-score floor and the
-/// single-tone detector.
-pub(crate) const S_HIGH_BAND_ACTIVE: usize = 0xab8 / 2;
+/// `+0xab8` — the high-band activity flag ([`lvl::HIGH_BAND_ACTIVE`]), which
+/// the voicing stage sets from the tracked energy of the upper eight
+/// sub-bands. It is read by the sub-band weighting, the band-score floor and
+/// the single-tone detector.
+pub(crate) const S_HIGH_BAND_ACTIVE: usize = S_TRACKERS + lvl::HIGH_BAND_ACTIVE;
 
 /// `+0xabc` — the previous frame's parameter block.
 pub(crate) const S_PREV_PARAMS: usize = 0xabc / 2;
@@ -131,25 +155,33 @@ pub(crate) const S_TONE_SEQ: usize = 0x16ba / 2;
 /// Words in the [`S_TONE_SEQ`] block.
 pub(crate) const S_TONE_SEQ_WORDS: usize = 0x12;
 
-/// Word offsets inside the spectral block the caller passes as `S + 0x18`.
+/// Word offsets inside the spectral block the caller passes as `S + 0x18`
+/// ([`S_SPEC`]).
 pub(crate) mod sp {
+    use super::{vb, S_BANDS, S_ENVELOPE, S_PITCH_CAND, S_PITCH_TRK, S_SPEC, S_SPEC_EXP};
+
     /// Byte `+0x60c` — this frame's spectrum block exponent (`S+0x624`).
-    pub const EXP: usize = 0x60c / 2;
-    /// Byte `+0x622` — the pitch history and its voicing ratios (`S+0x63a`).
-    /// The band-voicing stage takes the first eight words: the (current,
-    /// mid-frame, previous) pitch triple at words 0..3 and the matching
-    /// ratios at words 5..8.
-    pub const MID: usize = 0x622 / 2;
-    /// Byte `+0x636` — the eight-band voicing working block (`S+0x64e`).
-    pub const BANDS: usize = 0x636 / 2;
+    pub const EXP: usize = S_SPEC_EXP - S_SPEC;
+    /// Byte `+0x614` — the seven-word pitch-continuity tracker (`S+0x62c`,
+    /// [`pitch_trk`](super::pitch_trk)).
+    pub const PITCH_TRK: usize = S_PITCH_TRK - S_SPEC;
+    /// Byte `+0x622` — the pitch history and its voicing ratios (`S+0x63a`,
+    /// [`hist`](super::hist)). The band-voicing stage takes the first eight
+    /// words: the (current, mid-frame, previous) pitch triple at words 0..3
+    /// and the matching ratios at words 5..8.
+    pub const MID: usize = S_PITCH_CAND - S_SPEC;
+    /// Byte `+0x636` — the eight-band voicing working block (`S+0x64e`,
+    /// [`vb`]).
+    pub const BANDS: usize = S_BANDS - S_SPEC;
     /// Words of that block the voicing stage touches.
     pub const BANDS_N: usize = 0x53;
     /// Byte `+0x686` — band energies, i.e. the working block at `+0x50`.
-    pub const LVL: usize = 0x686 / 2;
+    pub const LVL: usize = BANDS + vb::ENERGY;
     /// Byte `+0x6d6` — their block exponent, i.e. the working block at `+0xa0`.
-    pub const LVL_EXP: usize = 0x6d6 / 2;
-    /// Byte `+0x6e0` — the spectral-envelope tracker (`S+0x6f8`).
-    pub const TRK: usize = 0x6e0 / 2;
+    pub const LVL_EXP: usize = BANDS + vb::ENERGY_EXP;
+    /// Byte `+0x6e0` — the spectral-envelope tracker (`S+0x6f8`,
+    /// [`env`](super::env)).
+    pub const TRK: usize = S_ENVELOPE - S_SPEC;
     /// Words in that tracker: three three-deep one-word histories (words
     /// 0..9), three exponent words (9..12), three eight-word rows of band
     /// match scores (`0x0c..0x24`) and the rows' three exponents
@@ -164,6 +196,120 @@ pub(crate) mod sp {
     pub const FB: usize = 0x72e / 2;
     /// Byte `+0x90e` — newest filter-bank exponent pair (`S+0x926`).
     pub const FB_EXP: usize = 0x90e / 2;
+    /// Byte `+0x91a` — this frame's band-voicing bitmap (`S+0x932`), band 0
+    /// in bit 7. It heads a three-deep history.
+    pub const VOICED: usize = 0x91a / 2;
+    /// Byte `+0x91c` — the previous frame's band-voicing bitmap.
+    pub const VOICED_PREV: usize = VOICED + 1;
+    /// Byte `+0x91e` — the band-voicing bitmap of two frames back.
+    pub const VOICED_OLDEST: usize = VOICED + 2;
+}
+
+/// Word offsets inside the seven-word pitch-continuity tracker
+/// ([`S_PITCH_TRK`], `state + 0x62c`). Each doc gives the byte offset from
+/// the state base.
+pub(crate) mod pitch_trk {
+    /// `+0x62c` — mantissa of the pitch trend, the frame-to-frame change.
+    pub const TREND: usize = 0;
+    /// `+0x62e` — exponent of the pitch trend.
+    pub const TREND_EXP: usize = 1;
+    /// `+0x630` — the smoothed pitch
+    /// ([`S_PITCH_TARGET`](super::S_PITCH_TARGET)).
+    pub const SMOOTHED: usize = 2;
+    /// `+0x632` — the long-term pitch mean
+    /// ([`S_PITCH_MEAN`](super::S_PITCH_MEAN)).
+    pub const MEAN: usize = 3;
+    /// `+0x634` — the prediction of the next frame's pitch.
+    pub const PREDICTED: usize = 4;
+    /// `+0x636` — confidence in the prediction: `0x7fff` when it was just
+    /// re-based, decaying by 0.9 per frame after that.
+    pub const CONFIDENCE: usize = 5;
+    /// `+0x638` — count of consecutive frames whose pitch moved by less than
+    /// 15 %.
+    pub const STABLE_RUN: usize = 6;
+}
+
+/// Word offsets inside the ten-word pitch history ([`S_PITCH_CAND`],
+/// `state + 0x63a`, [`sp::MID`]): the pitch at five half-frame slots followed
+/// by the voicing ratio (Q15, small means voiced) at the same five. Slot 0 is
+/// the current frame, 1 the mid-frame, 2 the previous frame, 3 the previous
+/// mid-frame and 4 two frames back. Each doc gives the byte offset from the
+/// state base.
+pub(crate) mod hist {
+    /// Slots in each of the two histories.
+    pub const SLOTS: usize = 5;
+    /// `+0x63a` — the current frame's pitch, and the base of the pitch slots.
+    pub const PITCH: usize = 0;
+    /// `+0x63c` — the mid-frame pitch.
+    pub const PITCH_MID: usize = 1;
+    /// `+0x63e` — the previous frame's pitch.
+    pub const PITCH_PREV: usize = 2;
+    /// `+0x644` — the current frame's voicing ratio
+    /// ([`S_PITCH_ERR`](super::S_PITCH_ERR)), and the base of the ratio
+    /// slots.
+    pub const RATIO: usize = 5;
+    /// `+0x646` — the mid-frame voicing ratio.
+    pub const RATIO_MID: usize = 6;
+    /// `+0x648` — the previous frame's voicing ratio.
+    pub const RATIO_PREV: usize = 7;
+}
+
+/// Word offsets inside the band voicing working block ([`S_BANDS`],
+/// `state + 0x64e`, [`sp::BANDS`]). It holds three histories of five
+/// half-frame slots each; slot 0 is the current frame, 1 the mid-frame and 2
+/// the previous frame, as in [`hist`].
+pub(crate) mod vb {
+    /// Bands, and so words, in one slot of the measures or of the energies.
+    pub const ROW: usize = 8;
+    /// Slots in each history.
+    pub const SLOTS: usize = 5;
+    /// Byte `+0x00` — the band voicing measures (Q15, small means voiced),
+    /// eight per slot. This is the current frame's row.
+    pub const MEASURE: usize = 0;
+    /// Byte `+0x10` — the mid-frame voicing measures.
+    pub const MEASURE_MID: usize = 0x10 / 2;
+    /// Byte `+0x20` — the previous frame's voicing measures.
+    pub const MEASURE_PREV: usize = 0x20 / 2;
+    /// Byte `+0x50` — the band energy mantissas
+    /// ([`S_BAND_MAGS`](super::S_BAND_MAGS), [`sp::LVL`](super::sp::LVL)),
+    /// eight per slot. This is the current frame's row.
+    pub const ENERGY: usize = 0x50 / 2;
+    /// Byte `+0x60` — the mid-frame band energies.
+    pub const ENERGY_MID: usize = 0x60 / 2;
+    /// Byte `+0x70` — the previous frame's band energies.
+    pub const ENERGY_PREV: usize = 0x70 / 2;
+    /// Byte `+0xa0` — the block exponent of each slot's energies
+    /// ([`S_BAND_MAGS_EXP`](super::S_BAND_MAGS_EXP),
+    /// [`sp::LVL_EXP`](super::sp::LVL_EXP)), one word per slot. This is the
+    /// current frame's.
+    pub const ENERGY_EXP: usize = 0xa0 / 2;
+    /// Byte `+0xa2` — the block exponent of the mid-frame energies.
+    pub const ENERGY_EXP_MID: usize = 0xa2 / 2;
+    /// Byte `+0xa4` — the block exponent of the previous frame's energies.
+    pub const ENERGY_EXP_PREV: usize = 0xa4 / 2;
+}
+
+/// Word offsets inside the spectral-envelope tracker ([`S_ENVELOPE`],
+/// `state + 0x6f8`, [`sp::TRK`]). Each doc gives the byte offset from the
+/// start of the tracker. Every history here is three half-frames deep, newest
+/// first.
+pub(crate) mod env {
+    /// Byte `+0x00` — the linear phase offset history.
+    pub const PHASE: usize = 0x00;
+    /// Byte `+0x12` — the shared exponent of this half-frame's band energies
+    /// ([`S_ENVELOPE_EXP`](super::S_ENVELOPE_EXP)). It is the first of three
+    /// words that reset seeds alike; the envelope stage reads and writes
+    /// only this one.
+    pub const ENERGY_EXP: usize = 0x12 / 2;
+    /// Byte `+0x18` — the band match scores
+    /// ([`S_BAND_MATCH`](super::S_BAND_MATCH)): three rows of
+    /// [`BAND_MATCH_ROW`] error-to-energy ratios.
+    pub const BAND_MATCH: usize = 0x18 / 2;
+    /// Words per [`BAND_MATCH`] row: one per band.
+    pub const BAND_MATCH_ROW: usize = 8;
+    /// Byte `+0x48` — the block exponent of each [`BAND_MATCH`] row
+    /// ([`S_BAND_MATCH_EXP`](super::S_BAND_MATCH_EXP)).
+    pub const BAND_MATCH_EXP: usize = 0x48 / 2;
 }
 
 /// Word offsets inside the tone tracker (`state + 0x1370`).
@@ -201,39 +347,36 @@ pub(crate) mod trk {
 /// `+0x000` — the input high-pass's memory: six `i32`.
 pub(crate) const S_DC_BLOCKER: usize = 0;
 
-/// `+0x632` — the pitch-continuity tracker's long-term mean and its
-/// prediction (words 3 and 4 of the tracker at `+0x62c`, straight after
-/// [`S_PITCH_TARGET`]).
-pub(crate) const S_PITCH_MEAN: usize = 0x632 / 2;
-
-/// `+0x6ee` — block exponents of [`S_BAND_MAGS`], one per slot.
-pub(crate) const S_BAND_MAGS_EXP: usize = 0x6ee / 2;
-
-/// `+0x70a` — the envelope tracker's three exponent words (tracker words
-/// 9..12).
-pub(crate) const S_ENVELOPE_EXP: usize = 0x70a / 2;
-
 /// Words the reset path of `enc_init` zeroes, from the state base: everything
 /// below `+0x16e0`.
 pub(crate) const S_RESET_WORDS: usize = 0x16e0 / 2;
 
 /// Word offsets inside the level and noise tracker block ([`S_TRACKERS`],
-/// `state + 0x938`).
+/// `state + 0x938`). Each doc gives the byte offset from the start of that
+/// block. The trackers advance once per 10 ms half-frame, so a "step" below
+/// is a half-frame.
 pub(crate) mod lvl {
+    /// Byte `+0x00` — the sixteen band energies of the previous step, as
+    /// `i32` word pairs.
+    pub const PREV_ENERGY: usize = 0x00;
     /// Byte `+0x40` — the background-floor latch, an `i32`: the running
     /// minimum of the band-level total of a background-level frame.
     pub const FLOOR_LATCH: usize = 0x40 / 2;
+    /// Byte `+0x44` — the classification history
+    /// ([`S_ACTIVE_MASK`](super::S_ACTIVE_MASK)): one activity bit per step,
+    /// the newest in bit 0.
+    pub const ACTIVE_MASK: usize = 0x44 / 2;
     /// Byte `+0x48` — the long-term level, in 1/256 dB.
     pub const LONG_TERM: usize = 0x48 / 2;
-    /// Byte `+0x4a` — the frame's log energy.
+    /// Byte `+0x4a` — this step's log mean energy, in 1/256 dB.
     pub const FRAME_LEVEL: usize = 0x4a / 2;
-    /// Byte `+0x4c` — the classification gate. Nothing writes it after
-    /// reset.
+    /// Byte `+0x4c` — the classification gate; only its low byte is used.
+    /// Nothing writes it after reset.
     pub const GATE: usize = 0x4c / 2;
-    /// Byte `+0x4e` — the floor hold length, in half-frames. Nothing writes
-    /// it after reset.
+    /// Byte `+0x4e` — the floor hold length, in steps: the value the band
+    /// hold countdowns are reloaded with. Nothing writes it after reset.
     pub const FLOOR_HOLD: usize = 0x4e / 2;
-    /// Byte `+0x50` — the background level.
+    /// Byte `+0x50` — the background level, in 1/256 dB.
     pub const BACKGROUND: usize = 0x50 / 2;
     /// Byte `+0x52` — the sixteen band noise floors: mantissas of base-2
     /// logarithms of band energy.
@@ -246,29 +389,52 @@ pub(crate) mod lvl {
     pub const NOISE_MIN_EXP: usize = 0xb2 / 2;
     /// Byte `+0xd2` — the sixteen hold countdowns of the running minima.
     pub const NOISE_HOLD: usize = 0xd2 / 2;
-    /// Byte `+0xf6` — the classified level: six words, newest first.
+    /// Byte `+0xf2` — the block exponent of [`PREV_ENERGY`].
+    pub const PREV_ENERGY_EXP: usize = 0xf2 / 2;
+    /// Byte `+0xf4` — the energy-weighted mean distance of the low six bands
+    /// above their noise floors.
+    pub const WEIGHTED_DIST: usize = 0xf4 / 2;
+    /// Byte `+0xf6` — the classified level: [`CLASS_LEVEL_N`] steps, newest
+    /// first.
     pub const CLASS_LEVEL: usize = 0xf6 / 2;
+    /// Words in the [`CLASS_LEVEL`] history.
+    pub const CLASS_LEVEL_N: usize = 6;
     /// Byte `+0x102` — how far each of the eight band pairs stands above its
-    /// noise floor: three rows of eight, newest first.
+    /// noise floor: three steps of [`PAIR_DIST_ROW`] words, newest first.
     pub const PAIR_DIST: usize = 0x102 / 2;
-    /// Byte `+0x132` — band 0's own distance above its floor: three words,
-    /// newest first.
+    /// Words per [`PAIR_DIST`] row: one per band pair.
+    pub const PAIR_DIST_ROW: usize = 8;
+    /// Byte `+0x122` — the oldest of the three [`PAIR_DIST`] rows.
+    pub const PAIR_DIST_OLDEST: usize = PAIR_DIST + 2 * PAIR_DIST_ROW;
+    /// Byte `+0x132` — band 0's own distance above its noise floor: three
+    /// steps, newest first.
     pub const BAND0_DIST: usize = 0x132 / 2;
-    /// Byte `+0x13a` — the mean-level word.
+    /// Byte `+0x138` — the startup counter: steps since reset, saturating
+    /// at 8.
+    pub const STARTUP: usize = 0x138 / 2;
+    /// Byte `+0x13a` — the mean-level word: the smoothed mean of the sixteen
+    /// band log energies.
     pub const MEAN_LEVEL: usize = 0x13a / 2;
     /// Byte `+0x13c` — the wideband energy tracker's mantissa.
     pub const WIDEBAND: usize = 0x13c / 2;
     /// Byte `+0x13e` — the wideband energy tracker's exponent.
     pub const WIDEBAND_EXP: usize = 0x13e / 2;
     /// Byte `+0x140` — the sixteen tracked band energies. Only the upper
-    /// eight are ever updated.
+    /// eight, from [`HIGH_BAND_ENERGY`], are ever updated.
     pub const BAND_ENERGY: usize = 0x140 / 2;
+    /// Byte `+0x150` — the tracked energies of the upper eight sub-bands:
+    /// the second half of [`BAND_ENERGY`].
+    pub const HIGH_BAND_ENERGY: usize = BAND_ENERGY + 8;
     /// Byte `+0x160` — the band energies' sixteen exponents.
     pub const BAND_ENERGY_EXP: usize = 0x160 / 2;
+    /// Byte `+0x170` — the exponents of [`HIGH_BAND_ENERGY`]: the second
+    /// half of [`BAND_ENERGY_EXP`].
+    pub const HIGH_BAND_ENERGY_EXP: usize = BAND_ENERGY_EXP + 8;
     /// Byte `+0x180` — the high-band activity flag
     /// ([`S_HIGH_BAND_ACTIVE`](super::S_HIGH_BAND_ACTIVE)).
     pub const HIGH_BAND_ACTIVE: usize = 0x180 / 2;
-    /// Byte `+0x182` — the vote register behind the high-band activity flag.
+    /// Byte `+0x182` — the vote register behind the high-band activity flag:
+    /// a shift register of per-frame high-band votes, the newest in bit 0.
     pub const HIGH_BAND_VOTES: usize = 0x182 / 2;
 }
 
