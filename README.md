@@ -172,7 +172,7 @@ the fixtures.
 ## Performance
 
 On the development machine (x86-64, one core), `cargo bench` over the speech
-corpus measures about 77 µs per frame to encode and 19 µs per frame to decode,
+corpus measures about 76 µs per frame to encode and 19 µs per frame to decode,
 at every rate. A frame is 20 ms of audio, so that is roughly 260 and 1,050
 times real time.
 

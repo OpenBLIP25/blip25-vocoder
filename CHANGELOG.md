@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-11-28
+## [1.1.0] - 2026-11-29
 
 Codec output is unchanged from 1.0.0: the reference captures, the golden corpus
 and the drift snapshot all still match. Nothing in the public API was removed.
@@ -44,9 +44,10 @@ and the drift snapshot all still match. Nothing in the public API was removed.
 
 ### Changed
 
-- Encoding and decoding are each about 39% faster than 1.0.0 (125 to 77 µs and
+- Encoding and decoding are each about 39% faster than 1.0.0 (125 to 76 µs and
   31 to 19 µs per frame on the development machine), with identical output.
-  The FFT, the filter bank and the FEC decoders account for most of it.
+  The FFT, the filter bank, the encoder's 32-point transform and the FEC
+  decoders account for most of it.
 - The `encode` and `decode` cargo features no longer gate anything. The whole
   API is always built, and `--no-default-features` now compiles and passes its
   tests. Both names remain so that existing feature lists resolve.
@@ -56,8 +57,10 @@ and the drift snapshot all still match. Nothing in the public API was removed.
   `conformance/roundtrip/examples/`. The conformance tools find the reference
   vectors through `--vectors <dir>` or `BLIP25_VECTORS`.
 - The engine's internal documentation was checked against the code line by
-  line and corrected, and misleading internal names were replaced. None of
-  this is visible in the public API.
+  line and corrected, and misleading internal names were replaced. Offsets
+  into the codec state are named constants, and loops that had been
+  transcribed literally from the reference are written as ordinary Rust.
+  None of this is visible in the public API.
 
 ### Deprecated
 
