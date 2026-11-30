@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-11-29
+## [1.1.0] - 2026-11-30
 
 Codec output is unchanged from 1.0.0: the reference captures, the golden corpus
 and the drift snapshot all still match. Nothing in the public API was removed.
