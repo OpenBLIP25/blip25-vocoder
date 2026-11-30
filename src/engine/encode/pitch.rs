@@ -6,55 +6,12 @@ use crate::engine::bfp::{
     add_norm, div32, div32_sat15, div_norm, mant_exp_gt, one_minus_ratio, ratio_percent,
     sum_mant_exp, unvoiced_ratio,
 };
+use crate::engine::encode::state::{hist, pitch_trk};
 use crate::engine::fixed::{
     acc64, high16, norm64_align, norm_bsr, norm_bsr_or_zero, norm_pair, norm_scan,
     norm_scan_or_zero, shift32, shl_sat, up16,
 };
 use crate::engine::vector::{argmax, sum_bands, sum_i16};
-
-/// Word offsets inside the seven-word pitch-continuity tracker, which sits at
-/// byte `+0x62c` of the encoder state. [`pitch_continuity_update`] owns it.
-mod tracker {
-    /// `+0x62c` — mantissa of the pitch trend, the frame-to-frame change.
-    pub const TREND: usize = 0;
-    /// `+0x62e` — exponent of the pitch trend.
-    pub const TREND_EXP: usize = 1;
-    /// `+0x630` — the smoothed pitch (`S_PITCH_TARGET`).
-    pub const SMOOTHED: usize = 2;
-    /// `+0x632` — the long-term pitch mean.
-    pub const MEAN: usize = 3;
-    /// `+0x634` — the prediction of the next frame's pitch.
-    pub const PREDICTED: usize = 4;
-    /// `+0x636` — confidence in the prediction: `0x7fff` when it was just
-    /// re-based, decaying by 0.9 per frame after that.
-    pub const CONFIDENCE: usize = 5;
-    /// `+0x638` — count of consecutive frames whose pitch moved by less than
-    /// 15 %.
-    pub const STABLE_RUN: usize = 6;
-}
-
-/// Word offsets inside the ten-word pitch history at byte `+0x63a` of the
-/// encoder state (`S_PITCH_CAND`, `sp::MID`): the pitch at five half-frame
-/// slots followed by the voicing ratio (Q15, small means voiced) at the same
-/// five. Slot 0 is the current frame, 1 the mid-frame, 2 the previous frame,
-/// 3 the previous mid-frame and 4 two frames back.
-pub(super) mod hist {
-    /// Slots in each of the two histories.
-    pub const SLOTS: usize = 5;
-    /// `+0x63a` — the current frame's pitch, and the base of the pitch slots.
-    pub const PITCH: usize = 0;
-    /// `+0x63c` — the mid-frame pitch.
-    pub const PITCH_MID: usize = 1;
-    /// `+0x63e` — the previous frame's pitch.
-    pub const PITCH_PREV: usize = 2;
-    /// `+0x644` — the current frame's voicing ratio (`S_PITCH_ERR`), and the
-    /// base of the ratio slots.
-    pub const RATIO: usize = 5;
-    /// `+0x646` — the mid-frame voicing ratio.
-    pub const RATIO_MID: usize = 6;
-    /// `+0x648` — the previous frame's voicing ratio.
-    pub const RATIO_PREV: usize = 7;
-}
 
 /// Word offsets inside the ten-word scratch state of the harmonic
 /// least-squares fit ([`refine_pitch_by_harmonics`], [`update_ratio_accum`]).
@@ -112,10 +69,10 @@ mod edge {
 /// 1. Both histories shift down one frame (slot 4 from slot 2, 3 from 1 and
 ///    2 from 0), oldest first so nothing is clobbered.
 /// 2. `first` is the previous frame's band-voicing bitmap; when it is zero the
-///    stable-run count [`tracker::STABLE_RUN`] is cleared.
+///    stable-run count [`pitch_trk::STABLE_RUN`] is cleared.
 /// 3. The peak search of [`refine_pitch_by_harmonics`] starts at bin 4 by
 ///    default. Once the run count exceeds 2 it starts at bin 5 if the
-///    smoothed pitch [`tracker::SMOOTHED`] and the previous pitch are both at
+///    smoothed pitch [`pitch_trk::SMOOTHED`] and the previous pitch are both at
 ///    least `0x2000`, and at bin 6 if both are at least `0x2400`: a
 ///    fundamental that has been steadily high excludes the lowest bins, so a
 ///    sub-harmonic cannot be picked. The history has already shifted, so the
@@ -160,13 +117,13 @@ pub(crate) fn pitch_track_frame(
     }
 
     if first == 0 {
-        track[tracker::STABLE_RUN] = 0;
+        track[pitch_trk::STABLE_RUN] = 0;
     }
 
-    let smoothed = track[tracker::SMOOTHED];
+    let smoothed = track[pitch_trk::SMOOTHED];
     let prev_pitch = par[hist::PITCH_PREV];
     let mut lo: i16 = 4;
-    if track[tracker::STABLE_RUN] > 2 {
+    if track[pitch_trk::STABLE_RUN] > 2 {
         if smoothed < 0x2400 || prev_pitch < 0x2400 {
             if smoothed > 0x1fff && prev_pitch > 0x1fff {
                 lo = 5;
@@ -185,7 +142,7 @@ pub(crate) fn pitch_track_frame(
         pitch = 0x3e00;
     }
 
-    let alt = if track[tracker::STABLE_RUN] < 1 {
+    let alt = if track[pitch_trk::STABLE_RUN] < 1 {
         smoothed
     } else {
         prev_pitch
@@ -197,9 +154,9 @@ pub(crate) fn pitch_track_frame(
         pitch as i32,
         corr,
         spec,
-        track[tracker::PREDICTED],
-        track[tracker::CONFIDENCE],
-        track[tracker::STABLE_RUN],
+        track[pitch_trk::PREDICTED],
+        track[pitch_trk::CONFIDENCE],
+        track[pitch_trk::STABLE_RUN],
         smoothed,
         alt,
         prev_pitch,
@@ -275,9 +232,9 @@ fn pitch_continuity_update(
     prev_pitch: i16,
     prev_ratio: i16,
 ) {
-    let mut smooth = st[tracker::SMOOTHED];
-    let mut mean = st[tracker::MEAN];
-    let mut base = st[tracker::PREDICTED];
+    let mut smooth = st[pitch_trk::SMOOTHED];
+    let mut mean = st[pitch_trk::MEAN];
+    let mut base = st[pitch_trk::PREDICTED];
 
     if ratio < 0xccd {
         smooth = ((((pitch as i32).wrapping_mul(0x4ccc))
@@ -299,7 +256,7 @@ fn pitch_continuity_update(
     };
     let thr = (pitch as i32).wrapping_mul(0x999a) >> 2;
     let run = if mag < thr {
-        st[tracker::STABLE_RUN].wrapping_add(1)
+        st[pitch_trk::STABLE_RUN].wrapping_add(1)
     } else {
         0
     };
@@ -318,11 +275,12 @@ fn pitch_continuity_update(
             >> 16) as i16;
         base = pitch;
     } else {
-        let u = (st[tracker::TREND] as i32).wrapping_mul(0xcccc);
+        let u = (st[pitch_trk::TREND] as i32).wrapping_mul(0xcccc);
         let sh: i16 = if u == 0 { 0 } else { norm_scan(u) as i16 };
-        exp = st[tracker::TREND_EXP].wrapping_sub(sh);
+        exp = st[pitch_trk::TREND_EXP].wrapping_sub(sh);
         mant = (((u as u32) << (sh as u32 & 0x1f)) >> 16) as i16;
-        confidence = (((st[tracker::CONFIDENCE] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
+        confidence =
+            (((st[pitch_trk::CONFIDENCE] as i32).wrapping_mul(0xe666) as u32) >> 16) as i16;
     }
 
     let m = mant as i32;
@@ -348,13 +306,13 @@ fn pitch_continuity_update(
         out = 0x3e00;
     }
 
-    st[tracker::PREDICTED] = out;
-    st[tracker::CONFIDENCE] = confidence;
-    st[tracker::TREND_EXP] = exp;
-    st[tracker::SMOOTHED] = smooth;
-    st[tracker::TREND] = mant;
-    st[tracker::MEAN] = mean;
-    st[tracker::STABLE_RUN] = run;
+    st[pitch_trk::PREDICTED] = out;
+    st[pitch_trk::CONFIDENCE] = confidence;
+    st[pitch_trk::TREND_EXP] = exp;
+    st[pitch_trk::SMOOTHED] = smooth;
+    st[pitch_trk::TREND] = mant;
+    st[pitch_trk::MEAN] = mean;
+    st[pitch_trk::STABLE_RUN] = run;
 }
 
 /// Estimate the fundamental from the peaks of `corr` by weighted least

@@ -5,110 +5,14 @@
 use crate::engine::bfp::{
     add_norm, div_norm, mant_exp_gt, mant_exp_lt, norm_sum64, one_minus_ratio,
 };
-use crate::engine::encode::pitch::{hist, pick_pitch_by_band_ratio, pitch_track_frame};
-use crate::engine::encode::state::{sp, SPEC_ROW_WORDS};
+use crate::engine::encode::pitch::{pick_pitch_by_band_ratio, pitch_track_frame};
+use crate::engine::encode::state::{env, hist, lvl, sp, vb, SPEC_ROW_WORDS};
 use crate::engine::fixed::{
     acc64, high16, mul_q15, norm64, norm64_align, norm_bsr, norm_bsr_or_zero, popcount_low,
     read_i32, sar64, shift32, shift64_signed, shl64, shl_sat, up16,
 };
 use crate::engine::math::pow2_scaled;
 use crate::engine::vector::{align_block_exp, align_to_max_exp, snap32};
-
-/// Byte `+0x614` of the spectral state window — the seven-word
-/// pitch-continuity tracker (`S+0x62c`).
-const SP_PITCH_TRK: usize = 0x614 / 2;
-
-/// Byte `+0x91a` of the spectral state window — this frame's band-voicing
-/// bitmap (`S+0x932`), band 0 in bit 7. It heads a three-deep history.
-const SP_VOICED: usize = 0x91a / 2;
-
-/// Byte `+0x91c` of the spectral state window — the previous frame's
-/// band-voicing bitmap.
-const SP_VOICED_PREV: usize = 0x91c / 2;
-
-/// Byte `+0x91e` of the spectral state window — the band-voicing bitmap of
-/// two frames back.
-const SP_VOICED_OLDEST: usize = 0x91e / 2;
-
-/// Word offsets inside the band voicing working block (`sp::BANDS`,
-/// `S+0x64e`). It holds three histories of five half-frame slots each; slot 0
-/// is the current frame, 1 the mid-frame and 2 the previous frame, as in
-/// [`hist`].
-mod vb {
-    /// Bands, and so words, in one slot of the measures or of the energies.
-    pub const ROW: usize = 8;
-    /// Slots in each history.
-    pub const SLOTS: usize = 5;
-    /// Byte `+0x00` — the band voicing measures (Q15, small means voiced),
-    /// eight per slot. This is the current frame's row.
-    pub const MEASURE: usize = 0;
-    /// Byte `+0x10` — the mid-frame voicing measures.
-    pub const MEASURE_MID: usize = 0x10 / 2;
-    /// Byte `+0x20` — the previous frame's voicing measures.
-    pub const MEASURE_PREV: usize = 0x20 / 2;
-    /// Byte `+0x50` — the band energy mantissas (`sp::LVL`), eight per slot.
-    /// This is the current frame's row.
-    pub const ENERGY: usize = 0x50 / 2;
-    /// Byte `+0x60` — the mid-frame band energies.
-    pub const ENERGY_MID: usize = 0x60 / 2;
-    /// Byte `+0x70` — the previous frame's band energies.
-    pub const ENERGY_PREV: usize = 0x70 / 2;
-    /// Byte `+0xa0` — the block exponent of each slot's energies
-    /// (`sp::LVL_EXP`), one word per slot. This is the current frame's.
-    pub const ENERGY_EXP: usize = 0xa0 / 2;
-    /// Byte `+0xa2` — the block exponent of the mid-frame energies.
-    pub const ENERGY_EXP_MID: usize = 0xa2 / 2;
-    /// Byte `+0xa4` — the block exponent of the previous frame's energies.
-    pub const ENERGY_EXP_PREV: usize = 0xa4 / 2;
-}
-
-/// Word offsets inside the spectral-envelope tracker window (`sp::TRK`,
-/// `S+0x6f8`).
-mod env {
-    /// Byte `+0x18` — the band match scores (`S_BAND_MATCH`): three rows of
-    /// eight, newest first.
-    pub const SCORES: usize = 0x18 / 2;
-    /// Byte `+0x48` — the block exponent of each row of scores
-    /// (`S_BAND_MATCH_EXP`).
-    pub const SCORE_EXP: usize = 0x48 / 2;
-}
-
-/// Word offsets inside the level and noise tracker window (`S_TRACKERS`,
-/// `S+0x938`).
-mod trackers {
-    /// Byte `+0x44` — the classification history (`S_ACTIVE_MASK`): one
-    /// activity bit per half-frame, the newest in bit 0.
-    pub const ACTIVE_MASK: usize = 0x44 / 2;
-    /// Byte `+0x48` — the long-term level.
-    pub const LEVEL: usize = 0x48 / 2;
-    /// Byte `+0x52` — the sixteen band noise-floor mantissas.
-    pub const FLOOR: usize = 0x52 / 2;
-    /// Byte `+0x72` — the sixteen band noise-floor exponents.
-    pub const FLOOR_EXP: usize = 0x72 / 2;
-    /// Byte `+0xfa` — the classified level of two steps back: the third word
-    /// of the six-deep history at `+0xf6`.
-    pub const CLASS_LEVEL_2: usize = 0xfa / 2;
-    /// Byte `+0x122` — the oldest of three eight-word rows of band-pair
-    /// distances above the noise floor.
-    pub const DIST_OLDEST: usize = 0x122 / 2;
-    /// Byte `+0x13a` — the mean-level word.
-    pub const MEAN_LEVEL: usize = 0x13a / 2;
-    /// Byte `+0x13c` — mantissa of the tracked wideband energy.
-    pub const WIDE: usize = 0x13c / 2;
-    /// Byte `+0x13e` — exponent of the tracked wideband energy.
-    pub const WIDE_EXP: usize = 0x13e / 2;
-    /// Byte `+0x150` — mantissas of the tracked energies of the upper eight
-    /// sub-bands.
-    pub const HIGH: usize = 0x150 / 2;
-    /// Byte `+0x170` — exponents of the tracked energies of the upper eight
-    /// sub-bands.
-    pub const HIGH_EXP: usize = 0x170 / 2;
-    /// Byte `+0x180` — the high-band activity flag (`S_HIGH_BAND_ACTIVE`).
-    pub const HIGH_ACTIVE: usize = 0x180 / 2;
-    /// Byte `+0x182` — a shift register of per-frame high-band votes, the
-    /// newest in bit 0.
-    pub const HIGH_VOTES: usize = 0x182 / 2;
-}
 
 /// Run one frame of pitch tracking and the band voicing decision, then
 /// condition the low voicing bands on the frame's noise picture.
@@ -117,12 +21,12 @@ mod trackers {
 ///
 /// | offset | byte | contents |
 /// |---|---|---|
-/// | [`SP_PITCH_TRK`] | `0x614` | pitch-continuity tracker state (7 words) |
+/// | [`sp::PITCH_TRK`] | `0x614` | pitch-continuity tracker state (7 words) |
 /// | [`sp::MID`] | `0x622` | pitch history and its voicing ratios (10 words, [`hist`]) |
 /// | [`sp::BANDS`] | `0x636` | per-band voicing measures and their histories ([`vb`]) |
-/// | [`SP_VOICED`] | `0x91a` | three-deep history of the voicing bitmap |
+/// | [`sp::VOICED`] | `0x91a` | three-deep history of the voicing bitmap |
 ///
-/// `aux` is the level/noise tracker block ([`trackers`] names the words read
+/// `aux` is the level/noise tracker block ([`lvl`] names the words read
 /// here), `energy` the 129-bin power
 /// spectrum at block exponent `energy_exp`, and `spec`/`band_exp` the eight
 /// 32-word band-energy blocks and their exponents.
@@ -137,7 +41,7 @@ mod trackers {
 ///    reference has them.
 /// 2. The bitmap history shifts one frame older and
 ///    [`band_voicing_decision`] produces this frame's bitmap from the
-///    band-energy vector, landing in [`SP_VOICED`].
+///    band-energy vector, landing in [`sp::VOICED`].
 /// 3. **Pitch halving.** A pitch above `0x3759` is halved outright. The word
 ///    at [`hist::PITCH`] is the pitch the tracker just wrote, so this is a
 ///    hard octave clamp applied after tracking, not during it.
@@ -150,11 +54,11 @@ mod trackers {
 /// **Conditioning.** `n` is the number of voiced bands in the current and the
 /// two-frames-ago bitmaps together ([`popcount_low`] over the low 8 bits of
 /// each), forced to 0 when bits 2..4 of the tracker's classification history
-/// [`trackers::ACTIVE_MASK`] are all clear. Both branches below share a
-/// low-band noise test: band 0's tracked floor ([`trackers::FLOOR`] at
-/// exponent [`trackers::FLOOR_EXP`]) must exceed both `0.332·level - bias` at
+/// [`lvl::ACTIVE_MASK`] are all clear. Both branches below share a
+/// low-band noise test: band 0's tracked floor ([`lvl::NOISE_FLOOR`] at
+/// exponent [`lvl::NOISE_FLOOR_EXP`]) must exceed both `0.332·level - bias` at
 /// exponent 7, where `level` is the tracker's long-term level
-/// [`trackers::LEVEL`] and `0x550a` the 0.332, and band 2's tracked floor.
+/// [`lvl::LONG_TERM`] and `0x550a` the 0.332, and band 2's tracked floor.
 ///
 /// * **Voiced branch** — taken when the current or the previous voicing ratio
 ///   ([`hist::RATIO`], [`hist::RATIO_PREV`]; small means voiced) is at or
@@ -168,9 +72,9 @@ mod trackers {
 /// * **Noise-floor branch** — taken otherwise. [`boost_three_band_gains`]
 ///   scales up the measures of the three lowest bands. Then, if the noise
 ///   test holds with a bias of `0x0d00`, the tracker's classified level of
-///   two steps back, [`trackers::CLASS_LEVEL_2`], is below `0x1c00`, both
+///   two steps back, the third word of [`lvl::CLASS_LEVEL`], is below `0x1c00`, both
 ///   bitmaps have their low seven bits clear, and the long-term level exceeds
-///   the mean-level word [`trackers::MEAN_LEVEL`] by more than `0x1600`, band
+///   the mean-level word [`lvl::MEAN_LEVEL`] by more than `0x1600`, band
 ///   0's measure is floored at `0x1c29` — just above the 0.2 at which a band
 ///   counts as voiced.
 ///
@@ -192,16 +96,16 @@ pub(crate) fn pitch_voicing_frame(
     const RATIO_PREV: usize = sp::MID + hist::RATIO_PREV;
     const MEASURE: usize = sp::BANDS + vb::MEASURE;
 
-    let first = st[SP_VOICED];
+    let first = st[sp::VOICED];
 
     let v = {
         let (a, b) = st.split_at_mut(sp::MID);
-        pitch_track_frame(&mut a[SP_PITCH_TRK..], b, corr, energy, first, flag)
+        pitch_track_frame(&mut a[sp::PITCH_TRK..], b, corr, energy, first, flag)
     };
 
-    st[SP_VOICED_OLDEST] = st[SP_VOICED_PREV];
-    st[SP_VOICED_PREV] = st[SP_VOICED];
-    st[SP_VOICED] = band_voicing_decision(&mut st[sp::BANDS..], v as u16 as i16, spec, band_exp);
+    st[sp::VOICED_OLDEST] = st[sp::VOICED_PREV];
+    st[sp::VOICED_PREV] = st[sp::VOICED];
+    st[sp::VOICED] = band_voicing_decision(&mut st[sp::BANDS..], v as u16 as i16, spec, band_exp);
 
     if st[PITCH] > 0x3759 {
         st[PITCH] >>= 1;
@@ -218,20 +122,20 @@ pub(crate) fn pitch_voicing_frame(
 
     // Voiced-band count over two bitmaps, zeroed when bits 2..4 of the
     // classification history are clear.
-    let mut n = (popcount_low(st[SP_VOICED_OLDEST] as i32 as u32, 8) as i16)
-        .wrapping_add(popcount_low(st[SP_VOICED] as i32 as u32, 8) as i16);
-    if aux[trackers::ACTIVE_MASK] as u16 & 0x1c == 0 {
+    let mut n = (popcount_low(st[sp::VOICED_OLDEST] as i32 as u32, 8) as i16)
+        .wrapping_add(popcount_low(st[sp::VOICED] as i32 as u32, 8) as i16);
+    if aux[lvl::ACTIVE_MASK] as u16 & 0x1c == 0 {
         n = 0;
     }
 
     // The tracked noise floors of bands 0 and 2, as (mantissa, exponent).
-    let floor0 = (aux[trackers::FLOOR], aux[trackers::FLOOR_EXP]);
-    let floor2 = (aux[trackers::FLOOR + 2], aux[trackers::FLOOR_EXP + 2]);
+    let floor0 = (aux[lvl::NOISE_FLOOR], aux[lvl::NOISE_FLOOR_EXP]);
+    let floor2 = (aux[lvl::NOISE_FLOOR + 2], aux[lvl::NOISE_FLOOR_EXP + 2]);
 
     let voiced = st[RATIO] <= 0x2000 || st[RATIO_PREV] <= 0x2000;
     if voiced && n >= 4 {
         // -- voiced branch --------------------------------------------------
-        let level = ((aux[trackers::LEVEL] as i32)
+        let level = ((aux[lvl::LONG_TERM] as i32)
             .wrapping_mul(0x550a)
             .wrapping_sub(0x0b00_0000)
             >> 16) as i16;
@@ -250,22 +154,22 @@ pub(crate) fn pitch_voicing_frame(
         // -- noise-floor branch ----------------------------------------------
         boost_three_band_gains(
             &mut st[MEASURE..],
-            &aux[trackers::DIST_OLDEST..],
-            &aux[trackers::FLOOR..],
-            &aux[trackers::FLOOR_EXP..],
+            &aux[lvl::PAIR_DIST_OLDEST..],
+            &aux[lvl::NOISE_FLOOR..],
+            &aux[lvl::NOISE_FLOOR_EXP..],
             n,
         );
 
-        let l = ((aux[trackers::LEVEL] as i32)
+        let l = ((aux[lvl::LONG_TERM] as i32)
             .wrapping_mul(0x550a)
             .wrapping_sub(0x0d00_0000)
             >> 16) as i16;
         if mant_exp_lt(l, 7, floor0.0, floor0.1)
-            && aux[trackers::CLASS_LEVEL_2] < 0x1c00
+            && aux[lvl::CLASS_LEVEL + 2] < 0x1c00
             && mant_exp_lt(floor2.0, floor2.1, floor0.0, floor0.1)
-            && (st[SP_VOICED] as u16) as u8 & 0x7f == 0
-            && (st[SP_VOICED_OLDEST] as u16) as u8 & 0x7f == 0
-            && (aux[trackers::LEVEL] as i32).wrapping_sub(aux[trackers::MEAN_LEVEL] as i32) > 0x1600
+            && (st[sp::VOICED] as u16) as u8 & 0x7f == 0
+            && (st[sp::VOICED_OLDEST] as u16) as u8 & 0x7f == 0
+            && (aux[lvl::LONG_TERM] as i32).wrapping_sub(aux[lvl::MEAN_LEVEL] as i32) > 0x1600
             && st[MEASURE] < 0x1c29
         {
             st[MEASURE] = 0x1c29;
@@ -798,16 +702,16 @@ fn boost_gain_if_above_floor(
 /// eight alone are then summed into a *high-band* level.
 ///
 /// Each of the eight upper sub-bands updates its own tracker in `st_b`
-/// ([`trackers::HIGH`] mantissa, [`trackers::HIGH_EXP`] exponent) with
+/// ([`lvl::HIGH_BAND_ENERGY`] mantissa, [`lvl::HIGH_BAND_ENERGY_EXP`] exponent) with
 /// `new = 0.995·old + 0.0050·energy` (`0xfeb8` is unsigned Q16 0.995 and
 /// `0xa3 = 163` is Q15 0.00497), and the eight trackers are summed into a
-/// running total. The wideband tracker at [`trackers::WIDE`] gets the same
+/// running total. The wideband tracker at [`lvl::WIDEBAND`] gets the same
 /// leak from the wideband level.
 ///
-/// Decision: [`trackers::HIGH_VOTES`] is a shift register of per-frame votes,
+/// Decision: [`lvl::HIGH_BAND_VOTES`] is a shift register of per-frame votes,
 /// a vote being cast when the high-band level exceeds both 0.03 (`0x7ae`) of
 /// the tracked total and the absolute level `2000 @ 2^-16`;
-/// [`trackers::HIGH_ACTIVE`] is the resulting high-band activity flag. With
+/// [`lvl::HIGH_BAND_ACTIVE`] is the resulting high-band activity flag. With
 /// no vote in the last four frames the flag
 /// clears. Otherwise the tracked total is tested against three absolute
 /// thresholds in turn (`0x7a12 @ 2^-10`, `0x9c4 @ 2^-13`, `0xc35 @ 2^-10`):
@@ -816,7 +720,7 @@ fn boost_gain_if_above_floor(
 /// respectively, and is otherwise left as it was; below all three it clears.
 ///
 /// `energy` is 125 words; `st_a` must reach the eight measures at
-/// [`sp::BANDS`] and `st_b` the word at [`trackers::HIGH_VOTES`].
+/// [`sp::BANDS`] and `st_b` the word at [`lvl::HIGH_BAND_VOTES`].
 ///
 /// Reference routine: `0x1030e660`.
 fn subband_energy_update(
@@ -826,8 +730,6 @@ fn subband_energy_update(
     st_b: &mut [i16],
     scale_flag: i16,
 ) {
-    use trackers::{HIGH, HIGH_ACTIVE, HIGH_EXP, HIGH_VOTES, WIDE, WIDE_EXP};
-
     // Sub-band 0 is the first five bins; sub-bands 1..15 take eight each.
     let fold = |bins: &[i32]| -> i32 {
         let v = bins.iter().fold(0i64, |v, &e| v.wrapping_add(e as i64));
@@ -875,49 +777,55 @@ fn subband_energy_update(
         let v = groups[8 + i] as u32;
         let n = norm_bsr_or_zero(v as i32) as u16 as u32;
         let vs = v << (n & 0x1f);
-        let a = high16((st_b[HIGH + i] as i32).wrapping_mul(0xfeb8));
+        let a = high16((st_b[lvl::HIGH_BAND_ENERGY + i] as i32).wrapping_mul(0xfeb8));
         let b = high16(mul_q15(vs as i32, 0xa3));
-        let mut e = st_b[HIGH_EXP + i];
+        let mut e = st_b[lvl::HIGH_BAND_ENERGY_EXP + i];
         let r = add_norm(a, e, b, ((exp_in as i32) - (n as i32) + 3) as i16, &mut e);
-        st_b[HIGH_EXP + i] = e;
-        st_b[HIGH + i] = r;
+        st_b[lvl::HIGH_BAND_ENERGY_EXP + i] = e;
+        st_b[lvl::HIGH_BAND_ENERGY + i] = r;
     }
 
     let mut acc_m: i16 = 0;
     let mut acc_e: i16 = 0;
     for i in 0..8usize {
-        acc_m = add_norm(acc_m, acc_e, st_b[HIGH + i], st_b[HIGH_EXP + i], &mut acc_e);
+        acc_m = add_norm(
+            acc_m,
+            acc_e,
+            st_b[lvl::HIGH_BAND_ENERGY + i],
+            st_b[lvl::HIGH_BAND_ENERGY_EXP + i],
+            &mut acc_e,
+        );
     }
 
-    let a = high16((st_b[WIDE] as i32).wrapping_mul(0xfeb8));
+    let a = high16((st_b[lvl::WIDEBAND] as i32).wrapping_mul(0xfeb8));
     let b = high16(mul_q15((lo1 as u32) as i32, 0xa3));
-    let mut we = st_b[WIDE_EXP];
+    let mut we = st_b[lvl::WIDEBAND_EXP];
     let nw = add_norm(a, we, b, e1, &mut we);
-    st_b[WIDE_EXP] = we;
-    st_b[HIGH_VOTES] = st_b[HIGH_VOTES].wrapping_mul(2);
-    st_b[WIDE] = nw;
+    st_b[lvl::WIDEBAND_EXP] = we;
+    st_b[lvl::HIGH_BAND_VOTES] = st_b[lvl::HIGH_BAND_VOTES].wrapping_mul(2);
+    st_b[lvl::WIDEBAND] = nw;
 
     if mant_exp_gt(m2, e2, high16((acc_m as i32).wrapping_mul(0x7ae)), acc_e)
         && mant_exp_gt(m2, e2, 2000, -0x10)
     {
-        st_b[HIGH_VOTES] = (st_b[HIGH_VOTES] as u16 | 1) as i16;
+        st_b[lvl::HIGH_BAND_VOTES] = (st_b[lvl::HIGH_BAND_VOTES] as u16 | 1) as i16;
     }
-    if (st_b[HIGH_VOTES] as u16 as u8) & 0xf == 0 {
-        st_b[HIGH_ACTIVE] = 0;
+    if (st_b[lvl::HIGH_BAND_VOTES] as u16 as u8) & 0xf == 0 {
+        st_b[lvl::HIGH_BAND_ACTIVE] = 0;
         return;
     }
     if mant_exp_gt(acc_m, acc_e, 0x7a12, -10) {
-        st_b[HIGH_ACTIVE] = 1;
+        st_b[lvl::HIGH_BAND_ACTIVE] = 1;
         return;
     }
     if mant_exp_gt(acc_m, acc_e, 0x9c4, -13) {
         if mant_exp_gt(
             acc_m,
             acc_e,
-            high16((st_b[WIDE] as i32).wrapping_mul(0xcccc)),
-            st_b[WIDE_EXP],
+            high16((st_b[lvl::WIDEBAND] as i32).wrapping_mul(0xcccc)),
+            st_b[lvl::WIDEBAND_EXP],
         ) {
-            st_b[HIGH_ACTIVE] = 1;
+            st_b[lvl::HIGH_BAND_ACTIVE] = 1;
         }
         return;
     }
@@ -925,14 +833,14 @@ fn subband_energy_update(
         if mant_exp_gt(
             acc_m,
             acc_e,
-            high16((st_b[WIDE] as i32).wrapping_mul(0x8ccc)),
-            st_b[WIDE_EXP],
+            high16((st_b[lvl::WIDEBAND] as i32).wrapping_mul(0x8ccc)),
+            st_b[lvl::WIDEBAND_EXP],
         ) {
-            st_b[HIGH_ACTIVE] = 1;
+            st_b[lvl::HIGH_BAND_ACTIVE] = 1;
         }
         return;
     }
-    st_b[HIGH_ACTIVE] = 0;
+    st_b[lvl::HIGH_BAND_ACTIVE] = 0;
 }
 
 /// Fill in the mid-frame slot of the band voicing block.
@@ -959,9 +867,9 @@ fn subband_energy_update(
 /// out as [`vb`] names it: the current and previous slots of the voicing
 /// measures and of the band energies are read, with their two block
 /// exponents, and the mid-frame slot of each is written. `out` is the
-/// spectral-envelope tracker window: [`env::SCORES`] heads the three rows of
-/// band match scores, newest first, and [`env::SCORE_EXP`] their three
-/// exponents. Eight words are copied from [`env::SCORE_EXP`], of which
+/// spectral-envelope tracker window: [`env::BAND_MATCH`] heads the three rows of
+/// band match scores, newest first, and [`env::BAND_MATCH_EXP`] their three
+/// exponents. Eight words are copied from [`env::BAND_MATCH_EXP`], of which
 /// [`band_floor`] reads those three. `high_band_active` is the tracker's high-band activity
 /// flag.
 ///
@@ -1020,13 +928,13 @@ pub(crate) fn frame_band_voicing(
     bands[vb::ENERGY_MID..vb::ENERGY_MID + vb::ROW].copy_from_slice(&weights);
 
     // The three rows of band match scores: newest, previous, oldest.
-    const ROW0: usize = env::SCORES;
-    const ROW1: usize = env::SCORES + 8;
-    const ROW2: usize = env::SCORES + 16;
+    const ROW0: usize = env::BAND_MATCH;
+    const ROW1: usize = env::BAND_MATCH + 8;
+    const ROW2: usize = env::BAND_MATCH + 16;
     let mut src = [0i16; 8];
     let mut levels = [0i16; 8];
     src.copy_from_slice(&out[ROW0..ROW0 + 8]);
-    levels.copy_from_slice(&out[env::SCORE_EXP..env::SCORE_EXP + 8]);
+    levels.copy_from_slice(&out[env::BAND_MATCH_EXP..env::BAND_MATCH_EXP + 8]);
     let mut cur = [0i16; 8];
     let mut alt = [0i16; 8];
     cur.copy_from_slice(&out[ROW1..ROW1 + 8]);

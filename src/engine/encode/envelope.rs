@@ -3,6 +3,7 @@
 //! phase, and score the match per band.
 
 use crate::engine::bfp::{div_norm, dot_norm64, sqrt_norm};
+use crate::engine::encode::state::env;
 use crate::engine::fft::{inverse_real_fft, rfft_forward};
 use crate::engine::fixed::{
     acc64, high16, norm64, norm64_align, norm_bsr, norm_bsr_or_zero, read_i32, shift32,
@@ -12,24 +13,6 @@ use crate::engine::math::{atan2_bfp, fourth_root_vector, log2_at_q};
 use crate::engine::vector::{
     align_block_exp, fill16, normalise_to_exp, reciprocal_vec, scale_vec, snap,
 };
-
-/// Word offsets inside the spectral-envelope tracker (`S_ENVELOPE`, state
-/// `+0x6f8`), which [`spectral_envelope_frame`] is handed as `st`. Each doc
-/// gives the byte offset from the start of the tracker. Every history here is
-/// three half-frames deep, newest first.
-mod env {
-    /// Byte `+0x00` — the linear phase offset history.
-    pub const PHASE: usize = 0x00;
-    /// Byte `+0x12` — the shared exponent of this half-frame's band energies.
-    pub const ENERGY_EXP: usize = 0x12 / 2;
-    /// Byte `+0x18` — the band match scores: three rows of
-    /// [`BAND_MATCH_ROW`] error-to-energy ratios.
-    pub const BAND_MATCH: usize = 0x18 / 2;
-    /// Words per [`BAND_MATCH`] row: one per band.
-    pub const BAND_MATCH_ROW: usize = 8;
-    /// Byte `+0x48` — the block exponent of each [`BAND_MATCH`] row.
-    pub const BAND_MATCH_EXP: usize = 0x48 / 2;
-}
 
 /// Bin boundaries of the eight bands [`unvoiced_band_mask`] fills: the first
 /// band is 13 bins wide, the middle six are 16, and the last runs to the end
