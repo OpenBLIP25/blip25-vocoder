@@ -893,7 +893,7 @@ fn lay_pitch_cycle(
 ///
 /// The result is shifted by the block exponent `shift` and
 /// **saturating**-added into `dst` from index `*cursor`, which is advanced by
-/// `n`. Note the saturation limit takes its sign from the *addend*, not from
+/// `n`, or to the end of `dst` if the run would pass it. Note the saturation limit takes its sign from the *addend*, not from
 /// the running sum: `0x7fffffff + (v < 0)`.
 ///
 /// Reference routine: `0x10319e30`.
@@ -914,8 +914,14 @@ fn add_wavetable_run(
     }
     let inc = ((step as i32) << 16) >> 11;
     let mut tp = taper_phase;
-    let start = *cursor;
-    let end = start + n as usize;
+    // The run is clipped to `dst`. In domain (`lay_pitch_cycle`: the integer
+    // start lands inside the subframe) it always fits and the clip does
+    // nothing; the reference wrote past the buffer otherwise. A corrupt frame
+    // received off the air has placed a cycle at sample 16128 of a 168-sample
+    // subframe, and indexing that panicked the whole receiver. Such a run is
+    // now dropped. The cursor never moves past the end of `dst`.
+    let start = (*cursor).min(dst.len());
+    let end = start.saturating_add(n as usize).min(dst.len());
 
     for slot in &mut dst[start..end] {
         let acc = *phase;
@@ -950,4 +956,86 @@ fn add_wavetable_run(
         };
     }
     *cursor = end;
+}
+
+#[cfg(test)]
+mod add_wavetable_run_tests {
+    use super::add_wavetable_run;
+
+    fn cos_tbl() -> [i16; 512] {
+        core::array::from_fn(|i| {
+            ((i as f64 * core::f64::consts::TAU / 512.0).cos() * 32767.0) as i16
+        })
+    }
+
+    fn table() -> [i16; 257] {
+        core::array::from_fn(|i| (i as i16).wrapping_mul(97))
+    }
+
+    /// A run that starts past the subframe writes nothing, and one that runs
+    /// off the end stops there. Both used to panic.
+    #[test]
+    fn out_of_range_runs_are_clipped() {
+        let (table, cos) = (table(), cos_tbl());
+        let mut dst = [7i32; 168];
+        let mut phase = 0i32;
+
+        let mut cursor = 16128usize;
+        add_wavetable_run(
+            &mut phase,
+            &table,
+            300,
+            0,
+            &mut cursor,
+            &mut dst,
+            2,
+            0,
+            16,
+            &cos,
+        );
+        assert!(dst.iter().all(|&v| v == 7));
+        assert_eq!(cursor, 168);
+
+        let mut cursor = 160usize;
+        add_wavetable_run(
+            &mut phase,
+            &table,
+            300,
+            0,
+            &mut cursor,
+            &mut dst,
+            2,
+            0,
+            16,
+            &cos,
+        );
+        assert_eq!(cursor, 168);
+        assert!(dst[..160].iter().all(|&v| v == 7));
+        assert!(dst[160..].iter().any(|&v| v != 7));
+    }
+
+    /// A run that fits is written in full and the cursor advances by `n`.
+    #[test]
+    fn in_range_run_is_written_in_full() {
+        let (table, cos) = (table(), cos_tbl());
+        let mut dst = [0i32; 168];
+        let mut phase = 0x12_3456i32;
+        let mut cursor = 40usize;
+        add_wavetable_run(
+            &mut phase,
+            &table,
+            300,
+            0,
+            &mut cursor,
+            &mut dst,
+            2,
+            0,
+            16,
+            &cos,
+        );
+        assert_eq!(cursor, 56);
+        assert!(dst[..40].iter().all(|&v| v == 0));
+        assert!(dst[56..].iter().all(|&v| v == 0));
+        assert!(dst[40..56].iter().any(|&v| v != 0));
+    }
 }
