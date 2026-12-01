@@ -9,7 +9,7 @@
 //! wire frame at a time (or a whole concatenated bitstream) and gets back 8 kHz
 //! signed-16-bit PCM, one 20 ms / 160-sample block per frame.
 
-use blip25_vocoder::vocoder::{Rate, Vocoder};
+use blip25_vocoder::vocoder::{FrameStatus, Rate, Vocoder};
 use wasm_bindgen::prelude::*;
 
 /// Map a small integer rate code (stable across the JS boundary) to a [`Rate`].
@@ -123,6 +123,31 @@ impl WasmDecoder {
     #[wasm_bindgen(js_name = decodeFrameF32)]
     pub fn decode_frame_f32(&mut self, bits: &[u8]) -> Result<Vec<f32>, JsError> {
         let pcm = self.decode_frame(bits)?;
+        Ok(pcm.iter().map(|&s| s as f32 / 32768.0).collect())
+    }
+
+    /// Decode one wire frame to `f32` PCM, telling the decoder how damaged the
+    /// frame was.
+    ///
+    /// [`Self::decode_frame_f32`] treats every frame as received without
+    /// error, which leaves the codec's error-driven smoothing and repeat
+    /// logic off when a fading channel needs it. A receiver that knows how
+    /// many bit errors its FEC layer corrected should pass that count here.
+    ///
+    /// `corrected_errors` is the number of bit errors corrected in the frame.
+    /// `lost` marks a frame the transport never recovered; it decodes as
+    /// [`Self::erasure_frame`] would.
+    #[wasm_bindgen(js_name = decodeFrameWithStatusF32)]
+    pub fn decode_frame_with_status_f32(
+        &mut self,
+        bits: &[u8],
+        corrected_errors: u32,
+        lost: bool,
+    ) -> Result<Vec<f32>, JsError> {
+        let pcm = self
+            .inner
+            .decode_bits_with_status(bits, FrameStatus::new(corrected_errors, lost))
+            .map_err(|e| JsError::new(&format!("decode error: {e:?}")))?;
         Ok(pcm.iter().map(|&s| s as f32 / 32768.0).collect())
     }
 
