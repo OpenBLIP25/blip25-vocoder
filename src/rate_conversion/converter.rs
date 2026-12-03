@@ -828,6 +828,62 @@ mod tests {
         }
     }
 
+    /// A half-rate frame with pitch index `b0`, gain index `b2` and every other
+    /// parameter zero, as wire dibits.
+    fn half_frame(b0: u16, b2: u16) -> [u8; DIBITS_PER_FRAME] {
+        let mut b = [0u16; PARAM_COUNT];
+        b[0] = b0;
+        b[2] = b2;
+        encode_half(&prioritize_half(&b))
+    }
+
+    /// BABA-A §17 Table 21 over a stream rather than one frame: voice, silence
+    /// and erasure frames interleaved through one converter.
+    ///
+    /// - An erasure emits exactly the full-rate invalid frame and moves no
+    ///   state, so the voice around it converts exactly as it does without it.
+    /// - A silence frame emits a full-rate voice frame, all unvoiced, that a
+    ///   receiver following the whole output stream accepts in sequence.
+    #[test]
+    fn half_to_full_stream_follows_table_21() {
+        let voice = [half_frame(20, 12), half_frame(45, 18), half_frame(80, 9)];
+        let erasure = half_frame(121, 0);
+        let silence = half_frame(125, 16);
+
+        let mut plain = HalfToFullConverter::new();
+        let want: Vec<[u8; 72]> = voice
+            .iter()
+            .map(|f| plain.convert(f).expect("voice"))
+            .collect();
+
+        let mut conv = HalfToFullConverter::new();
+        let mut got = Vec::new();
+        for (i, f) in voice.iter().enumerate() {
+            got.push(conv.convert(f).expect("voice"));
+            assert_eq!(
+                conv.convert(&erasure).expect("erasure"),
+                FULL_RATE_ERASURE,
+                "erasure after voice frame {i}"
+            );
+        }
+        assert_eq!(got, want, "an erasure moved converter state");
+
+        // A receiver decoding the output in order: voice, silence, voice.
+        let mut conv = HalfToFullConverter::new();
+        let mut rx = DecoderState::new();
+        for (i, f) in [&voice[0], &silence, &voice[1]].into_iter().enumerate() {
+            let out = conv.convert(f).expect("convert");
+            let p = dequantize(&decode_full(&out).info, &mut rx)
+                .unwrap_or_else(|e| panic!("frame {i} not voice at full rate: {e:?}"));
+            if i == 1 {
+                assert!(
+                    (1..=p.harmonic_count()).all(|l| !p.voiced(l)),
+                    "silence must arrive all unvoiced"
+                );
+            }
+        }
+    }
+
     /// Speech must never be mistaken for a tone. The detector keys on energy
     /// concentration, and a voiced frame spreads energy across many harmonics;
     /// this pins that a broad spectrum stays voice.

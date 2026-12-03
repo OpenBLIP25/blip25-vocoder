@@ -236,6 +236,23 @@ fn tone_frames() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Half-rate FEC frames for the two non-voice, non-tone kinds of §13.1
+/// Table 14 — every silence and erasure `b̂₀` — each between voice frames, so a
+/// converter's handling of the state around them is pinned too.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn silence_and_erasure_frames() -> Vec<Vec<u8>> {
+    use halfrate::priority::{prioritize, PARAM_COUNT};
+    let frame = |b0: u16, b2: u16| {
+        let mut b = [0u16; PARAM_COUNT];
+        b[0] = b0;
+        b[2] = b2;
+        pack_dibits(&halfrate::frame::encode_frame(&prioritize(&b)))
+    };
+    (120u16..=125)
+        .flat_map(|b0| [frame(30 + b0 % 7 * 10, 14), frame(b0, 12 + b0 % 5)])
+        .collect()
+}
+
 /// Tone synthesis: every tone id held for a few frames, then the switch to the
 /// next.
 fn tones() -> Vec<(String, u64)> {
@@ -301,7 +318,7 @@ fn awkward_encode() -> Vec<(String, u64)> {
 }
 
 /// Rate conversion in every supported direction, over clean frames, corrupted
-/// frames and (from half rate) tone frames. A conversion error is hashed as a
+/// frames and (from half rate) tone, silence and erasure frames. A conversion error is hashed as a
 /// marker so that a change in *which* frames fail is drift too.
 ///
 /// The parameter-domain converters use floating-point library functions whose
@@ -336,6 +353,8 @@ fn transcode(sources: &[Source]) -> Vec<(String, u64)> {
             if from == Rate::HalfRate3600x2450 {
                 tc.reset();
                 feed(&mut tc, &tone_frames().concat());
+                tc.reset();
+                feed(&mut tc, &silence_and_erasure_frames().concat());
             }
             rows.push((format!("transcode/{from:?}->{to:?}"), fnv1a(out)));
         }

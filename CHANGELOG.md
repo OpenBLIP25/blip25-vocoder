@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decode byte-identically to 1.1.0 (golden corpus unchanged); only damaged
   streams change. The drift snapshot's `bit_errors`, `soft_decode`,
   `soft_decode_noisy` and `garbage` hashes at the two FEC-bearing rates were
-  regenerated for it; every other scenario still matches.
+  regenerated for it; every other portable scenario still matches. The
+  `transcode` scenario runs only on Linux x86_64 and now also feeds every
+  half-rate silence and erasure `b̂₀`; its hashes are regenerated there.
 - **`decode_soft` reports and acts on its own FEC error counts.** It
   previously re-encoded a clean frame, so soft-decoded frames always looked
   error-free to concealment.

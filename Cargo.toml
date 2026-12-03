@@ -22,6 +22,7 @@ include = [
     "tests/golden_corpus.bin",
     "tests/drift_snapshot.rs",
     "tests/no_panic_garbage.rs",
+    "tests/wavetable_overrun.bin",
     "tests/roundtrip.rs",
     "tests/stream_soak.rs",
     "tests/alloc_count.rs",
