@@ -57,6 +57,15 @@ pub const INIT_PREV_L: u8 = 15;
 /// `[128, 255]` are reserved / error conditions.
 pub const PITCH_INDEX_MAX: u8 = 119;
 
+/// `b̂₀` values that mark a silence frame (BABA-A §13.1 Table 14).
+pub const SILENCE_B0: core::ops::RangeInclusive<u8> = 124..=125;
+
+/// Harmonic count of a silence frame, BABA-A §13.1 Eq. 144.
+pub const SILENCE_L: u8 = 14;
+
+/// Fundamental of a silence frame, `2π/32`, BABA-A §13.1 Eq. 143.
+pub const SILENCE_OMEGA_0: f32 = core::f32::consts::PI / 16.0;
+
 /// Cross-frame state for the half-rate decoder.
 ///
 /// Two key differences from [`crate::fullrate::dequantize::DecoderState`]:
@@ -73,8 +82,8 @@ pub struct DecoderState {
     prev_lambda: [f64; L_MAX as usize + 2],
     /// Previous frame's `L̃(−1)`. Init: 15.
     prev_l: u8,
-    /// Previous voice frame's reconstructed gain `γ̃(−1)`. Init: 0.
-    /// Tone/silence/erasure frames do not update this.
+    /// Previous voice or silence frame's reconstructed gain `γ̃(−1)`.
+    /// Init: 0. Tone and erasure frames do not update this.
     prev_gamma: f64,
     /// Decode-only: apply the reference `L = 56` / `step = 0x1079` harmonic-grid
     /// override on frames whose `b̂₁` trips [`l56_gate_from_b1`]. Default
@@ -444,26 +453,36 @@ pub fn compute_m_tilde(
 /// Run the half-rate dequantization pipeline end-to-end:
 /// `(û₀..û₃, state) → MbeParams`.
 ///
-/// Returns `DecodeError::BadPitch` for `b̂₀ ∈ [120, 255]` — the caller
-/// should switch to the tone path (§2.10) for `b̂₀ ∈ [120, 127]` and
-/// treat `[128, 255]` as an erasure condition.
+/// Voice frames (`b̂₀ ≤ 119`) take `(L̃, ω̃₀)` from Annex L and their
+/// voicing from `b̂₁`. Silence frames (`b̂₀ ∈ [124, 125]`) take the fixed
+/// §13.1 Eq. 143–145 values — `ω̃₀ = 2π/32`, `L̃ = 14`, every band
+/// unvoiced, `b̂₁` ignored — and decode their spectral amplitudes through
+/// the same §13.4 procedure, so both advance the decoder state.
+///
+/// Returns `DecodeError::BadPitch` for any other `b̂₀` — erasure
+/// (`[120, 123]`) or the tone range, whose frames use the §16.2 layout
+/// rather than this one (see [`decode_to_params`]).
 pub fn dequantize(u: &[u16; 4], state: &mut DecoderState) -> Result<MbeParams, DecodeError> {
     let b = deprioritize(u);
     let b0 = b[0] as u8;
-    let pitch = decode_pitch(b0).ok_or(DecodeError::BadPitch)?;
-    let b1 = b[1] as u8;
-
-    // The `L = 56` override is applied AFTER the pitch lookup on purpose.
-    // Testing the gate first sends tone/erasure `b̂₀ ≥ 120` frames down the
-    // speech path, which collapses tones to silence. The tone path here matches
-    // the reference to within 0.61 dB and must keep priority over the override.
-    let (l, omega_0) = if state.l56_override && l56_gate_from_b1(b1) {
-        (L56_L, L56_OMEGA_0)
+    let (l, omega_0, voiced) = if SILENCE_B0.contains(&b0) {
+        (SILENCE_L, SILENCE_OMEGA_0, [false; L_MAX as usize])
     } else {
-        (pitch.l, pitch.omega_0)
-    };
+        let pitch = decode_pitch(b0).ok_or(DecodeError::BadPitch)?;
+        let b1 = b[1] as u8;
 
-    let voiced = expand_vuv(b1, omega_0, l);
+        // The `L = 56` override is applied AFTER the pitch lookup on purpose.
+        // Testing the gate first sends tone/erasure `b̂₀ ≥ 120` frames down the
+        // speech path, which collapses tones to silence. The tone path here
+        // matches the reference to within 0.61 dB and must keep priority over
+        // the override.
+        let (l, omega_0) = if state.l56_override && l56_gate_from_b1(b1) {
+            (L56_L, L56_OMEGA_0)
+        } else {
+            (pitch.l, pitch.omega_0)
+        };
+        (l, omega_0, expand_vuv(b1, omega_0, l))
+    };
 
     let b2 = b[2] as u8;
     let gamma = decode_gain(b2, state.prev_gamma);
@@ -484,7 +503,7 @@ pub fn dequantize(u: &[u16; 4], state: &mut DecoderState) -> Result<MbeParams, D
     let params = MbeParams::new(omega_0, l, &voiced[..l as usize], &m_tilde[..l as usize])
         .map_err(DecodeError::InvalidParams)?;
 
-    // Voice frame — γ̃ and Λ̃ both advance.
+    // Voice or silence frame — γ̃ and Λ̃ both advance.
     state.advance(&lambda, l, gamma);
 
     Ok(params)
@@ -951,9 +970,12 @@ pub enum FrameKind {
     /// Tone frame per §2.10 — parse ID/amplitude and synthesize via
     /// the MBE bridge.
     Tone,
-    /// Erasure / silence marker per §13.1 Table 14 (`b̂₀ ∈ [120, 125]`)
-    /// or reserved range (`b̂₀ ∈ [128, 255]`). Decoder should repeat
-    /// the previous frame per §2.8.
+    /// Silence frame per §13.1 Table 14 (`b̂₀ ∈ [124, 125]`) — decode
+    /// with the fixed Eq. 143–145 parameters.
+    Silence,
+    /// Erasure per §13.1 Table 14 (`b̂₀ ∈ [120, 123]`), or a tone-range
+    /// `b̂₀` without the tone signature. Decoder should repeat the
+    /// previous frame per §14.6.
     Erasure,
 }
 
@@ -966,11 +988,14 @@ pub struct ToneFrameFields {
     pub amplitude: u8,
 }
 
-/// Parsed half-rate frame — one of three kinds.
+/// Parsed half-rate frame — one of the four §13.1 Table 14 kinds.
 #[derive(Clone, Debug)]
 pub enum Decoded {
     /// Normal voice frame with reconstructed [`MbeParams`].
     Voice(MbeParams),
+    /// Silence frame: the §13.1 Eq. 143–145 parameters with spectral
+    /// amplitudes decoded as for voice.
+    Silence(MbeParams),
     /// Tone frame with its ID/amplitude fields plus the MBE
     /// parameters produced by Eq. 206–209. The params feed directly
     /// into the §1.12 synthesizer.
@@ -992,7 +1017,10 @@ pub enum Decoded {
 /// `û₀(11..6) == 0x3F` with trailer `û₃(3..0) == 0` — not the voice-
 /// path `b̂₀` value. A legitimate voice frame cannot produce this
 /// signature because voice-path `b̂₀(6..3) = 1111` would require
-/// `b̂₀ ≥ 120`, which is outside Annex L's valid pitch range.
+/// `b̂₀ ≥ 120`, which is outside Annex L's valid pitch range. A silence or
+/// erasure frame whose `b̂₁` has both MSBs set does carry the signature, and
+/// BABA-A §16.2 resolves that case as a tone frame — the signature *is* the
+/// identification.
 pub fn classify_frame(u: &[u16; 4]) -> FrameKind {
     // Signature + trailer check first — tone frames use their own
     // bit layout (Table 20), so voice deprioritization is irrelevant
@@ -1000,13 +1028,13 @@ pub fn classify_frame(u: &[u16; 4]) -> FrameKind {
     if ((u[0] >> 6) & 0x3F) == 0x3F && (u[3] & 0x0F) == 0 {
         return FrameKind::Tone;
     }
-    // Not a tone frame — deprioritize and check `b̂₀` against Annex L's
-    // valid range `[0, 119]`. Any `b̂₀ ≥ 120` with no signature is an
-    // erasure (§13.1 Table 14) or reserved.
-    let b = deprioritize(u);
-    let b0 = b[0] as u8;
+    // Not a tone frame — deprioritize and read `b̂₀` against §13.1
+    // Table 14. A tone-range `b̂₀` without the signature is an erasure.
+    let b0 = deprioritize(u)[0] as u8;
     if b0 <= PITCH_INDEX_MAX {
         FrameKind::Voice
+    } else if SILENCE_B0.contains(&b0) {
+        FrameKind::Silence
     } else {
         FrameKind::Erasure
     }
@@ -1214,22 +1242,22 @@ pub fn params_to_tone(p: &MbeParams) -> Option<(u8, u8)> {
     Some((id, a_d.round().clamp(0.0, 255.0) as u8))
 }
 
-/// Top-level half-rate frame decoder that handles all three frame kinds.
+/// Top-level half-rate frame decoder that handles all four frame kinds.
 ///
 /// - Voice: returns `Decoded::Voice(MbeParams)`, updates the
 ///   `DecoderState` (γ̃, Λ̃, L̃(−1)).
+/// - Silence: returns `Decoded::Silence(MbeParams)` with the §13.1
+///   Eq. 143–145 parameters; its amplitudes decode as for voice, so it
+///   updates the state the same way.
 /// - Tone: returns `Decoded::Tone { fields, params }`. Does
-///   **not** update `prev_lambda`, `prev_l`, or `prev_gamma` — per
-///   §2.8.3 and §2.11, tone/silence/erasure frames do not advance
-///   voice-path state.
+///   **not** update `prev_lambda`, `prev_l`, or `prev_gamma` — tone and
+///   erasure frames do not advance voice-path state.
 /// - Erasure: returns `Decoded::Erasure`. Caller repeats the
 ///   previous voice frame (or emits silence on cold start).
 pub fn decode_to_params(u: &[u16; 4], state: &mut DecoderState) -> Result<Decoded, DecodeError> {
     match classify_frame(u) {
-        FrameKind::Voice => {
-            let params = dequantize(u, state)?;
-            Ok(Decoded::Voice(params))
-        }
+        FrameKind::Voice => Ok(Decoded::Voice(dequantize(u, state)?)),
+        FrameKind::Silence => Ok(Decoded::Silence(dequantize(u, state)?)),
         FrameKind::Tone => {
             let fields = parse_tone_frame(u).ok_or(DecodeError::BadPitch)?;
             let params =

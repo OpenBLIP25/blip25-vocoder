@@ -97,14 +97,46 @@ impl Info {
     }
 }
 
+/// Per-vector FEC error counts for one frame, in code-vector order, `c̃₀`
+/// first. Entries past the codec's vector count, and every entry at the rates
+/// that carry no FEC, are zero. A vector the FEC found beyond repair counts
+/// `u8::MAX`.
+pub(super) type FecErrors = [u8; 8];
+
 /// What a wire frame held, and how hard the FEC had to work to read it.
 pub(super) struct Unpacked {
     pub(super) info: Info,
+    /// Errors corrected in each code vector.
+    pub(super) errors: FecErrors,
+}
+
+impl Unpacked {
+    fn imbe(frame: fullrate::frame::Frame) -> Self {
+        Unpacked {
+            info: Info::Imbe(frame.info),
+            errors: frame.errors,
+        }
+    }
+
+    fn ambe_plus2(frame: halfrate::frame::Frame) -> Self {
+        let mut errors = [0; 8];
+        errors[..frame.errors.len()].copy_from_slice(&frame.errors);
+        Unpacked {
+            info: Info::AmbePlus2(frame.info),
+            errors,
+        }
+    }
+
     /// Errors corrected in the leading code vector; `u8::MAX` if it was beyond
     /// repair. Zero at the rates that carry no FEC.
-    pub(super) epsilon_0: u8,
+    pub(super) fn epsilon_0(&self) -> u8 {
+        self.errors[0]
+    }
+
     /// Errors corrected across the whole frame, saturated to a byte.
-    pub(super) epsilon_t: u8,
+    pub(super) fn epsilon_t(&self) -> u8 {
+        saturate(self.errors.iter().map(|&e| u16::from(e)).sum())
+    }
 }
 
 /// Strip `rate`'s wire layer from one frame.
@@ -113,39 +145,27 @@ pub(super) struct Unpacked {
 pub(super) fn unpack(rate: Rate, frame: &[u8]) -> Unpacked {
     match rate {
         Rate::FullRate7200x4400 => {
-            let decoded = fullrate::frame::decode_frame(&unpack_dibits(frame));
-            Unpacked {
-                info: Info::Imbe(decoded.info),
-                epsilon_0: decoded.errors[0],
-                epsilon_t: saturate(decoded.error_total()),
-            }
+            Unpacked::imbe(fullrate::frame::decode_frame(&unpack_dibits(frame)))
         }
         Rate::HalfRate3600x2450 => {
-            let decoded = halfrate::frame::decode_frame(&unpack_dibits(frame));
-            Unpacked {
-                info: Info::AmbePlus2(decoded.info),
-                epsilon_0: decoded.errors[0],
-                epsilon_t: saturate(decoded.error_total()),
-            }
+            Unpacked::ambe_plus2(halfrate::frame::decode_frame(&unpack_dibits(frame)))
         }
         Rate::FullRate4400x4400 => Unpacked {
             info: Info::Imbe(read_fields(frame, &IMBE_WIDTHS)),
-            epsilon_0: 0,
-            epsilon_t: 0,
+            errors: [0; 8],
         },
         Rate::HalfRate2450x2450 => Unpacked {
             info: Info::AmbePlus2(halfrate::frame::unpack_natural(frame)),
-            epsilon_0: 0,
-            epsilon_t: 0,
+            errors: [0; 8],
         },
     }
 }
 
-/// Soft-decode the FEC of one frame of LLRs to info vectors.
+/// Soft-decode the FEC of one frame of LLRs, with the errors that corrected.
 ///
 /// Rejects the rates that carry no FEC, then a slice that is not
 /// [`Rate::soft_frame_bits`] long.
-pub(super) fn unpack_soft(rate: Rate, llrs: &[i8]) -> Result<Info, VocoderError> {
+pub(super) fn unpack_soft(rate: Rate, llrs: &[i8]) -> Result<Unpacked, VocoderError> {
     let wrong_length = |expected| VocoderError::WrongSoftLength {
         expected,
         got: llrs.len(),
@@ -155,15 +175,15 @@ pub(super) fn unpack_soft(rate: Rate, llrs: &[i8]) -> Result<Info, VocoderError>
             let soft = llrs
                 .try_into()
                 .map_err(|_| wrong_length(fullrate::fec::SOFT_BITS))?;
-            Ok(Info::Imbe(fullrate::frame::decode_frame_soft(soft).info))
+            Ok(Unpacked::imbe(fullrate::frame::decode_frame_soft(soft)))
         }
         Rate::HalfRate3600x2450 => {
             let soft = llrs
                 .try_into()
                 .map_err(|_| wrong_length(halfrate::frame::SOFT_BITS))?;
-            Ok(Info::AmbePlus2(
-                halfrate::frame::decode_frame_soft(soft).info,
-            ))
+            Ok(Unpacked::ambe_plus2(halfrate::frame::decode_frame_soft(
+                soft,
+            )))
         }
         Rate::FullRate4400x4400 | Rate::HalfRate2450x2450 => {
             Err(VocoderError::SoftUnsupported { rate })

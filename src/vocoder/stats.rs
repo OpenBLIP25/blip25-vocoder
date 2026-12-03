@@ -49,6 +49,12 @@ pub struct DecodeStats {
     /// What the engine reported about this frame, including whether it was
     /// concealed rather than decoded.
     pub disposition: FrameDisposition,
+    /// The frame was muted: the §7.8 / §14.7 error-rate estimate `ε_R` was
+    /// above the rate's threshold, or a caller-supplied status asked for a
+    /// mute. A concealed frame that is not muted was repeated (§7.7 / §14.6,
+    /// an invalid `b̂₀`, or the engine's own repeat sequence, including the
+    /// silence it fades to after consecutive repeats).
+    pub muted: bool,
 }
 
 /// What the engine reported about a frame, on either side.

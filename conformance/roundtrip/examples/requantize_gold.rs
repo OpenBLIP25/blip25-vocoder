@@ -52,9 +52,10 @@
 //! prediction sign, a gain scaling applied on one side only), and the null must
 //! not be read more broadly than that.
 //!
-//! The tone and erasure frame kinds are excluded from the half-rate score and
-//! counted separately: a tone frame's bits are not a quantizer's output at all,
-//! and an erasure carries no parameters.
+//! The tone, silence and erasure frame kinds are excluded from the half-rate
+//! score and counted separately: a tone frame's bits are not a quantizer's
+//! output at all, a silence frame's `b̂₀` and voicing are fixed by BABA-A §13.1
+//! rather than quantized, and an erasure carries no parameters.
 //!
 //! The corpus is not redistributable. `--vectors <dir>` or `BLIP25_VECTORS`
 //! names the directory that contains `tv-rc/`; the default is
@@ -138,6 +139,7 @@ struct Score {
     fields: Vec<Field>,
     /// Frames the gold stream signalled as something other than voice.
     tone: usize,
+    silence: usize,
     erasure: usize,
     /// Frames our own decoder refused, which cannot be scored either way.
     undecodable: usize,
@@ -163,6 +165,7 @@ impl Score {
             frames_exact: 0,
             fields: names.iter().map(|n| Field::new(n)).collect(),
             tone: 0,
+            silence: 0,
             erasure: 0,
             undecodable: 0,
             unquantizable: 0,
@@ -200,10 +203,10 @@ impl Score {
             self.frames_exact,
             pct(self.frames_exact),
         );
-        if self.tone + self.erasure + self.undecodable + self.unquantizable > 0 {
+        if self.tone + self.silence + self.erasure + self.undecodable + self.unquantizable > 0 {
             println!(
-                "    excluded: {} tone, {} erasure, {} undecodable, {} unquantizable",
-                self.tone, self.erasure, self.undecodable, self.unquantizable
+                "    excluded: {} tone, {} silence, {} erasure, {} undecodable, {} unquantizable",
+                self.tone, self.silence, self.erasure, self.undecodable, self.unquantizable
             );
         }
         print!("    {:<10} {:>8} {:>7}  ", "field", "differ", "rate");
@@ -386,6 +389,14 @@ fn score_half_file(path: &Path, iso: &mut Score, free: &mut Score) {
                 free.tone += 1;
                 // A tone frame still advances the source decoder's state the
                 // way the wire decoder would, so keep the stream in step.
+                let _ = half_decode_to_params(&frame.info, &mut dec);
+                continue;
+            }
+            FrameKind::Silence => {
+                iso.silence += 1;
+                free.silence += 1;
+                // Silence decodes its amplitudes like voice and so advances
+                // the decoder state (§13.1); keep the stream in step.
                 let _ = half_decode_to_params(&frame.info, &mut dec);
                 continue;
             }

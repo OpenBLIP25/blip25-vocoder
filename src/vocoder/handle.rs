@@ -3,11 +3,12 @@
 use core::fmt;
 
 use super::error::front;
+use super::error_rate::ErrorRateEstimate;
 use super::stream::{DecodeSoftStream, DecodeStream, EncodeStream};
-use super::wire::{self, Codec, Info, Payload, MAX_PAYLOAD_BITS};
+use super::wire::{self, Codec, Info, Payload, Unpacked, MAX_PAYLOAD_BITS};
 use super::{
     AnalysisStats, DecodeStats, FrameDisposition, FrameStats, FrameStatus, Rate, VocoderError,
-    FRAME_SAMPLES, MAX_FRAME_BYTES,
+    FRAME_SAMPLES,
 };
 use crate::engine::{Decoder, Encoder};
 use crate::enhancement::{EnhancementMode, Enhancer};
@@ -41,6 +42,9 @@ pub struct Vocoder {
     rate: Rate,
     encoder: Encoder,
     decoder: Decoder,
+    /// The channel error-rate estimate behind the BABA-A repeat and mute
+    /// rules.
+    error_rate: ErrorRateEstimate,
     last_stats: FrameStats,
     /// The post-decode filter chain. [`EnhancementMode::None`] unless the
     /// caller opts in, which leaves decoded PCM exactly as the engine made it.
@@ -60,6 +64,7 @@ impl Vocoder {
             rate,
             encoder: Encoder::new(mode),
             decoder: Decoder::new(mode),
+            error_rate: ErrorRateEstimate::default(),
             last_stats: FrameStats::default(),
             enhancement: EnhancementMode::None,
             enhancer: Enhancer::default(),
@@ -146,11 +151,12 @@ impl Vocoder {
     }
 
     /// Return the channel to the state [`Self::new`] left it in: encoder,
-    /// decoder, enhancement filters and last-frame stats. The configured
-    /// enhancement mode is kept.
+    /// decoder, channel error-rate estimate, enhancement filters and last-frame
+    /// stats. The configured enhancement mode is kept.
     pub fn reset(&mut self) {
         self.encoder.reset();
         self.decoder.reset();
+        self.error_rate = ErrorRateEstimate::default();
         self.last_stats = FrameStats::default();
         self.enhancer.reset();
         self.readback = ParamReadback::new(self.rate.codec());
@@ -161,7 +167,7 @@ impl Vocoder {
     /// Encode one frame of PCM into the front of `out`, without allocating.
     ///
     /// Returns the [`Self::frame_bytes`] written. `out` may be longer than
-    /// that; a buffer of [`MAX_FRAME_BYTES`] fits every rate.
+    /// that; a buffer of [`MAX_FRAME_BYTES`](super::MAX_FRAME_BYTES) fits every rate.
     ///
     /// **Encoding carries one frame of delay**, as the reference does. The
     /// frame a call returns describes the *previous* 20 ms of audio, so the
@@ -370,10 +376,13 @@ impl Vocoder {
     /// the time this returns, and [`FrameStats::decode`] describes the frame.
     ///
     /// At the FEC-bearing rates the error counts this crate's FEC measured
-    /// drive the codec's concealment, and a half-rate frame whose leading code
-    /// vector is beyond repair is concealed rather than synthesised. At the info-only
-    /// rates there is no FEC to measure anything, so every frame is treated as
-    /// clean — right for storage, wrong for a live link, where
+    /// drive the codec's concealment through the TIA-102.BABA-A rules: they
+    /// feed the channel error-rate estimate `ε_R` (Eq. 96 / Eq. 197), a frame
+    /// meeting §7.7 Eq. 97–98 (full rate) or §14.6 Eq. 198–199 (half rate) is
+    /// repeated rather than synthesised, and output is muted while `ε_R`
+    /// exceeds 0.0875 (§7.8) or 0.096 (§14.7). At the info-only rates there is
+    /// no FEC to measure anything, so every frame is treated as clean — right
+    /// for storage, wrong for a live link, where
     /// [`Self::decode_with_status_into`] should carry what the upstream FEC
     /// found.
     ///
@@ -431,8 +440,10 @@ impl Vocoder {
     ///   previous frame and fade.
     ///
     /// At the FEC-bearing rates the supplied status **replaces** what this
-    /// crate's own wire layer measured, on the assumption that a caller
-    /// passing one knows something the local FEC decode does not.
+    /// crate's own wire layer concluded for this frame, on the assumption that
+    /// a caller passing one knows something the local FEC decode does not.
+    /// The local counts still feed `ε_R`, so the estimate keeps tracking the
+    /// channel this crate's FEC measured.
     ///
     /// [`DecodeStats::epsilon_0`] and [`DecodeStats::epsilon_t`] go on
     /// reporting what *this* crate's FEC layer did, so they stay zero at the
@@ -586,17 +597,13 @@ impl Vocoder {
     /// concern outside this crate.
     ///
     /// The frame goes through this crate's soft Golay/Hamming FEC (Chase-II,
-    /// about 2 dB of coding gain over hard slicing). The info vectors that
-    /// recovers are then re-encoded to an error-free wire frame and decoded
-    /// through [`Self::decode_into`].
-    ///
-    /// The consequence of that second step is that the codec always sees a
-    /// **clean** frame. Whatever the soft FEC had to correct, the error counts
-    /// do not reach the codec's concealment, and [`DecodeStats::epsilon_0`]
-    /// and [`DecodeStats::epsilon_t`] read zero. Where the soft decoder
-    /// recovers the bits that were sent, the audio is identical to a hard
-    /// decode of an undamaged frame; where it does not, the wrong bits are
-    /// synthesised as they stand.
+    /// about 2 dB of coding gain over hard slicing), then synthesises through
+    /// the same path as [`Self::decode_into`]: the error counts the soft FEC
+    /// corrected feed the same error-rate estimate, frame-repeat and mute
+    /// rules, and [`DecodeStats::epsilon_0`] and [`DecodeStats::epsilon_t`]
+    /// report them. Where the soft and hard decoders recover the same frame
+    /// the result is identical to [`Self::decode_into`]; the soft path differs
+    /// only by rescuing frames a hard decode would corrupt.
     ///
     /// # Errors
     ///
@@ -608,11 +615,9 @@ impl Vocoder {
         llrs: &[i8],
         pcm: &mut [i16; FRAME_SAMPLES],
     ) -> Result<(), VocoderError> {
-        let info = wire::unpack_soft(self.rate, llrs)?;
-        let mut clean = [0; MAX_FRAME_BYTES];
-        let clean = &mut clean[..self.frame_bytes()];
-        wire::pack(&info, true, clean);
-        self.decode_into(clean, pcm)
+        let unpacked = wire::unpack_soft(self.rate, llrs)?;
+        self.decode_unpacked(&unpacked, None, pcm);
+        Ok(())
     }
 
     /// Decode one frame of LLRs into a freshly allocated frame of PCM.
@@ -640,9 +645,7 @@ impl Vocoder {
     /// Strip the wire layer from one frame and synthesise it.
     ///
     /// `upstream` is channel quality the caller measured with its own FEC
-    /// layer. When present it wins over anything this crate's wire layer
-    /// concluded, because a caller that ran the FEC itself is the only party
-    /// that knows.
+    /// layer; see [`Self::decode_unpacked`].
     fn decode_wire(
         &mut self,
         frame: &[u8],
@@ -655,31 +658,33 @@ impl Vocoder {
                 got: frame.len(),
             });
         }
-        let wire::Unpacked {
-            info,
-            epsilon_0,
-            epsilon_t,
-        } = wire::unpack(self.rate, frame);
-        // An uncorrectable leading code vector means the info bits cannot be
-        // trusted at all, so the frame is reported lost — hold the previous
-        // one and fade — instead of being synthesised from bits the FEC could
-        // not vouch for. That is the BABA-A §4.1 repeat trigger. Only the
-        // half-rate wire can raise it: its `c̃₀` is extended Golay [24, 12],
-        // which detects four errors and says so, while every IMBE vector is
-        // Golay [23, 12] or Hamming [15, 11], perfect codes that always return
-        // an answer.
-        //
-        // Otherwise the frame's total error count is the severity.
-        // `FrameStatus::new` clamps it into the engine's live 0..=15 band; a
-        // saturated count passed through raw would land in the range the
-        // engine ignores and switch concealment off on the worst frames.
-        let status = match upstream {
-            Some(supplied) => supplied,
-            None if epsilon_0 == u8::MAX => FrameStatus::LOST,
-            None => FrameStatus::new(u32::from(epsilon_t), false),
-        };
-        self.synthesise(&info, status, epsilon_0, epsilon_t, pcm);
+        let unpacked = wire::unpack(self.rate, frame);
+        self.decode_unpacked(&unpacked, upstream, pcm);
         Ok(())
+    }
+
+    /// Synthesise info vectors this crate's wire layer recovered, judged by
+    /// the per-vector FEC error counts that recovered them — all zero at the
+    /// info-only rates, which carry no FEC and so are clean by construction.
+    ///
+    /// The counts always feed `ε_R`, so the estimate keeps tracking the
+    /// channel this wire layer measured. `upstream`, when present, wins the
+    /// decision for this frame: a caller that ran its own FEC is the party
+    /// that knows how the frame arrived.
+    fn decode_unpacked(
+        &mut self,
+        unpacked: &Unpacked,
+        upstream: Option<FrameStatus>,
+        pcm: &mut [i16; FRAME_SAMPLES],
+    ) {
+        let assessed = self.error_rate.assess(self.rate.codec(), &unpacked.errors);
+        self.synthesise(
+            &unpacked.info,
+            upstream.unwrap_or(assessed),
+            unpacked.epsilon_0(),
+            unpacked.epsilon_t(),
+            pcm,
+        );
     }
 
     /// Drive the engine's synthesis from info vectors, run the enhancement
@@ -711,6 +716,7 @@ impl Vocoder {
             epsilon_0,
             epsilon_t,
             disposition: FrameDisposition::of(frame),
+            muted: status.mute,
         });
     }
 
