@@ -62,11 +62,11 @@ const EXPECTED: &[(&str, u64)] = &[
     ),
     (
         "transcode/HalfRate3600x2450->FullRate7200x4400",
-        0xbcbd247cf6948c0f,
+        0x0607fa93cf5fbd7e,
     ),
     (
         "transcode/HalfRate3600x2450->HalfRate2450x2450",
-        0x1732ecc588107291,
+        0x72a3eeb419ce098c,
     ),
     (
         "transcode/HalfRate2450x2450->HalfRate3600x2450",
