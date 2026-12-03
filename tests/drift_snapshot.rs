@@ -29,19 +29,19 @@ use common::{fnv1a, load, pack_dibits, Lcg, Source, RATES};
 /// Scenario name and the hash of its output, as produced by the code at the
 /// time the snapshot was taken.
 const EXPECTED: &[(&str, u64)] = &[
-    ("bit_errors/FullRate7200x4400", 0xd8d09fcc48b0305d),
+    ("bit_errors/FullRate7200x4400", 0xfd2923e18dab8776),
     ("bit_errors/FullRate4400x4400", 0x88ab7834218bf271),
-    ("bit_errors/HalfRate3600x2450", 0x14a20e5d2a1d5b20),
+    ("bit_errors/HalfRate3600x2450", 0xa82a777a7969e386),
     ("bit_errors/HalfRate2450x2450", 0x77269a8f77972bf6),
     ("status_ramp/FullRate7200x4400", 0x0ba4d4da1b1576d8),
     ("status_ramp/HalfRate3600x2450", 0x11ee7efe769623ad),
-    ("soft_decode/FullRate7200x4400", 0xdcc845926c78752a),
-    ("soft_decode/HalfRate3600x2450", 0x483741db463c395d),
-    ("soft_decode_noisy/FullRate7200x4400", 0x9978678aa293bfdf),
-    ("soft_decode_noisy/HalfRate3600x2450", 0x4d8854d4f2a8127a),
-    ("garbage/FullRate7200x4400", 0x96a29acc1af016ba),
+    ("soft_decode/FullRate7200x4400", 0x5a3fb86af5fc0cf7),
+    ("soft_decode/HalfRate3600x2450", 0x60a45572be22f0c0),
+    ("soft_decode_noisy/FullRate7200x4400", 0x519b581ace426b8a),
+    ("soft_decode_noisy/HalfRate3600x2450", 0x653076b7a6d54e65),
+    ("garbage/FullRate7200x4400", 0x47210498f66eea8e),
     ("garbage/FullRate4400x4400", 0x2840da1532424a80),
-    ("garbage/HalfRate3600x2450", 0xb64e39a0ca3becbd),
+    ("garbage/HalfRate3600x2450", 0xfcd889700974ee58),
     ("garbage/HalfRate2450x2450", 0xf7eb8eba21f5553f),
     ("tones/HalfRate3600x2450", 0xd8b9011b413732ef),
     ("awkward_encode/FullRate7200x4400", 0xbf6b68296e499eee),
@@ -62,11 +62,11 @@ const EXPECTED: &[(&str, u64)] = &[
     ),
     (
         "transcode/HalfRate3600x2450->FullRate7200x4400",
-        0xbcbd247cf6948c0f,
+        0x0607fa93cf5fbd7e,
     ),
     (
         "transcode/HalfRate3600x2450->HalfRate2450x2450",
-        0x1732ecc588107291,
+        0x72a3eeb419ce098c,
     ),
     (
         "transcode/HalfRate2450x2450->HalfRate3600x2450",
@@ -236,6 +236,23 @@ fn tone_frames() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Half-rate FEC frames for the two non-voice, non-tone kinds of §13.1
+/// Table 14 — every silence and erasure `b̂₀` — each between voice frames, so a
+/// converter's handling of the state around them is pinned too.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn silence_and_erasure_frames() -> Vec<Vec<u8>> {
+    use halfrate::priority::{prioritize, PARAM_COUNT};
+    let frame = |b0: u16, b2: u16| {
+        let mut b = [0u16; PARAM_COUNT];
+        b[0] = b0;
+        b[2] = b2;
+        pack_dibits(&halfrate::frame::encode_frame(&prioritize(&b)))
+    };
+    (120u16..=125)
+        .flat_map(|b0| [frame(30 + b0 % 7 * 10, 14), frame(b0, 12 + b0 % 5)])
+        .collect()
+}
+
 /// Tone synthesis: every tone id held for a few frames, then the switch to the
 /// next.
 fn tones() -> Vec<(String, u64)> {
@@ -301,7 +318,7 @@ fn awkward_encode() -> Vec<(String, u64)> {
 }
 
 /// Rate conversion in every supported direction, over clean frames, corrupted
-/// frames and (from half rate) tone frames. A conversion error is hashed as a
+/// frames and (from half rate) tone, silence and erasure frames. A conversion error is hashed as a
 /// marker so that a change in *which* frames fail is drift too.
 ///
 /// The parameter-domain converters use floating-point library functions whose
@@ -336,6 +353,8 @@ fn transcode(sources: &[Source]) -> Vec<(String, u64)> {
             if from == Rate::HalfRate3600x2450 {
                 tc.reset();
                 feed(&mut tc, &tone_frames().concat());
+                tc.reset();
+                feed(&mut tc, &silence_and_erasure_frames().concat());
             }
             rows.push((format!("transcode/{from:?}->{to:?}"), fnv1a(out)));
         }

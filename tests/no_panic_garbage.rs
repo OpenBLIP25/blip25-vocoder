@@ -642,3 +642,28 @@ fn encode_hostile_pcm_whole_buffer() {
         let _ = tx.encode(&[i16::MIN; 40]);
     }
 }
+
+// ===========================================================================
+// Regression: a pitch cycle laid past the synthesis subframe
+// ===========================================================================
+
+/// 155 full-rate info frames, found by random search and shrunk, that drove
+/// the decoder before `107151c` to lay a pitch cycle at sample 15360 of its
+/// 168-sample synthesis subframe and panic on the slice index. The frames are
+/// decoded at both full rates: wrapping them in FEC changes nothing the engine
+/// sees, since every vector is FEC-clean.
+#[test]
+fn stream_that_overran_the_synthesis_subframe_decodes() {
+    const OVERRUN: &[u8] = include_bytes!("wavetable_overrun.bin");
+    let mut info = Vocoder::new(Rate::FullRate4400x4400);
+    let mut fec = Vocoder::new(Rate::FullRate7200x4400);
+    let mut wrap = Transcoder::new(Rate::FullRate4400x4400, Rate::FullRate7200x4400)
+        .expect("same-codec rewrap");
+    for frame in OVERRUN.chunks_exact(Rate::FullRate4400x4400.frame_bytes()) {
+        let a = info.decode_bits(frame).expect("frame length");
+        let b = fec
+            .decode_bits(&wrap.transcode(frame).expect("rewrap"))
+            .expect("frame length");
+        assert_eq!(a, b, "FEC-clean frames must decode as their info frames");
+    }
+}

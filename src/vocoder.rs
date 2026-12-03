@@ -56,6 +56,7 @@
 //! for exactly this reason.
 
 mod error;
+mod error_rate;
 mod handle;
 mod live;
 mod rate;

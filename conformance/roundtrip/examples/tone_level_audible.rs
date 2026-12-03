@@ -450,7 +450,7 @@ fn score_hop(root: &Path, hop: &Hop, stem: &str) -> Option<Row> {
             }
             FrameKind::Voice if adjacent_to_tone(i) => voice_near.push(d),
             FrameKind::Voice => voice_far.push(d),
-            FrameKind::Erasure => {}
+            FrameKind::Silence | FrameKind::Erasure => {}
         }
     }
 
@@ -600,7 +600,7 @@ fn ceiling(root: &Path) {
                     gap_voice.push(lv_ours[i] - lv_direct[i]);
                     f_ceil_voice.push(c, d);
                 }
-                FrameKind::Erasure => {}
+                FrameKind::Silence | FrameKind::Erasure => {}
             }
         }
 

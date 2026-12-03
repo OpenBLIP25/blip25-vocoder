@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`DecodeStats::muted`** reports whether a frame was muted by the §7.8 /
+  §14.7 error-rate rule (or a caller-supplied mute status). A concealed frame
+  that is not muted was repeated, so callers can count the two separately.
+  `DecodeStats` is `#[non_exhaustive]`, so the field is not breaking.
+
+### Changed
+
+- **Frame repeat and mute follow TIA-102.BABA-A.** Decoding now tracks the
+  error-rate estimate `ε_R` (Eq. 96 / Eq. 197) and repeats frames that meet
+  the §7.7 Eq. 97–98 (full rate) or §14.6 Eq. 198–199 (half rate) conditions.
+  It mutes while `ε_R` exceeds 0.0875 (§7.8) or 0.096 (§14.7). Clean frames
+  decode byte-identically to 1.1.0 (golden corpus unchanged); only damaged
+  streams change. The drift snapshot's `bit_errors`, `soft_decode`,
+  `soft_decode_noisy` and `garbage` hashes at the two FEC-bearing rates were
+  regenerated for it; every other portable scenario still matches. The
+  `transcode` scenario runs only on Linux x86_64 and now also feeds every
+  half-rate silence and erasure `b̂₀`; its hashes are regenerated there.
+- **`decode_soft` reports and acts on its own FEC error counts.** It
+  previously re-encoded a clean frame, so soft-decoded frames always looked
+  error-free to concealment.
+- **Half-rate silence frames decode** (§13.1 Eq. 143–145): `ω̃₀ = 2π/32`,
+  `L̃ = 14`, all bands unvoiced, amplitudes decoded as for voice.
+- **Rate conversion follows §17 Table 21**: half-rate silence becomes a
+  full-rate voice frame, and a half-rate erasure becomes a full-rate invalid
+  frame with `b̃₀ = 240`.
+
+### Breaking
+
+- `halfrate::dequantize::FrameKind::Silence` and `Decoded::Silence` are new
+  variants; exhaustive matches on either enum need an arm for them.
+  `dequantize` now returns parameters for silence frames instead of
+  `DecodeError::BadPitch`.
+
 ## [1.1.0] - 2026-11-30
 
 Codec output is unchanged from 1.0.0: the reference captures, the golden corpus
