@@ -1,0 +1,94 @@
+name: Python
+
+# Builds and tests the Python bindings in `python/` against the crate in this
+# checkout, on every change. A crate change that breaks the bindings fails
+# here, in the pull request that makes it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+      - name: install
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest numpy
+      # `pip install` builds through the declared maturin backend and installs
+      # the result, so the packaging is under test alongside the bindings.
+      # `maturin develop` is not used here: it requires an active virtualenv,
+      # which a setup-python runner does not have.
+      - name: build and install the extension
+        run: pip install ./python
+      # The package source lives under `python/python/`, which is not on the
+      # import path from the repository root, so an import here resolves to
+      # what `pip install` just put in site-packages.
+      - name: pytest
+        run: python -m pytest python/tests -q
+
+  lint:
+    name: fmt + clippy + version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+      - name: the bindings carry the crate's version
+        run: python3 .github/scripts/check_python_version.py
+      - run: cargo fmt --manifest-path python/Cargo.toml --check
+      # Deprecations are errors: a crate API the bindings still call after it
+      # was renamed is caught here and not by a user.
+      - run: cargo clippy --manifest-path python/Cargo.toml --locked --all-targets -- -D warnings
+
+  sdist:
+    name: sdist builds and installs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pip install maturin
+      # maturin copies the crate's sources into the tarball, following the
+      # crate's own `include` list. An sdist that cannot build from that copy
+      # is a broken release, and nothing else in CI would notice.
+      - run: maturin sdist --out dist
+        working-directory: python
+      # Compiles the extension from the tarball's own sources; a wheel would
+      # defeat the point of the check.
+      - run: "pip install --no-binary blip25-vocoder python/dist/*.tar.gz"
+      - run: python -c "import blip25_vocoder; print(blip25_vocoder.__version__)"
+        working-directory: ${{ runner.temp }}

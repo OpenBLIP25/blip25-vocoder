@@ -1,0 +1,31 @@
+[package]
+name = "blip25-vocoder-py"
+version = "1.1.0"
+edition = "2021"
+authors = ["Chance Lindsey"]
+license = "MIT"
+description = "Python bindings for blip25-vocoder (P25 voice codec)"
+repository = "https://github.com/openBLIP25/blip25-vocoder"
+publish = false
+
+# Deliberately NOT a member of the root workspace, like `wasm/` and `fuzz/`: it
+# links a Python extension module and pulls in pyo3 and numpy, none of which
+# should burden `cargo build --workspace`, the MSRV job or `cargo deny`.
+[workspace]
+
+[lib]
+name = "_blip25_vocoder"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Built from this checkout, so the bindings can never lag the crate. The exact
+# version pin is what an sdist build resolves against: maturin vendors the
+# crate's sources into the tarball. `.github/scripts/check_python_version.py`
+# keeps `version` above and this pin equal to the root crate's version.
+blip25-vocoder = { path = "..", version = "=1.1.0" }
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
+numpy = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

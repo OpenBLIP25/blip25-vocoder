@@ -27,6 +27,9 @@ blip25-vocoder = "1.1"
 
 Rust 1.85 or later. With default features the crate has no dependencies.
 
+From Python, `pip install blip25-vocoder` installs bindings built from this
+same source at the same version; see [`python/README.md`](./python/README.md).
+
 ## Quick start
 
 ```rust

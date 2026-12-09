@@ -49,6 +49,7 @@ conformance/
   roundtrip/          measurement tools and fixture builders
   no-std-guard/       builds the engine as a no_std crate
 fuzz/, wasm/          separate workspaces: fuzz targets, browser decoder
+python/               separate workspace: the Python bindings published to PyPI
 ```
 
 The wire modules are named by rate because they model the codec's channel

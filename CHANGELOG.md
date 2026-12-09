@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Python bindings now live in this repository under `python/`, moved from
+  `blip25-vocoder-py`. They build from the crate source in the same checkout,
+  take the crate's version, and are published to PyPI by the same tag that
+  publishes the crate. The Python API is unchanged.
+
 ## [1.1.0] - 2026-11-30
 
 Codec output is unchanged from 1.0.0: the reference captures, the golden corpus
