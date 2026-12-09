@@ -6,8 +6,12 @@ formats with their error correction, and converts between the two rates without
 going through audio. On the captured test material its output matches the
 reference software vocoder bit for bit.
 
-It is also available from Python as the `blip25-vocoder` package on PyPI,
-built from this same source. See [Python](#python) below.
+The same codec runs outside Rust, from this one source:
+
+- **In a web browser.** The decoder compiles to WebAssembly: about 118 KB
+  (59 KB gzipped), no dependencies, and sample-exact with the reference
+  vocoder in both codecs. See [In the browser](#in-the-browser).
+- **From Python.** `pip install blip25-vocoder`. See [Python](#python).
 
 > **Patent notice.** This source code is provided for research and
 > interoperability study only. The half-rate (AMBE+2) implementation
@@ -56,8 +60,46 @@ out = rx.decode_bits(frame)             # -> np.int16, 160 long
 ```
 
 [`python/README.md`](./python/README.md) documents the Python API: streaming,
-lost frames, soft-decision decode and rate conversion. The rest of this page
-describes the Rust crate.
+lost frames, soft-decision decode and rate conversion.
+
+## In the browser
+
+[`wasm/`](./wasm) is the decoder built for WebAssembly: hand it P25 voice
+frames in JavaScript and get PCM back, with no server in the audio path.
+
+```js
+import init, { WasmDecoder } from "./pkg/blip25_wasm_decoder.js";
+await init();
+
+const dec = new WasmDecoder(0);           // 0 = full rate with FEC, 18-byte frames
+const pcm = dec.decodeFrameF32(frame);    // Float32Array, 160 samples at 8 kHz
+```
+
+- **The same output as native.** It is this crate compiled for
+  `wasm32-unknown-unknown`, not a port. The built module is checked against
+  the reference vocoder's own decoded audio and is sample-exact for both full
+  rate and half rate.
+- **Small.** About 118 KB, 59 KB gzipped. The crate has no dependencies and
+  the encoder is never linked in.
+- **All four wire formats**, with and without FEC.
+- **Built for live streams.** Lost frames are concealed the way a radio
+  conceals them, each frame reports whether it was used, concealed or a tone,
+  and a whole buffer of frames decodes in one call for gapless playback.
+
+It decodes only; encoding in the browser is not built. It is not on npm: build
+it with `wasm-pack`, which takes a few seconds.
+
+```sh
+cd wasm
+wasm-pack build --release --target web --out-dir www/pkg
+python3 -m http.server -d www 8080        # then open http://localhost:8080
+```
+
+That serves a demo page that decodes eight seconds of speech and plays it
+through Web Audio. [`wasm/README.md`](./wasm/README.md) has the full API and
+the conformance check.
+
+The rest of this page describes the Rust crate.
 
 ## Quick start
 
@@ -232,6 +274,7 @@ allocate exactly that; the `_into` methods allocate nothing.
 - [`DESIGN.md`](./DESIGN.md): structure and the reasons for it.
 - [`INTEGRATION.md`](./INTEGRATION.md): using the crate from a receiver or
   transmitter.
+- [`wasm/README.md`](./wasm/README.md): the browser decoder.
 - [`python/README.md`](./python/README.md): the Python bindings.
 - [`docs/wire_formats_and_storage.md`](./docs/wire_formats_and_storage.md):
   the four byte layouts and which to store.
