@@ -537,19 +537,19 @@ fn classify_silence_for_b0_124_and_125() {
     for b0 in 124..=125u16 {
         let mut b = [0u16; 9];
         b[0] = b0;
-        // BABA-A §13.1 Table 14: 124–125 is the silence range.
-        assert_eq!(
-            classify_frame(&prioritize(&b)),
-            FrameKind::Silence,
-            "b̂₀ = {b0}"
-        );
+        // BABA-A §13.1 Table 14: 124–125 is the silence range. It shares the
+        // voice frame's layout and kind; `is_silence_frame` tells them apart.
+        let u = prioritize(&b);
+        assert_eq!(classify_frame(&u), FrameKind::Voice, "b̂₀ = {b0}");
+        assert!(is_silence_frame(&u), "b̂₀ = {b0}");
     }
 }
 
 /// BABA-A §13.1 Eq. 143–145: a silence frame decodes to `ω̃₀ = 2π/32`,
 /// `L̃ = 14`, every band unvoiced, and its spectral amplitudes decode
-/// through the voice-frame procedure of §13.4 — so the decoder state
-/// advances exactly as for a voice frame.
+/// through the voice-frame procedure of §13.4, reading the decoder state
+/// without advancing it: `γ̃(−1)` and `Λ̃_l(−1)` belong to the last voice
+/// frame (§13.4.1, and after Eq. 185).
 #[test]
 fn decode_ambe_plus2_dispatches_silence() {
     use crate::halfrate::priority::prioritize;
@@ -563,10 +563,17 @@ fn decode_ambe_plus2_dispatches_silence() {
         .expect("Annex M has voiced rows below 24");
     b[2] = 20;
     let u = prioritize(&b);
+    assert!(is_silence_frame(&u));
+    // Give the state a voice frame to hold, so "unchanged" means something.
     let mut state = DecoderState::new();
+    let mut voice = [0u16; 9];
+    voice[0] = 40;
+    voice[2] = 12;
+    dequantize(&prioritize(&voice), &mut state).expect("voice");
+    let (held_l, held_gamma) = (state.previous_l(), state.previous_gamma());
     let p = match decode_to_params(&u, &mut state).unwrap() {
-        Decoded::Silence(p) => p,
-        other => panic!("expected Silence, got {other:?}"),
+        Decoded::Voice(p) => p,
+        other => panic!("expected the silence parameters, got {other:?}"),
     };
     let omega = 2.0 * core::f32::consts::PI / 32.0;
     assert!((p.omega_0() - omega).abs() < 1e-6, "ω̃₀ = {}", p.omega_0());
@@ -576,8 +583,12 @@ fn decode_ambe_plus2_dispatches_silence() {
         let a = p.amplitude(l_h);
         assert!(a.is_finite() && a > 0.0, "l={l_h}: M̃ = {a}");
     }
-    assert_eq!(state.previous_l(), 14);
-    assert_eq!(state.previous_gamma(), decode_gain(20, 0.0));
+    assert_eq!(state.previous_l(), held_l, "silence must not advance L̃(−1)");
+    assert_eq!(
+        state.previous_gamma(),
+        held_gamma,
+        "silence must not advance γ̃(−1)"
+    );
 }
 
 #[test]

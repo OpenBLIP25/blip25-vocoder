@@ -441,7 +441,7 @@ impl HalfToFullConverter {
     pub fn convert(&mut self, dibits: &[u8; DIBITS_PER_FRAME]) -> Result<[u8; 72], ConvertError> {
         let frame = decode_half(dibits);
         let (mut params, is_tone) = match decode_to_params(&frame.info, &mut self.decoder) {
-            Ok(Decoded::Voice(params) | Decoded::Silence(params)) => (params, false),
+            Ok(Decoded::Voice(params)) => (params, false),
             Ok(Decoded::Tone { fields, params }) => (
                 self.tone_envelopes
                     .substitute_magnitudes(fields.id, &params)

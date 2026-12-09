@@ -53,11 +53,6 @@ fn main() {
                 params.harmonic_count()
             );
         }
-        Ok(Decoded::Silence(p)) => println!(
-            "kind: SILENCE L = {}   omega_0 = {:.5}",
-            p.harmonic_count(),
-            p.omega_0()
-        ),
         Ok(Decoded::Erasure) => println!("kind: ERASURE"),
         Err(e) => println!("decode error: {e:?}"),
     }

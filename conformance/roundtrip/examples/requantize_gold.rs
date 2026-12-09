@@ -75,7 +75,7 @@ use blip25_vocoder::fullrate::frame::decode_frame as decode_full;
 use blip25_vocoder::fullrate::priority::deprioritize as deprioritize_full;
 use blip25_vocoder::halfrate::dequantize::{
     classify_frame, decode_to_params as half_decode_to_params, expand_vuv as half_expand_vuv,
-    quantize as half_quantize, Decoded, DecoderState as HalfState, FrameKind,
+    is_silence_frame, quantize as half_quantize, Decoded, DecoderState as HalfState, FrameKind,
 };
 use blip25_vocoder::halfrate::frame::{
     decode_frame as decode_half, AMBE_BLOCK_LENGTHS, AMBE_HOC_B5, AMBE_HOC_B6, AMBE_HOC_B7,
@@ -383,20 +383,20 @@ fn score_half_file(path: &Path, iso: &mut Score, free: &mut Score) {
         let dibits = unpack_dibits::<DIBITS_PER_FRAME>(&bytes[i * N..(i + 1) * N]);
         let frame = decode_half(&dibits);
         match classify_frame(&frame.info) {
+            FrameKind::Voice if is_silence_frame(&frame.info) => {
+                iso.silence += 1;
+                free.silence += 1;
+                // Silence reads the decoder state without advancing it
+                // (§13.4.1); decoding it here changes nothing.
+                let _ = half_decode_to_params(&frame.info, &mut dec);
+                continue;
+            }
             FrameKind::Voice => {}
             FrameKind::Tone => {
                 iso.tone += 1;
                 free.tone += 1;
                 // A tone frame still advances the source decoder's state the
                 // way the wire decoder would, so keep the stream in step.
-                let _ = half_decode_to_params(&frame.info, &mut dec);
-                continue;
-            }
-            FrameKind::Silence => {
-                iso.silence += 1;
-                free.silence += 1;
-                // Silence decodes its amplitudes like voice and so advances
-                // the decoder state (§13.1); keep the stream in step.
                 let _ = half_decode_to_params(&frame.info, &mut dec);
                 continue;
             }

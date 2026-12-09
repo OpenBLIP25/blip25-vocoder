@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   §14.7 error-rate rule (or a caller-supplied mute status). A concealed frame
   that is not muted was repeated, so callers can count the two separately.
   `DecodeStats` is `#[non_exhaustive]`, so the field is not breaking.
+- **`halfrate::dequantize::is_silence_frame`** tells a half-rate silence
+  frame from a voice frame. The two share a bit layout and a decode path, and
+  both are reported as `FrameKind::Voice` / `Decoded::Voice`.
 
 ### Changed
 
@@ -30,17 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previously re-encoded a clean frame, so soft-decoded frames always looked
   error-free to concealment.
 - **Half-rate silence frames decode** (§13.1 Eq. 143–145): `ω̃₀ = 2π/32`,
-  `L̃ = 14`, all bands unvoiced, amplitudes decoded as for voice.
+  `L̃ = 14`, all bands unvoiced, amplitudes decoded as for voice. A silence
+  frame reads the decoder's predictor state and does not advance it, since
+  `γ̃(−1)` and `Λ̃_l(−1)` are those of the last voice frame (§13.4.1).
+  `halfrate::dequantize::dequantize` now returns parameters for these frames
+  where it returned `DecodeError::BadPitch`.
 - **Rate conversion follows §17 Table 21**: half-rate silence becomes a
   full-rate voice frame, and a half-rate erasure becomes a full-rate invalid
   frame with `b̃₀ = 240`.
-
-### Breaking
-
-- `halfrate::dequantize::FrameKind::Silence` and `Decoded::Silence` are new
-  variants; exhaustive matches on either enum need an arm for them.
-  `dequantize` now returns parameters for silence frames instead of
-  `DecodeError::BadPitch`.
 
 ## [1.1.0] - 2026-11-30
 

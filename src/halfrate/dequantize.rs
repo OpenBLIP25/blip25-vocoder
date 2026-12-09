@@ -82,8 +82,8 @@ pub struct DecoderState {
     prev_lambda: [f64; L_MAX as usize + 2],
     /// Previous frame's `L̃(−1)`. Init: 15.
     prev_l: u8,
-    /// Previous voice or silence frame's reconstructed gain `γ̃(−1)`.
-    /// Init: 0. Tone and erasure frames do not update this.
+    /// Previous voice frame's reconstructed gain `γ̃(−1)`. Init: 0.
+    /// Tone/silence/erasure frames do not update this.
     prev_gamma: f64,
     /// Decode-only: apply the reference `L = 56` / `step = 0x1079` harmonic-grid
     /// override on frames whose `b̂₁` trips [`l56_gate_from_b1`]. Default
@@ -457,7 +457,10 @@ pub fn compute_m_tilde(
 /// voicing from `b̂₁`. Silence frames (`b̂₀ ∈ [124, 125]`) take the fixed
 /// §13.1 Eq. 143–145 values — `ω̃₀ = 2π/32`, `L̃ = 14`, every band
 /// unvoiced, `b̂₁` ignored — and decode their spectral amplitudes through
-/// the same §13.4 procedure, so both advance the decoder state.
+/// the same §13.4 procedure. A voice frame advances the decoder state; a
+/// silence frame reads it and leaves it alone, because BABA-A defines
+/// `γ̃(−1)` (§13.4.1) and `Λ̃_l(−1)` (after Eq. 185) as those of the last
+/// voice frame. Use [`is_silence_frame`] to tell the two apart.
 ///
 /// Returns `DecodeError::BadPitch` for any other `b̂₀` — erasure
 /// (`[120, 123]`) or the tone range, whose frames use the §16.2 layout
@@ -465,7 +468,8 @@ pub fn compute_m_tilde(
 pub fn dequantize(u: &[u16; 4], state: &mut DecoderState) -> Result<MbeParams, DecodeError> {
     let b = deprioritize(u);
     let b0 = b[0] as u8;
-    let (l, omega_0, voiced) = if SILENCE_B0.contains(&b0) {
+    let silence = SILENCE_B0.contains(&b0);
+    let (l, omega_0, voiced) = if silence {
         (SILENCE_L, SILENCE_OMEGA_0, [false; L_MAX as usize])
     } else {
         let pitch = decode_pitch(b0).ok_or(DecodeError::BadPitch)?;
@@ -503,8 +507,11 @@ pub fn dequantize(u: &[u16; 4], state: &mut DecoderState) -> Result<MbeParams, D
     let params = MbeParams::new(omega_0, l, &voiced[..l as usize], &m_tilde[..l as usize])
         .map_err(DecodeError::InvalidParams)?;
 
-    // Voice or silence frame — γ̃ and Λ̃ both advance.
-    state.advance(&lambda, l, gamma);
+    // Voice frame — γ̃ and Λ̃ both advance. A silence frame predicts from
+    // the state but does not become anyone's previous frame.
+    if !silence {
+        state.advance(&lambda, l, gamma);
+    }
 
     Ok(params)
 }
@@ -965,14 +972,14 @@ pub const TONE_AMPLITUDE_EXPONENT_STEP: f64 = 0.03555;
 /// Classification of a received half-rate frame prior to MBE decode.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameKind {
-    /// Normal voice frame — dequantize per §2.11–§2.13.
+    /// Normal voice frame — dequantize per §2.11–§2.13. Also a silence
+    /// frame (§13.1 Table 14, `b̂₀ ∈ [124, 125]`), which has the voice
+    /// frame's bit layout and goes through the same [`dequantize`] with the
+    /// fixed Eq. 143–145 parameters; [`is_silence_frame`] tells them apart.
     Voice,
     /// Tone frame per §2.10 — parse ID/amplitude and synthesize via
     /// the MBE bridge.
     Tone,
-    /// Silence frame per §13.1 Table 14 (`b̂₀ ∈ [124, 125]`) — decode
-    /// with the fixed Eq. 143–145 parameters.
-    Silence,
     /// Erasure per §13.1 Table 14 (`b̂₀ ∈ [120, 123]`), or a tone-range
     /// `b̂₀` without the tone signature. Decoder should repeat the
     /// previous frame per §14.6.
@@ -988,14 +995,13 @@ pub struct ToneFrameFields {
     pub amplitude: u8,
 }
 
-/// Parsed half-rate frame — one of the four §13.1 Table 14 kinds.
+/// Parsed half-rate frame.
 #[derive(Clone, Debug)]
 pub enum Decoded {
-    /// Normal voice frame with reconstructed [`MbeParams`].
+    /// Normal voice frame with reconstructed [`MbeParams`], or a silence
+    /// frame: the §13.1 Eq. 143–145 parameters with spectral amplitudes
+    /// decoded as for voice.
     Voice(MbeParams),
-    /// Silence frame: the §13.1 Eq. 143–145 parameters with spectral
-    /// amplitudes decoded as for voice.
-    Silence(MbeParams),
     /// Tone frame with its ID/amplitude fields plus the MBE
     /// parameters produced by Eq. 206–209. The params feed directly
     /// into the §1.12 synthesizer.
@@ -1008,6 +1014,18 @@ pub enum Decoded {
     },
     /// Erasure — caller should repeat the previous frame.
     Erasure,
+}
+
+/// Whether a half-rate frame is a silence frame: no tone signature and
+/// `b̂₀ ∈ [124, 125]` (BABA-A §13.1 Table 14).
+///
+/// [`classify_frame`] reports such a frame as [`FrameKind::Voice`] and
+/// [`decode_to_params`] as [`Decoded::Voice`], because it has the voice
+/// frame's layout and decodes through the same path. This is the test for a
+/// caller that needs the distinction.
+pub fn is_silence_frame(u: &[u16; 4]) -> bool {
+    let tone = ((u[0] >> 6) & 0x3F) == 0x3F && (u[3] & 0x0F) == 0;
+    !tone && SILENCE_B0.contains(&(deprioritize(u)[0] as u8))
 }
 
 /// Classify a half-rate frame from its prioritized info vectors
@@ -1031,10 +1049,8 @@ pub fn classify_frame(u: &[u16; 4]) -> FrameKind {
     // Not a tone frame — deprioritize and read `b̂₀` against §13.1
     // Table 14. A tone-range `b̂₀` without the signature is an erasure.
     let b0 = deprioritize(u)[0] as u8;
-    if b0 <= PITCH_INDEX_MAX {
+    if b0 <= PITCH_INDEX_MAX || SILENCE_B0.contains(&b0) {
         FrameKind::Voice
-    } else if SILENCE_B0.contains(&b0) {
-        FrameKind::Silence
     } else {
         FrameKind::Erasure
     }
@@ -1246,9 +1262,9 @@ pub fn params_to_tone(p: &MbeParams) -> Option<(u8, u8)> {
 ///
 /// - Voice: returns `Decoded::Voice(MbeParams)`, updates the
 ///   `DecoderState` (γ̃, Λ̃, L̃(−1)).
-/// - Silence: returns `Decoded::Silence(MbeParams)` with the §13.1
-///   Eq. 143–145 parameters; its amplitudes decode as for voice, so it
-///   updates the state the same way.
+/// - Silence: also returns `Decoded::Voice(MbeParams)`, carrying the §13.1
+///   Eq. 143–145 parameters. Its amplitudes decode as for voice, against
+///   the state, which it does not update.
 /// - Tone: returns `Decoded::Tone { fields, params }`. Does
 ///   **not** update `prev_lambda`, `prev_l`, or `prev_gamma` — tone and
 ///   erasure frames do not advance voice-path state.
@@ -1257,7 +1273,6 @@ pub fn params_to_tone(p: &MbeParams) -> Option<(u8, u8)> {
 pub fn decode_to_params(u: &[u16; 4], state: &mut DecoderState) -> Result<Decoded, DecodeError> {
     match classify_frame(u) {
         FrameKind::Voice => Ok(Decoded::Voice(dequantize(u, state)?)),
-        FrameKind::Silence => Ok(Decoded::Silence(dequantize(u, state)?)),
         FrameKind::Tone => {
             let fields = parse_tone_frame(u).ok_or(DecodeError::BadPitch)?;
             let params =
