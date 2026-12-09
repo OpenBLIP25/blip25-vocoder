@@ -1,6 +1,9 @@
 # Releasing
 
-This repository publishes one crate, `blip25-vocoder`.
+This repository publishes two things from one tag: the crate `blip25-vocoder`
+to crates.io, and its Python bindings in `python/` to PyPI, also as
+`blip25-vocoder`. They always carry the same version, and the wheel is built
+from the crate source in this checkout, not from crates.io.
 
 > **Publishing is irreversible.** A version can be yanked but never deleted, and
 > a crate name can never be reclaimed. This crate ships a patent-encumbered,
@@ -14,6 +17,11 @@ This repository publishes one crate, `blip25-vocoder`.
    (Settings → Secrets and variables → Actions).
 2. The first publish of a crate name needs a token with the **publish-new**
    scope. After that, publish-update is enough.
+3. A PyPI trusted publisher for the `blip25-vocoder` project (PyPI → the
+   project → Settings → Publishing) naming owner `OpenBLIP25`, repository
+   `blip25-vocoder` and workflow `wheels.yml`. No PyPI token is stored. The
+   entry is matched on all three, so renaming the workflow file breaks the
+   upload until the entry is changed.
 
 ## What ships
 
@@ -27,9 +35,13 @@ It does not ship:
 - `tests/dvsi_gold.rs`, whose fixture is a capture of the reference vocoder and
   cannot be redistributed. Neither that fixture nor `tests/engine_golden.bin`
   is in the repository.
-- `conformance/`, `fuzz/` and `wasm/`.
+- `conformance/`, `fuzz/`, `wasm/` and `python/`.
 - `DESIGN.md`, `INTEGRATION.md` and `docs/`. The README links to them on
   GitHub.
+
+The Python source distribution is assembled by maturin from `python/` plus a
+copy of the crate, and that copy follows the same `include` list. Nothing the
+crate withholds reaches PyPI.
 
 ## Release steps
 
@@ -37,8 +49,18 @@ It does not ship:
    The `semver` CI job compares against the last published release and fails if
    the bump is too small.
 
-2. **Bump `version` under `[workspace.package]`** in the root `Cargo.toml`. It
-   is the only place the version is written.
+2. **Bump `version` under `[workspace.package]`** in the root `Cargo.toml`,
+   then carry it into the Python bindings:
+
+   ```bash
+   python3 .github/scripts/check_python_version.py --write
+   ```
+
+   `python/` is its own Cargo workspace and cannot inherit the version, so the
+   script writes it into `python/Cargo.toml` and `python/Cargo.lock`. CI fails
+   if they disagree with the root. If the release adds or renames public API,
+   decide here whether the bindings expose it: `python/src/lib.rs`, the `.pyi`
+   stubs and `python/README.md`.
 
 3. **Update `CHANGELOG.md`.** Move the `[Unreleased]` entries into a new
    `## [X.Y.Z] - YYYY-MM-DD` section and update the links at the bottom. If the
@@ -72,6 +94,14 @@ It does not ship:
    cargo package -p blip25-vocoder
    ```
 
+   And for the bindings, in a virtualenv with `maturin`, `pytest` and `numpy`:
+
+   ```bash
+   python3 .github/scripts/check_python_version.py
+   cargo clippy --manifest-path python/Cargo.toml --locked --all-targets -- -D warnings
+   pip install ./python && python -m pytest python/tests -q
+   ```
+
    `cargo package` assembles the tarball from the `include` list and builds it
    in `target/package/` with nothing else from the repository present, so a
    file that `include` omits fails here and not after upload.
@@ -89,18 +119,28 @@ It does not ship:
    git push origin vX.Y.Z
    ```
 
-   `.github/workflows/publish.yml` runs on `v*` tags. It checks that the tag
-   matches the crate version, runs the tests and publishes.
+   Two workflows run on `v*` tags. `publish.yml` checks that the tag matches
+   the crate version, runs the tests and publishes to crates.io. `wheels.yml`
+   checks the tag against the bindings' version, builds a wheel per platform
+   and an sdist, and publishes to PyPI. Neither waits for the other.
 
 8. **Confirm the upload.** Check that docs.rs built the release. It builds with
    all features, so a documentation error behind a feature can fail there after
-   a clean publish. Fixing that needs a new patch version.
+   a clean publish. Fixing that needs a new patch version. Check that the
+   PyPI release lists three wheels and the sdist.
 
 ## If a publish fails
 
 A failed `cargo publish` leaves nothing on the registry, so the version number
 is still free. Fix the problem, delete and re-push the tag
 (`git push --delete origin vX.Y.Z`), and let the workflow run again.
+
+The two uploads are independent, so one can succeed while the other fails. If
+the failure needs no new commit, re-run the failed workflow from the Actions
+tab and leave the tag alone. If it needs a fix, re-pushing the tag also re-runs
+the workflow that already succeeded; it fails at its upload step because the
+version exists, which is harmless. The same holds for PyPI: a failed upload
+leaves the version free, a successful one is permanent.
 
 Once the upload succeeds the version is immutable. A correction is a new
 version, and the bad one is yanked.

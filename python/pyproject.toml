@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "blip25-vocoder"
+# Taken from Cargo.toml by maturin, so it is written once in this directory.
+dynamic = ["version"]
+description = "Python bindings for blip25-vocoder — the P25 voice codec, full rate and half rate"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Chance Lindsey" }]
+requires-python = ">=3.9"
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: Communications :: Ham Radio",
+]
+dependencies = ["numpy>=1.22"]
+
+[project.urls]
+Homepage = "https://github.com/openBLIP25/blip25-vocoder"
+Repository = "https://github.com/openBLIP25/blip25-vocoder"
+Changelog = "https://github.com/openBLIP25/blip25-vocoder/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "blip25_vocoder._blip25_vocoder"
+python-source = "python"
