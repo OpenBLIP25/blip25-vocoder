@@ -1,0 +1,117 @@
+name: Wheels
+
+# Builds release wheels and an sdist of the Python bindings in `python/`.
+# Publishing to PyPI happens only on a version tag, via Trusted Publishing: no
+# API token is stored anywhere. The same tag publishes the crate through
+# `publish.yml`, so the wheel and the crate always carry one version. The steps
+# that come before the tag are in RELEASING.md.
+#
+# The PyPI trusted-publisher entry names this repository and this file by its
+# filename (`wheels.yml`). Renaming or moving it silently breaks publishing
+# until the entry on PyPI is updated to match.
+#
+# Publishing is NOT reversible. A release can be yanked but the version number
+# can never be reused.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: the tag matches the bindings' version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 .github/scripts/check_python_version.py
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(python3 -c "import tomllib;print(tomllib.load(open('python/Cargo.toml','rb'))['package']['version'])")
+          echo "python bindings = $ver (tag $tag)"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag v$tag does not match the bindings' version $ver"
+            exit 1
+          fi
+
+  wheels:
+    name: wheels (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      # abi3-py39: one wheel per platform covers every supported Python, so
+      # there is no Python-version axis in this matrix.
+      - name: build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          args: --release --out dist
+          manylinux: auto
+      - name: the wheel must import on a clean interpreter
+        shell: bash
+        run: |
+          python -m venv check
+          if [ -d check/bin ]; then PY=check/bin/python; else PY=check/Scripts/python; fi
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install python/dist/*.whl
+          "$PY" -c "import blip25_vocoder, numpy as np; \
+            v = blip25_vocoder.Vocoder(blip25_vocoder.Rate.FULL_RATE_7200X4400); \
+            assert len(v.encode_pcm(np.zeros(160, dtype=np.int16))) == 18; \
+            print('ok', blip25_vocoder.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: python/dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: python/dist
+
+  publish:
+    name: publish to PyPI
+    needs: [version, wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # Trusted Publishing (OIDC). PyPI is configured with a publisher pinned to
+    # this repository AND this workflow filename. No API token exists or is
+    # needed: GitHub mints a short-lived identity token per run.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: the artifacts must actually be there
+        run: |
+          ls -l dist
+          test -n "$(ls dist/*.whl 2>/dev/null)" || { echo "::error::no wheels to publish"; exit 1; }
+          test -n "$(ls dist/*.tar.gz 2>/dev/null)" || { echo "::error::no sdist to publish"; exit 1; }
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A version already on PyPI is an error, not something to skip past:
+          # it means the tag was pushed twice and the second push is a mistake.
+          skip-existing: false
