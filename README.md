@@ -6,6 +6,9 @@ formats with their error correction, and converts between the two rates without
 going through audio. On the captured test material its output matches the
 reference software vocoder bit for bit.
 
+It is also available from Python as the `blip25-vocoder` package on PyPI,
+built from this same source. See [Python](#python) below.
+
 > **Patent notice.** This source code is provided for research and
 > interoperability study only. The half-rate (AMBE+2) implementation
 > unavoidably reads on the claims of **US8359197**, active until
@@ -20,6 +23,8 @@ reference software vocoder bit for bit.
 
 ## Install
 
+### Rust
+
 ```toml
 [dependencies]
 blip25-vocoder = "1.1"
@@ -27,8 +32,32 @@ blip25-vocoder = "1.1"
 
 Rust 1.85 or later. With default features the crate has no dependencies.
 
-From Python, `pip install blip25-vocoder` installs bindings built from this
-same source at the same version; see [`python/README.md`](./python/README.md).
+### Python
+
+```bash
+pip install blip25-vocoder
+```
+
+Python 3.9 or later and numpy 1.22 or later. Wheels are published for Linux,
+macOS and Windows. The package is a binding to this crate, built from the
+source in [`python/`](./python) and released at the same version, so a given
+version number is the same codec in both languages.
+
+```python
+import numpy as np
+from blip25_vocoder import Rate, Vocoder
+
+tx = Vocoder(Rate.FULL_RATE_7200X4400)
+rx = Vocoder(Rate.FULL_RATE_7200X4400)
+
+pcm = np.zeros(160, dtype=np.int16)     # 20 ms of 8 kHz mono
+frame = tx.encode_pcm(pcm)              # -> bytes, 18 long
+out = rx.decode_bits(frame)             # -> np.int16, 160 long
+```
+
+[`python/README.md`](./python/README.md) documents the Python API: streaming,
+lost frames, soft-decision decode and rate conversion. The rest of this page
+describes the Rust crate.
 
 ## Quick start
 
@@ -203,6 +232,7 @@ allocate exactly that; the `_into` methods allocate nothing.
 - [`DESIGN.md`](./DESIGN.md): structure and the reasons for it.
 - [`INTEGRATION.md`](./INTEGRATION.md): using the crate from a receiver or
   transmitter.
+- [`python/README.md`](./python/README.md): the Python bindings.
 - [`docs/wire_formats_and_storage.md`](./docs/wire_formats_and_storage.md):
   the four byte layouts and which to store.
 - [`docs/codec_family_explainer.md`](./docs/codec_family_explainer.md):
