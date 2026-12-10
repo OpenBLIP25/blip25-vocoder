@@ -7,12 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-10
+
+Codec output changes for damaged streams and for half-rate silence frames,
+which now follow TIA-102.BABA-A where 1.1.0 did not. Clean voice frames decode
+byte-identically to 1.1.0: the reference captures and the golden corpus still
+match. Nothing in the public API was removed.
+
 ### Added
 
 - **`DecodeStats::muted`** reports whether a frame was muted by the §7.8 /
   §14.7 error-rate rule (or a caller-supplied mute status). A concealed frame
   that is not muted was repeated, so callers can count the two separately.
-  `DecodeStats` is `#[non_exhaustive]`, so the field is not breaking.
+  `DecodeStats` is `#[non_exhaustive]`, so the field is not breaking. The
+  Python bindings expose it as `Vocoder.last_muted()` and the browser decoder
+  as `lastMuted`.
 - **`halfrate::dequantize::is_silence_frame`** tells a half-rate silence
   frame from a voice frame. The two share a bit layout and a decode path, and
   both are reported as `FrameKind::Voice` / `Decoded::Voice`.
@@ -161,6 +170,7 @@ The measurements behind each item are in
 - **The tone bridge's voicing does not match the reference** on 72% of tone
   frames, which caps tone frame exactness.
 
-[Unreleased]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/openBLIP25/blip25-vocoder/releases/tag/v1.0.0

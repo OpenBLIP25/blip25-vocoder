@@ -481,6 +481,17 @@ impl PyVocoder {
             .map(|d| (d.epsilon_0, d.epsilon_t))
     }
 
+    /// Whether the last decoded frame was muted, or `None` if no decode has
+    /// run since the last [`reset`].
+    ///
+    /// A frame is muted when the codec's running error-rate estimate is above
+    /// the rate's threshold, or when the [`FrameStatus`] passed in asked for a
+    /// mute. A frame that is `concealed` but not muted was repeated: the
+    /// previous frame was held instead.
+    fn last_muted(&self) -> Option<bool> {
+        self.inner.last_stats().decode.as_ref().map(|d| d.muted)
+    }
+
     /// One wire frame marked as an erasure, for a frame the transport lost.
     /// Convenience for `vocoder.rate.erasure_frame()`.
     #[getter]

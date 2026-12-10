@@ -56,6 +56,8 @@ radio applies — and stays in step with the sender.
 
 `dec.lastDisposition` reports `"use"`, `"concealed"` or `"tone"` for the frame
 just decoded, which is enough to drive a "concealing" indicator.
+`dec.lastMuted` is `true` when a concealed frame was muted because the error
+rate was too high, and `false` when the previous frame was repeated.
 
 ### Whole buffers
 

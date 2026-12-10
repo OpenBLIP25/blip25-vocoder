@@ -62,6 +62,14 @@ crate withholds reaches PyPI.
    decide here whether the bindings expose it: `python/src/lib.rs`, the `.pyi`
    stubs and `python/README.md`.
 
+   `wasm/` and `fuzz/` are separate workspaces too, and each lockfile records
+   the crate's version. CI builds them with `--locked`, so update both:
+
+   ```bash
+   cargo update --manifest-path wasm/Cargo.toml -p blip25-vocoder
+   cargo update --manifest-path fuzz/Cargo.toml -p blip25-vocoder
+   ```
+
 3. **Update `CHANGELOG.md`.** Move the `[Unreleased]` entries into a new
    `## [X.Y.Z] - YYYY-MM-DD` section and update the links at the bottom. If the
    release changes codec output, provenance or the legal position, say so at
