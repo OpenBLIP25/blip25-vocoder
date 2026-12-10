@@ -594,14 +594,14 @@ fn soft_decode_of_clean_llrs_matches_hard_decode() {
     }
 }
 
-/// Soft decode hands the codec a re-encoded, error-free frame, so a frame the
-/// soft FEC had to repair reports no errors and decodes as a clean one —
-/// where the hard path, told the same frame needed repair, conceals.
+/// Soft decode reports the errors its FEC repaired, and the codec acts on them
+/// exactly as it does for a hard decode of the same damaged frame: a repaired
+/// frame does not pass for a clean one.
 #[test]
-fn soft_decode_reports_a_repaired_frame_as_clean() {
+fn soft_decode_reports_the_errors_it_repaired() {
     let rate = Rate::FullRate7200x4400;
     let frames = Vocoder::new(rate).encode(&program(12));
-    let (mut clean, mut soft) = (Vocoder::new(rate), Vocoder::new(rate));
+    let (mut hard, mut soft) = (Vocoder::new(rate), Vocoder::new(rate));
     for f in &frames {
         let mut llrs: Vec<i8> = (0..144)
             .map(|i| match (f[i / 8] >> (7 - i % 8)) & 1 {
@@ -611,15 +611,21 @@ fn soft_decode_reports_a_repaired_frame_as_clean() {
             .collect();
         // Three confident errors, far enough apart to land in separate code
         // vectors.
+        let mut damaged = f.clone();
         for bit in [5usize, 47, 96] {
             llrs[bit] = -llrs[bit];
+            damaged[bit / 8] ^= 0x80 >> (bit % 8);
         }
         assert_eq!(
-            clean.decode_bits(f).expect("hard"),
+            hard.decode_bits(&damaged).expect("hard"),
             soft.decode_soft(&llrs).expect("soft")
         );
-        let stats = soft.last_stats().decode.as_ref().expect("stats");
-        assert_eq!((stats.epsilon_0, stats.epsilon_t), (0, 0));
+        let (h, s) = (
+            hard.last_stats().decode.clone().expect("stats"),
+            soft.last_stats().decode.clone().expect("stats"),
+        );
+        assert_eq!(s, h);
+        assert_eq!(s.epsilon_t, 3, "three repaired errors");
     }
 }
 
@@ -1069,4 +1075,212 @@ fn rate_displays_as_a_short_label() {
         format!("[{:>26}]", Rate::FullRate7200x4400),
         "[  full rate 7200 bps (FEC)]"
     );
+}
+
+// -- BABA-A frame repeat and mute --------------------------------------------
+
+/// Re-emit a FEC-bearing wire frame with exactly `flips[i]` channel-bit
+/// errors in code vector `c̃ᵢ` — its low `flips[i]` bits, a weight every
+/// code here corrects — so the frame's per-vector FEC counts are known
+/// before it is decoded.
+fn damaged(rate: Rate, frame: &[u8], flips: &[u32]) -> Vec<u8> {
+    use crate::bits::{pack_dibits, unpack_dibits};
+    let mask = |n: u32| (1u32 << n) - 1;
+    let mut out = vec![0u8; rate.frame_bytes()];
+    match rate {
+        Rate::FullRate7200x4400 => {
+            let mut c = crate::fullrate::fec::deinterleave(&unpack_dibits::<72>(frame));
+            for (v, &n) in c.iter_mut().zip(flips) {
+                *v ^= mask(n);
+            }
+            pack_dibits(&crate::fullrate::fec::interleave(&c), &mut out);
+        }
+        Rate::HalfRate3600x2450 => {
+            let mut c = crate::halfrate::frame::deinterleave(&unpack_dibits::<36>(frame));
+            for (v, &n) in c.iter_mut().zip(flips) {
+                *v ^= mask(n);
+            }
+            pack_dibits(&crate::halfrate::frame::interleave(&c), &mut out);
+        }
+        _ => unreachable!("FEC-bearing rates only"),
+    }
+    out
+}
+
+/// Full-confidence LLRs for a hard wire frame: the sign is the bit.
+fn llrs_of(frame: &[u8], n: usize) -> Vec<i8> {
+    (0..n)
+        .map(|i| {
+            if (frame[i / 8] >> (7 - (i % 8))) & 1 == 1 {
+                127
+            } else {
+                -127
+            }
+        })
+        .collect()
+}
+
+/// BABA-A §7.7 Eq. 97–98 (full rate) and §14.6 Eq. 198–199 (half rate):
+/// a frame is repeated when `ε₀ ≥ 2` and `ε_T` crosses the rate's bound.
+/// The bound exists because a mis-corrected `c̃₀` decodes to plausible
+/// but wrong bits; full rate's perfect Golay code cannot flag that by
+/// itself.
+#[test]
+fn frames_the_spec_judges_corrupt_are_repeated() {
+    // (rate, flips per code vector, repeat expected). On a cold
+    // channel ε_R is 0 before the frame, so the full-rate bound is
+    // 10 + 40·0.000365·ε_T.
+    let cases: [(Rate, &[u32], bool); 8] = [
+        (Rate::FullRate7200x4400, &[2, 3, 3, 1, 1, 1, 1], true), // ε_T 12
+        (Rate::FullRate7200x4400, &[3, 3, 3, 3, 0, 0, 0], true), // ε_T 12
+        (Rate::FullRate7200x4400, &[1, 3, 3, 3, 1, 1, 1], false), // ε₀ < 2
+        (Rate::FullRate7200x4400, &[2, 3, 3, 0, 1, 0, 0], false), // ε_T 9
+        (Rate::HalfRate3600x2450, &[3, 3], true),                // ε_T 6
+        (Rate::HalfRate3600x2450, &[2, 3], false),               // ε_T 5
+        (Rate::HalfRate3600x2450, &[3, 2], false),               // ε_T 5
+        (Rate::HalfRate3600x2450, &[1, 3], false),               // ε₀ < 2
+    ];
+    for (rate, flips, repeat) in cases {
+        let frames = Vocoder::new(rate).encode(&program(20));
+        let mut rx = Vocoder::new(rate);
+        for f in &frames[..10] {
+            rx.decode_bits(f).expect("prime");
+        }
+        rx.decode_bits(&damaged(rate, &frames[10], flips))
+            .expect("decode");
+        let d = rx.last_stats().decode.clone().expect("stats");
+        assert_eq!(u32::from(d.epsilon_0), flips[0], "{rate:?} {flips:?}");
+        assert_eq!(
+            u32::from(d.epsilon_t),
+            flips.iter().sum::<u32>(),
+            "{rate:?} {flips:?}"
+        );
+        assert_eq!(
+            d.disposition.is_concealed(),
+            repeat,
+            "{rate:?} {flips:?}: {:?}",
+            d.disposition
+        );
+        // One damaged frame leaves ε_R far below either threshold, so any
+        // concealment here is a repeat, never a mute.
+        assert!(!d.muted, "{rate:?} {flips:?}: one frame muted");
+    }
+}
+
+/// BABA-A §7.6/§7.8 (full rate) and §14.5/§14.7 (half rate): the decoder
+/// tracks `ε_R(0) = 0.95·ε_R(−1) + g·ε_T` and must mute while `ε_R`
+/// exceeds the rate's threshold. The damage keeps every frame below the
+/// repeat bound, so muting is the only reason any of them conceals. The
+/// expected mute window is computed here from the spec's recursion, and
+/// the mute must release as `ε_R` decays on clean frames.
+#[test]
+fn sustained_errors_mute_until_the_error_rate_estimate_recovers() {
+    // (rate, flips, Eq. 96/197 gain, §7.8/§14.7 threshold).
+    let cases: [(Rate, &[u32], f32, f32); 2] = [
+        (
+            Rate::FullRate7200x4400,
+            &[1, 3, 3, 3, 1, 1, 1],
+            0.000365,
+            0.0875,
+        ),
+        (Rate::HalfRate3600x2450, &[2, 3], 0.001064, 0.096),
+    ];
+    for (rate, flips, gain, threshold) in cases {
+        let eps_t = flips.iter().sum::<u32>() as f32;
+        let frames = Vocoder::new(rate).encode(&program(120));
+        let mut rx = Vocoder::new(rate);
+        for f in &frames[..10] {
+            rx.decode_bits(f).expect("prime");
+        }
+        let mut eps_r = 0.0f32;
+        let mut muted = 0usize;
+        let mut silent = false;
+        for (i, f) in frames[10..90].iter().enumerate() {
+            eps_r = 0.95 * eps_r + gain * eps_t;
+            let pcm = rx.decode_bits(&damaged(rate, f, flips)).expect("decode");
+            let d = rx.last_stats().decode.clone().expect("stats");
+            let mute = eps_r > threshold;
+            assert_eq!(
+                d.disposition.is_concealed(),
+                mute,
+                "{rate:?} heavy frame {i}: ε_R = {eps_r}"
+            );
+            assert_eq!(d.muted, mute, "{rate:?} heavy frame {i}: ε_R = {eps_r}");
+            if mute {
+                muted += 1;
+                // The mute crossfades out over its first frame; after that
+                // the output must stay inside the [-5, 5] comfort-noise
+                // band §7.8 / §14.7 allow a muted decoder.
+                if muted > 1 {
+                    let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                    assert!(peak <= 5, "{rate:?} muted frame {muted}: peak {peak}");
+                    silent = true;
+                }
+            }
+        }
+        assert!(muted > 0, "{rate:?}: ε_R never crossed {threshold}");
+        assert!(silent, "{rate:?}: mute never held past its first frame");
+        // Clean frames decay ε_R; speech returns once it is back under.
+        let mut released = false;
+        for f in &frames[90..120] {
+            eps_r *= 0.95;
+            rx.decode_bits(f).expect("decode");
+            let d = rx.last_stats().decode.clone().expect("stats");
+            assert_eq!(d.muted, eps_r > threshold, "{rate:?}: mute flag left ε_R");
+            if eps_r > threshold {
+                assert!(d.disposition.is_concealed(), "{rate:?}: released early");
+            } else if d.disposition.is_speech() {
+                released = true;
+            }
+        }
+        assert!(released, "{rate:?}: mute never released");
+
+        // ε_R is channel state: a reset clears it with everything else.
+        rx.reset();
+        let mut fresh = Vocoder::new(rate);
+        for f in &frames[..5] {
+            assert_eq!(
+                rx.decode_bits(f).expect("decode"),
+                fresh.decode_bits(f).expect("decode"),
+                "{rate:?}: reset left error-rate state behind"
+            );
+        }
+    }
+}
+
+/// The soft path must judge a damaged frame by the errors its own FEC
+/// corrected, exactly as the hard path does: same counts, same repeat
+/// decision, same audio.
+#[test]
+fn soft_decode_conceals_what_hard_decode_conceals() {
+    let cases: [(Rate, &[u32]); 2] = [
+        (Rate::FullRate7200x4400, &[3, 3, 3, 3, 0, 0, 0]),
+        (Rate::HalfRate3600x2450, &[3, 3]),
+    ];
+    for (rate, flips) in cases {
+        let n = rate.soft_frame_bits().expect("FEC-bearing rate");
+        let frames = Vocoder::new(rate).encode(&program(20));
+        let (mut hard, mut soft) = (Vocoder::new(rate), Vocoder::new(rate));
+        for f in &frames[..10] {
+            hard.decode_bits(f).expect("hard");
+            soft.decode_soft(&llrs_of(f, n)).expect("soft");
+        }
+        let hurt = damaged(rate, &frames[10], flips);
+        let a = hard.decode_bits(&hurt).expect("hard");
+        let b = soft.decode_soft(&llrs_of(&hurt, n)).expect("soft");
+        let (dh, ds) = (
+            hard.last_stats().decode.clone().expect("stats"),
+            soft.last_stats().decode.clone().expect("stats"),
+        );
+        assert_eq!(
+            (ds.epsilon_0, ds.epsilon_t),
+            (dh.epsilon_0, dh.epsilon_t),
+            "{rate:?}: soft path lost its FEC counts"
+        );
+        assert!(
+            ds.disposition.is_concealed(),
+            "{rate:?}: soft did not repeat"
+        );
+        assert_eq!(a, b, "{rate:?}");
+    }
 }

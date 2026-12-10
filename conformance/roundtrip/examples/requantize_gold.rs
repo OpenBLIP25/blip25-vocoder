@@ -52,9 +52,10 @@
 //! prediction sign, a gain scaling applied on one side only), and the null must
 //! not be read more broadly than that.
 //!
-//! The tone and erasure frame kinds are excluded from the half-rate score and
-//! counted separately: a tone frame's bits are not a quantizer's output at all,
-//! and an erasure carries no parameters.
+//! The tone, silence and erasure frame kinds are excluded from the half-rate
+//! score and counted separately: a tone frame's bits are not a quantizer's
+//! output at all, a silence frame's `b̂₀` and voicing are fixed by BABA-A §13.1
+//! rather than quantized, and an erasure carries no parameters.
 //!
 //! The corpus is not redistributable. `--vectors <dir>` or `BLIP25_VECTORS`
 //! names the directory that contains `tv-rc/`; the default is
@@ -74,7 +75,7 @@ use blip25_vocoder::fullrate::frame::decode_frame as decode_full;
 use blip25_vocoder::fullrate::priority::deprioritize as deprioritize_full;
 use blip25_vocoder::halfrate::dequantize::{
     classify_frame, decode_to_params as half_decode_to_params, expand_vuv as half_expand_vuv,
-    quantize as half_quantize, Decoded, DecoderState as HalfState, FrameKind,
+    is_silence_frame, quantize as half_quantize, Decoded, DecoderState as HalfState, FrameKind,
 };
 use blip25_vocoder::halfrate::frame::{
     decode_frame as decode_half, AMBE_BLOCK_LENGTHS, AMBE_HOC_B5, AMBE_HOC_B6, AMBE_HOC_B7,
@@ -138,6 +139,7 @@ struct Score {
     fields: Vec<Field>,
     /// Frames the gold stream signalled as something other than voice.
     tone: usize,
+    silence: usize,
     erasure: usize,
     /// Frames our own decoder refused, which cannot be scored either way.
     undecodable: usize,
@@ -163,6 +165,7 @@ impl Score {
             frames_exact: 0,
             fields: names.iter().map(|n| Field::new(n)).collect(),
             tone: 0,
+            silence: 0,
             erasure: 0,
             undecodable: 0,
             unquantizable: 0,
@@ -200,10 +203,10 @@ impl Score {
             self.frames_exact,
             pct(self.frames_exact),
         );
-        if self.tone + self.erasure + self.undecodable + self.unquantizable > 0 {
+        if self.tone + self.silence + self.erasure + self.undecodable + self.unquantizable > 0 {
             println!(
-                "    excluded: {} tone, {} erasure, {} undecodable, {} unquantizable",
-                self.tone, self.erasure, self.undecodable, self.unquantizable
+                "    excluded: {} tone, {} silence, {} erasure, {} undecodable, {} unquantizable",
+                self.tone, self.silence, self.erasure, self.undecodable, self.unquantizable
             );
         }
         print!("    {:<10} {:>8} {:>7}  ", "field", "differ", "rate");
@@ -380,6 +383,14 @@ fn score_half_file(path: &Path, iso: &mut Score, free: &mut Score) {
         let dibits = unpack_dibits::<DIBITS_PER_FRAME>(&bytes[i * N..(i + 1) * N]);
         let frame = decode_half(&dibits);
         match classify_frame(&frame.info) {
+            FrameKind::Voice if is_silence_frame(&frame.info) => {
+                iso.silence += 1;
+                free.silence += 1;
+                // Silence reads the decoder state without advancing it
+                // (§13.4.1); decoding it here changes nothing.
+                let _ = half_decode_to_params(&frame.info, &mut dec);
+                continue;
+            }
             FrameKind::Voice => {}
             FrameKind::Tone => {
                 iso.tone += 1;

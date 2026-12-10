@@ -29,11 +29,12 @@
 //! | Voice | Voice at the destination rate | advance |
 //! | Full-rate voice with its energy on one or two harmonics — a tone | Half-rate tone frame | do **not** advance |
 //! | Half-rate tone | Full-rate voice carrying the tone as one or two voiced harmonics | advance |
-//! | Half-rate silence or erasure | Full-rate erasure (`b̂₀ = 208`) | do **not** advance |
-//! | Full-rate reserved pitch | Half-rate erasure (`b̂₀ = 120`) | do **not** advance |
+//! | Half-rate silence | Full-rate voice from the §13.1 Eq. 143–145 parameters (§17 Table 21) | advance |
+//! | Half-rate erasure | Full-rate invalid frame (`b̂₀ = 240`, §17) | do **not** advance |
+//! | Full-rate reserved pitch | Half-rate erasure (`b̂₀ = 120`, §17) | do **not** advance |
 //!
 //! State holds still on an erasure because the receiver holds still too: it
-//! repeats or mutes from its previous parameters (§1.11, §2.8), and a
+//! repeats or mutes from its previous parameters (§7.7, §14.6), and a
 //! quantizer that moved on without it would predict from a frame the receiver
 //! never saw. It holds still on a full → half tone because a tone frame
 //! carries no spectral envelope for the quantizer or the predictor to track.
@@ -161,16 +162,16 @@ const HALF_RATE_ERASURE: [u8; DIBITS_PER_FRAME] = [
 ];
 
 /// The full-rate erasure frame the converter emits: the dibits of a frame
-/// whose pitch index is `b̂₀ = 208`, the first reserved value (§6.1), with
-/// every other parameter zero. The full-rate decoder answers any reserved
-/// pitch by repeating its previous frame (§1.11), so one value is enough.
+/// whose pitch index is `b̂₀ = 240`, the value BABA-A §17 names for a full-rate
+/// invalid frame, with every other parameter zero. Any `b̂₀ ≥ 208` is invalid at
+/// the receiver, which repeats its previous frame (§7.7).
 ///
 /// Written out for the same reason as [`HALF_RATE_ERASURE`], and checked by
 /// the same test.
 const FULL_RATE_ERASURE: [u8; 72] = [
-    2, 2, 1, 1, 2, 1, 1, 0, 1, 3, 3, 0, 1, 3, 1, 2, 1, 2, 1, 0, 1, 0, 0, 1, 1, 0, 0, 2, 2, 3, 1, 3,
-    0, 0, 0, 1, 2, 0, 2, 1, 0, 2, 1, 2, 1, 3, 3, 0, 3, 2, 2, 1, 0, 1, 2, 2, 0, 3, 2, 0, 3, 2, 0, 2,
-    1, 0, 3, 1, 0, 3, 0, 0,
+    2, 3, 1, 1, 1, 2, 2, 3, 1, 3, 0, 3, 1, 3, 3, 2, 2, 1, 0, 0, 1, 0, 3, 2, 0, 0, 1, 0, 1, 0, 0, 3,
+    0, 2, 2, 2, 0, 2, 1, 2, 3, 1, 3, 2, 1, 0, 2, 2, 2, 0, 0, 2, 0, 0, 0, 2, 0, 1, 3, 0, 0, 2, 0, 0,
+    2, 1, 3, 1, 0, 2, 3, 1,
 ];
 
 /// Why a frame could not be converted or repeated.
@@ -426,9 +427,12 @@ impl HalfToFullConverter {
     ///   measured, not taken from Eq. 209: those are exactly zero off the
     ///   tone's own harmonics, which the full-rate log-magnitude quantizer
     ///   cannot represent. See the `tone_reanalysis` module.
-    /// - A silence or erasure frame, or one that cannot be dequantized,
-    ///   becomes a full-rate erasure. The quantizer and predictor state are
-    ///   left alone.
+    /// - A silence frame becomes a full-rate voice frame: its §13.1
+    ///   Eq. 143–145 parameters are quantized like any voice frame (§17
+    ///   Table 21).
+    /// - An erasure frame, or one that cannot be dequantized, becomes a
+    ///   full-rate invalid frame (`b̂₀ = 240`, §17). The quantizer and
+    ///   predictor state are left alone.
     ///
     /// # Errors
     ///
@@ -738,9 +742,9 @@ mod tests {
         assert_eq!(HALF_RATE_ERASURE, encode_half(&prioritize_half(&b)));
 
         let mut b = [0u16; PARAM_MAX];
-        b[0] = u16::from(PITCH_INDEX_MAX) + 1;
-        // At the smallest L only the pitch and voicing fields have positions,
-        // which is all an erasure needs: the decoder rejects on pitch.
+        b[0] = 240; // BABA-A §17: the full-rate invalid frame's b̂₀
+                    // At the smallest L only the pitch and voicing fields have positions,
+                    // which is all an erasure needs: the decoder rejects on pitch.
         assert_eq!(
             FULL_RATE_ERASURE,
             encode_full(&prioritize_full(&b, FULL_L_MIN))
@@ -768,7 +772,7 @@ mod tests {
 
     #[test]
     fn full_to_half_emits_erasure_on_reserved_pitch() {
-        // Full-rate input signaling b̂₀ = 208 → half-rate output must
+        // Full-rate input signaling a reserved b̂₀ → half-rate output must
         // classify as Erasure at the receiver (not Voice, which would
         // play garbage, or Tone, which would mis-interpret the frame).
         let mut conv = FullToHalfConverter::new();
@@ -780,16 +784,103 @@ mod tests {
 
     #[test]
     fn half_to_full_emits_erasure_on_erasure_input() {
-        // Half-rate erasure input → full-rate erasure output that
-        // triggers frame repeat at the receiver.
+        // Half-rate erasure input → full-rate invalid frame that
+        // triggers frame repeat at the receiver. BABA-A §17 names the
+        // exact value: b̃₀ = 240.
         let mut conv = HalfToFullConverter::new();
         let input = HALF_RATE_ERASURE;
         let out = conv.convert(&input).expect("convert");
         let frame = decode_full(&out);
+        let b = crate::fullrate::priority::deprioritize(&frame.info, FULL_L_MIN);
+        assert_eq!(b[0], 240, "§17: full-rate invalid frame carries b̃₀ = 240");
         let mut sink = DecoderState::new();
         match dequantize(&frame.info, &mut sink) {
             Err(DecodeError::BadPitch) => {}
             other => panic!("expected BadPitch on re-decode, got {other:?}"),
+        }
+    }
+
+    /// BABA-A §17 Table 21: a half-rate silence frame becomes a full-rate
+    /// **voice** frame — its §13.1 Eq. 143–145 parameters (`ω̃₀ = 2π/32`,
+    /// `L̃ = 14`, all unvoiced) quantized like any voice frame — not an
+    /// invalid frame.
+    #[test]
+    fn half_to_full_converts_silence_to_voice() {
+        use crate::halfrate::frame::encode_frame as encode_half_frame;
+        let mut b = [0u16; PARAM_COUNT];
+        b[0] = 124; // silence (§13.1 Table 14)
+        b[2] = 16;
+        let input = encode_half_frame(&prioritize_half(&b));
+        let mut conv = HalfToFullConverter::new();
+        let out = conv.convert(&input).expect("convert");
+        let frame = decode_full(&out);
+        let mut sink = DecoderState::new();
+        let p = dequantize(&frame.info, &mut sink).expect("silence must arrive as voice");
+        // Nearest full-rate grid point to 2π/32 (Eq. 45–47).
+        let omega = 2.0 * PI / 32.0;
+        assert!(
+            (p.omega_0() - omega).abs() < 0.002,
+            "ω̃₀ = {} should sit on the full-rate grid next to 2π/32",
+            p.omega_0()
+        );
+        for l_h in 1..=p.harmonic_count() {
+            assert!(!p.voiced(l_h), "l={l_h}: silence is all unvoiced");
+        }
+    }
+
+    /// A half-rate frame with pitch index `b0`, gain index `b2` and every other
+    /// parameter zero, as wire dibits.
+    fn half_frame(b0: u16, b2: u16) -> [u8; DIBITS_PER_FRAME] {
+        let mut b = [0u16; PARAM_COUNT];
+        b[0] = b0;
+        b[2] = b2;
+        encode_half(&prioritize_half(&b))
+    }
+
+    /// BABA-A §17 Table 21 over a stream rather than one frame: voice, silence
+    /// and erasure frames interleaved through one converter.
+    ///
+    /// - An erasure emits exactly the full-rate invalid frame and moves no
+    ///   state, so the voice around it converts exactly as it does without it.
+    /// - A silence frame emits a full-rate voice frame, all unvoiced, that a
+    ///   receiver following the whole output stream accepts in sequence.
+    #[test]
+    fn half_to_full_stream_follows_table_21() {
+        let voice = [half_frame(20, 12), half_frame(45, 18), half_frame(80, 9)];
+        let erasure = half_frame(121, 0);
+        let silence = half_frame(125, 16);
+
+        let mut plain = HalfToFullConverter::new();
+        let want: Vec<[u8; 72]> = voice
+            .iter()
+            .map(|f| plain.convert(f).expect("voice"))
+            .collect();
+
+        let mut conv = HalfToFullConverter::new();
+        let mut got = Vec::new();
+        for (i, f) in voice.iter().enumerate() {
+            got.push(conv.convert(f).expect("voice"));
+            assert_eq!(
+                conv.convert(&erasure).expect("erasure"),
+                FULL_RATE_ERASURE,
+                "erasure after voice frame {i}"
+            );
+        }
+        assert_eq!(got, want, "an erasure moved converter state");
+
+        // A receiver decoding the output in order: voice, silence, voice.
+        let mut conv = HalfToFullConverter::new();
+        let mut rx = DecoderState::new();
+        for (i, f) in [&voice[0], &silence, &voice[1]].into_iter().enumerate() {
+            let out = conv.convert(f).expect("convert");
+            let p = dequantize(&decode_full(&out).info, &mut rx)
+                .unwrap_or_else(|e| panic!("frame {i} not voice at full rate: {e:?}"));
+            if i == 1 {
+                assert!(
+                    (1..=p.harmonic_count()).all(|l| !p.voiced(l)),
+                    "silence must arrive all unvoiced"
+                );
+            }
         }
     }
 

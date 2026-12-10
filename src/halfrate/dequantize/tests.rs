@@ -481,10 +481,10 @@ fn log_mag_prediction_with_unit_prev_and_zero_gamma() {
 // ---- Top-level -------------------------------------------------------
 
 #[test]
-fn dequantize_rejects_tone_frame() {
+fn dequantize_rejects_erasure_frame() {
     use crate::halfrate::priority::prioritize;
     let mut b = [0u16; 9];
-    b[0] = 120; // tone frame
+    b[0] = 120; // erasure range (§13.1 Table 14)
     let u = prioritize(&b);
     let mut state = DecoderState::new();
     assert_eq!(dequantize(&u, &mut state), Err(DecodeError::BadPitch));
@@ -520,16 +520,75 @@ fn classify_voice_frame_when_b0_valid() {
 }
 
 #[test]
-fn classify_erasure_for_b0_range_120_125() {
+fn classify_erasure_for_b0_range_120_123() {
     use crate::halfrate::priority::prioritize;
-    for b0 in 120..=125u16 {
+    for b0 in 120..=123u16 {
         let mut b = [0u16; 9];
         b[0] = b0;
         let u = prioritize(&b);
-        // Without the tone signature in û₀, this classifies as Erasure
-        // (the 120–125 range is specifically erasure per §13.1 Table 14).
+        // BABA-A §13.1 Table 14: 120–123 is the erasure range.
         assert_eq!(classify_frame(&u), FrameKind::Erasure, "b̂₀ = {b0}");
     }
+}
+
+#[test]
+fn classify_silence_for_b0_124_and_125() {
+    use crate::halfrate::priority::prioritize;
+    for b0 in 124..=125u16 {
+        let mut b = [0u16; 9];
+        b[0] = b0;
+        // BABA-A §13.1 Table 14: 124–125 is the silence range. It shares the
+        // voice frame's layout and kind; `is_silence_frame` tells them apart.
+        let u = prioritize(&b);
+        assert_eq!(classify_frame(&u), FrameKind::Voice, "b̂₀ = {b0}");
+        assert!(is_silence_frame(&u), "b̂₀ = {b0}");
+    }
+}
+
+/// BABA-A §13.1 Eq. 143–145: a silence frame decodes to `ω̃₀ = 2π/32`,
+/// `L̃ = 14`, every band unvoiced, and its spectral amplitudes decode
+/// through the voice-frame procedure of §13.4, reading the decoder state
+/// without advancing it: `γ̃(−1)` and `Λ̃_l(−1)` belong to the last voice
+/// frame (§13.4.1, and after Eq. 185).
+#[test]
+fn decode_ambe_plus2_dispatches_silence() {
+    use crate::halfrate::priority::prioritize;
+    let mut b = [0u16; 9];
+    b[0] = 124;
+    // A voiced V/UV index: present on the wire, ignored for silence. Its
+    // two MSBs must not both be set — with b̂₀ ≥ 120 that is the §16.2
+    // tone-frame signature — so it is drawn from 0..24.
+    b[1] = (0..24u16)
+        .find(|&i| AMBE_VUV_CODEBOOK[i as usize].iter().any(|&v| v))
+        .expect("Annex M has voiced rows below 24");
+    b[2] = 20;
+    let u = prioritize(&b);
+    assert!(is_silence_frame(&u));
+    // Give the state a voice frame to hold, so "unchanged" means something.
+    let mut state = DecoderState::new();
+    let mut voice = [0u16; 9];
+    voice[0] = 40;
+    voice[2] = 12;
+    dequantize(&prioritize(&voice), &mut state).expect("voice");
+    let (held_l, held_gamma) = (state.previous_l(), state.previous_gamma());
+    let p = match decode_to_params(&u, &mut state).unwrap() {
+        Decoded::Voice(p) => p,
+        other => panic!("expected the silence parameters, got {other:?}"),
+    };
+    let omega = 2.0 * core::f32::consts::PI / 32.0;
+    assert!((p.omega_0() - omega).abs() < 1e-6, "ω̃₀ = {}", p.omega_0());
+    assert_eq!(p.harmonic_count(), 14);
+    for l_h in 1..=14 {
+        assert!(!p.voiced(l_h), "l={l_h} must be unvoiced");
+        let a = p.amplitude(l_h);
+        assert!(a.is_finite() && a > 0.0, "l={l_h}: M̃ = {a}");
+    }
+    assert_eq!(state.previous_l(), held_l, "silence must not advance L̃(−1)");
+    assert_eq!(
+        state.previous_gamma(),
+        held_gamma,
+        "silence must not advance γ̃(−1)"
+    );
 }
 
 #[test]
