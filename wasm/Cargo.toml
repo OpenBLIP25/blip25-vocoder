@@ -1,6 +1,6 @@
 [package]
 name = "blip25-vocoder-wasm"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 authors = ["Chance Lindsey"]
 license = "MIT"
@@ -41,7 +41,7 @@ wasm-bindgen = "0.2"
 # Built from this checkout, so the browser packages can never lag the crate.
 # `.github/scripts/check_wasm_version.py` keeps `version` above and this pin
 # equal to the root crate's version; that version is the npm version.
-blip25-vocoder = { path = "..", version = "=1.2.0" }
+blip25-vocoder = { path = "..", version = "=1.3.0" }
 
 [profile.release]
 # Size-first: the decoder ships to a browser. `opt-level = "s"` + fat LTO +
