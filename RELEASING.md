@@ -1,8 +1,13 @@
 # Releasing
 
-This repository publishes two things from one tag: the crate `blip25-vocoder`
-to crates.io, and its Python bindings in `python/` to PyPI, also as
-`blip25-vocoder`. They always carry the same version, and the wheel is built
+This repository publishes three things from one tag:
+
+- the crate `blip25-vocoder` to crates.io;
+- its Python bindings in `python/` to PyPI, also as `blip25-vocoder`;
+- its WebAssembly build in `wasm/` to npm, as `@blip25/vocoder` (encode and
+  decode) and `@blip25/vocoder-decode` (decode only).
+
+They always carry the same version. The wheel and the npm packages are built
 from the crate source in this checkout, not from crates.io.
 
 > **Publishing is irreversible.** A version can be yanked but never deleted, and
@@ -22,6 +27,32 @@ from the crate source in this checkout, not from crates.io.
    `blip25-vocoder` and workflow `wheels.yml`. No PyPI token is stored. The
    entry is matched on all three, so renaming the workflow file breaks the
    upload until the entry is changed.
+4. An npm trusted publisher on **each** of `@blip25/vocoder` and
+   `@blip25/vocoder-decode` (npmjs.com → the package → Settings → Trusted
+   publishing → GitHub Actions): organization or user `OpenBLIP25`, repository
+   `blip25-vocoder`, workflow filename `npm.yml`, no environment, `npm publish`
+   allowed. Every field is case-sensitive and npm does not check them when
+   they are saved; a mistake shows up as a failed publish. No npm token is
+   stored. The `blip25` organization on npm owns the scope, and the npm
+   account that manages it must have two-factor authentication on.
+
+### The first npm release
+
+npm attaches a trusted publisher only to a package that already exists, so
+step 4 cannot be done before the first release. That one release publishes
+with a token instead:
+
+1. Before the tag: a granular access token, read and write, limited to the
+   `@blip25` scope, allowed to bypass 2FA, expiring in 7 days, stored as the
+   repository secret `NPM_TOKEN`. When that secret is set, `npm.yml` publishes
+   with it (and still attaches provenance); when it is absent, `npm.yml` uses
+   trusted publishing.
+2. After both packages are on npm: delete the secret and revoke the token.
+3. Just before the *second* release tag: add the two trusted-publisher
+   entries of step 4. A new entry expires unless a publish uses it within
+   2 days, so adding them earlier wastes them.
+4. After the second release succeeds: on each package, Settings → Publishing
+   access → "Require two-factor authentication and disallow tokens".
 
 ## What ships
 
@@ -43,6 +74,13 @@ The Python source distribution is assembled by maturin from `python/` plus a
 copy of the crate, and that copy follows the same `include` list. Nothing the
 crate withholds reaches PyPI.
 
+Each npm package is assembled by `wasm/npm/build.mjs` and holds only the
+compiled module, its JavaScript glue and TypeScript types, a README from
+`wasm/npm/`, and `LICENSE`, `PATENT_NOTICE.md` and `ATTRIBUTION.md` copied from
+the repository root at build time. No source and no fixture is in it. CI and
+`npm.yml` both fail if the licence or the patent notice in a tarball differs
+from the root file.
+
 ## Release steps
 
 1. **Pick the version.** Patch and minor releases must be backward compatible.
@@ -62,11 +100,22 @@ crate withholds reaches PyPI.
    decide here whether the bindings expose it: `python/src/lib.rs`, the `.pyi`
    stubs and `python/README.md`.
 
-   `wasm/` and `fuzz/` are separate workspaces too, and each lockfile records
-   the crate's version. CI builds them with `--locked`, so update both:
+   `wasm/` is a separate workspace too, and its version is the version the
+   npm packages are published at:
 
    ```bash
-   cargo update --manifest-path wasm/Cargo.toml -p blip25-vocoder
+   python3 .github/scripts/check_wasm_version.py --write
+   ```
+
+   That writes `wasm/Cargo.toml` and `wasm/Cargo.lock`; CI fails if they
+   disagree with the root. As with Python, decide here whether new public API
+   belongs in the browser packages: `wasm/src/`, `wasm/README.md` and the two
+   package READMEs in `wasm/npm/`.
+
+   `fuzz/` is a third workspace whose lockfile records the crate's version.
+   CI builds it with `--locked`, so update it:
+
+   ```bash
    cargo update --manifest-path fuzz/Cargo.toml -p blip25-vocoder
    ```
 
@@ -110,6 +159,19 @@ crate withholds reaches PyPI.
    pip install ./python && python -m pytest python/tests -q
    ```
 
+   And for the browser packages, with `wasm-pack` 0.15 and Node 22 or later.
+   Run this on the machine that has `tests/dvsi_gold.bin`, so the decoder is
+   compared against the reference as well as against the native crate:
+
+   ```bash
+   python3 .github/scripts/check_wasm_version.py
+   node wasm/npm/build.mjs
+   BLIP25_REQUIRE_GOLD=1 node wasm/verify/verify.mjs
+   ```
+
+   If the sizes `build.mjs` prints have moved, update them in `README.md`,
+   `wasm/README.md` and `wasm/npm/README.*.md`.
+
    `cargo package` assembles the tarball from the `include` list and builds it
    in `target/package/` with nothing else from the repository present, so a
    file that `include` omits fails here and not after upload.
@@ -127,15 +189,20 @@ crate withholds reaches PyPI.
    git push origin vX.Y.Z
    ```
 
-   Two workflows run on `v*` tags. `publish.yml` checks that the tag matches
+   Three workflows run on `v*` tags. `publish.yml` checks that the tag matches
    the crate version, runs the tests and publishes to crates.io. `wheels.yml`
    checks the tag against the bindings' version, builds a wheel per platform
-   and an sdist, and publishes to PyPI. Neither waits for the other.
+   and an sdist, and publishes to PyPI. `npm.yml` checks the tag against the
+   browser packages' version, builds both packages, verifies them byte for
+   byte against the native crate, and publishes each to npm. None waits for
+   another.
 
 8. **Confirm the upload.** Check that docs.rs built the release. It builds with
    all features, so a documentation error behind a feature can fail there after
    a clean publish. Fixing that needs a new patch version. Check that the
-   PyPI release lists three wheels and the sdist.
+   PyPI release lists three wheels and the sdist. Check that both npm packages
+   show the new version, and that each shows a provenance badge naming this
+   repository and `npm.yml`.
 
 ## If a publish fails
 
@@ -143,12 +210,16 @@ A failed `cargo publish` leaves nothing on the registry, so the version number
 is still free. Fix the problem, delete and re-push the tag
 (`git push --delete origin vX.Y.Z`), and let the workflow run again.
 
-The two uploads are independent, so one can succeed while the other fails. If
+The uploads are independent, so one can succeed while another fails. If
 the failure needs no new commit, re-run the failed workflow from the Actions
 tab and leave the tag alone. If it needs a fix, re-pushing the tag also re-runs
-the workflow that already succeeded; it fails at its upload step because the
-version exists, which is harmless. The same holds for PyPI: a failed upload
-leaves the version free, a successful one is permanent.
+the workflows that already succeeded; they fail at their upload step because
+the version exists, which is harmless. The same holds for PyPI and npm: a
+failed upload leaves the version free, a successful one is permanent.
+
+`npm.yml` publishes the two packages in separate jobs. If one fails, use
+"Re-run failed jobs": it retries that package alone, with the tarball the
+build job already verified.
 
 Once the upload succeeds the version is immutable. A correction is a new
 version, and the bad one is yanked.

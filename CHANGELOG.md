@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Browser packages on npm.** `wasm/` is now published from the release tag,
+  at the crate's version, as two packages: `@blip25/vocoder` (encode and
+  decode, 237 kB of wasm, 116 kB gzipped) and `@blip25/vocoder-decode` (decode
+  only, 118 kB, 59 kB gzipped). Both ship `LICENSE`, `PATENT_NOTICE.md` and
+  `ATTRIBUTION.md`.
+- **Encoding in the browser.** `@blip25/vocoder` exports `WasmEncoder`:
+  `push` / `pushF32` take audio in any block size and return the frames it
+  completes, `encodeFrame` / `encodeFrameF32` take exactly one frame, and
+  `flush` and `reset` end a transmission. The built package is checked byte
+  for byte against the native encoder at all four rates.
+
+### Changed
+
+- **The wasm crate is `blip25-vocoder-wasm`** (was `blip25-wasm-decoder`) and
+  carries the crate's version. Its module file is now
+  `blip25_vocoder_decode.js` or `blip25_vocoder.js`; a page that imported
+  `blip25_wasm_decoder.js` from a local `wasm-pack` build needs the new name.
+  `WasmDecoder` itself is unchanged, and the decode-only binary is still about
+  118 kB.
+- **`wasm/verify/verify.mjs` checks the packages as published**, against
+  `tests/golden_corpus.bin` (so it runs in CI) and, where the capture is
+  present, against the reference vocoder as before.
+
 ## [1.2.0] - 2026-12-10
 
 Codec output changes for damaged streams and for half-rate silence frames,
