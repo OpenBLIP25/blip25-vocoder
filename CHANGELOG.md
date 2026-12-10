@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-10
+
+The first release on npm. Nothing in the Rust crate or the Python bindings
+changed: codec output and the public API are identical to 1.2.0.
+
 ### Added
 
 - **Browser packages on npm.** `wasm/` is now published from the release tag,
@@ -195,7 +200,8 @@ The measurements behind each item are in
 - **The tone bridge's voicing does not match the reference** on 72% of tone
   frames, which caps tone frame exactness.
 
-[Unreleased]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/openBLIP25/blip25-vocoder/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/openBLIP25/blip25-vocoder/releases/tag/v1.0.0
