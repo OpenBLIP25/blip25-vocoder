@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`DecodeStats::muted`** reports whether a frame was muted by the §7.8 /
   §14.7 error-rate rule (or a caller-supplied mute status). A concealed frame
   that is not muted was repeated, so callers can count the two separately.
-  `DecodeStats` is `#[non_exhaustive]`, so the field is not breaking.
+  `DecodeStats` is `#[non_exhaustive]`, so the field is not breaking. The
+  Python bindings expose it as `Vocoder.last_muted()` and the browser decoder
+  as `lastMuted`.
 - **`halfrate::dequantize::is_silence_frame`** tells a half-rate silence
   frame from a voice frame. The two share a bit layout and a decode path, and
   both are reported as `FrameKind::Voice` / `Decoded::Voice`.

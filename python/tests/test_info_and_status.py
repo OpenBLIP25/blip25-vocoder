@@ -73,6 +73,29 @@ def test_status_drives_concealment():
     assert lost.last_disposition().concealed is True
 
 
+def test_last_muted_tells_a_mute_from_a_repeat():
+    rate = Rate.HALF_RATE_3600X2450
+    frames = frames_for(rate)
+
+    v = Vocoder(rate)
+    assert v.last_muted() is None
+
+    v.decode_bits_with_status(frames[1], FrameStatus.clean())
+    assert v.last_muted() is False
+
+    # A lost frame is repeated, not muted.
+    v.decode_bits_with_status(frames[2], FrameStatus.lost())
+    assert v.last_disposition().concealed is True
+    assert v.last_muted() is False
+
+    # A status that asks for a mute is reported as one.
+    v.decode_bits_with_status(frames[3], FrameStatus(0, mute=True))
+    assert v.last_muted() is True
+
+    v.reset()
+    assert v.last_muted() is None
+
+
 def test_clean_status_matches_plain_decode():
     rate = Rate.HALF_RATE_3600X2450
     frames = frames_for(rate)

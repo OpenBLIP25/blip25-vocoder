@@ -123,7 +123,12 @@ if d.tone:
     ...     # in-band signalling tone, not voice
 
 rx.last_decode_errors()     # (epsilon_0, epsilon_t) FEC corrections
+rx.last_muted()             # True if the frame was muted, not repeated
 ```
+
+A concealed frame was either **repeated** (the previous frame held) or
+**muted** (the error rate was too high to hold anything, or the status you
+passed asked for silence). `last_muted()` tells the two apart.
 
 `Disposition` is a **bit word, not a classification** — a tone frame reports
 tone *and* speech. Read the individual flags (`speech`, `concealed`,

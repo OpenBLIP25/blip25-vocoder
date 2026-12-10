@@ -109,6 +109,21 @@ impl WasmDecoder {
         .to_string()
     }
 
+    /// Whether the most recent frame was muted.
+    ///
+    /// A `"concealed"` frame was either repeated (the previous frame held) or
+    /// muted (the codec's running error-rate estimate was too high to hold
+    /// anything). This is `true` for the second case, and `false` before the
+    /// first decode.
+    #[wasm_bindgen(getter, js_name = lastMuted)]
+    pub fn last_muted(&self) -> bool {
+        self.inner
+            .last_stats()
+            .decode
+            .as_ref()
+            .is_some_and(|s| s.muted)
+    }
+
     /// Decode exactly one wire frame ([`Self::frame_bytes`] bytes) to signed
     /// 16-bit PCM (160 samples).
     #[wasm_bindgen(js_name = decodeFrame)]
