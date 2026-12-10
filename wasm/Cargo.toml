@@ -1,14 +1,20 @@
 [package]
-name = "blip25-wasm-decoder"
-version = "0.1.0"
+name = "blip25-vocoder-wasm"
+version = "1.2.0"
 edition = "2021"
+authors = ["Chance Lindsey"]
+license = "MIT"
+repository = "https://github.com/OpenBLIP25/blip25-vocoder"
+# Never goes to crates.io. It is published to npm, as two packages built from
+# this one crate by `npm/build.mjs`: `@blip25/vocoder-decode` (no features) and
+# `@blip25/vocoder` (`--features encode`).
 publish = false
-description = "In-browser decode-only proof-of-concept for the blip25-vocoder P25 MBE vocoder (wasm32 + wasm-bindgen)."
+description = "WebAssembly build of the blip25-vocoder P25 voice codec (wasm32 + wasm-bindgen), the source of the @blip25/vocoder and @blip25/vocoder-decode npm packages."
 
 # Deliberately NOT a member of the root workspace: this crate targets
 # wasm32-unknown-unknown, links a cdylib, and pulls in wasm-bindgen — none of
 # which should burden a stable `cargo build --workspace` on the host. It only
-# CONSUMES the public decode API; it never touches the codec core.
+# CONSUMES the crate's public API; it never touches the codec core.
 # Same pattern as `fuzz/`.
 [workspace]
 
@@ -23,11 +29,19 @@ crate-type = ["cdylib"]
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
 
+[features]
+# Off: decode only. Nothing calls the encoder, so the linker drops it and its
+# analysis chain from the wasm binary; that is what keeps
+# `@blip25/vocoder-decode` small.
+# On: `WasmEncoder` is exported as well. This is `@blip25/vocoder`.
+encode = []
+
 [dependencies]
 wasm-bindgen = "0.2"
-# This crate only decodes. The encoder is never called, so the linker drops it
-# from the wasm binary.
-blip25-vocoder = { path = ".." }
+# Built from this checkout, so the browser packages can never lag the crate.
+# `.github/scripts/check_wasm_version.py` keeps `version` above and this pin
+# equal to the root crate's version; that version is the npm version.
+blip25-vocoder = { path = "..", version = "=1.2.0" }
 
 [profile.release]
 # Size-first: the decoder ships to a browser. `opt-level = "s"` + fat LTO +

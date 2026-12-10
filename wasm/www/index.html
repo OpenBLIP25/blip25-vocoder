@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>blip25-vocoder — in-browser P25 vocoder (decode-only)</title>
+<title>blip25-vocoder — in-browser P25 vocoder (decode-only package)</title>
 <style>
   :root { color-scheme: light dark; }
   body {
@@ -65,12 +65,12 @@
 
   <footer>
     Speech material: Open Speech Repository (https://www.voiptroubleshooter.com/open_speech/),
-    encoded to an IMBE bitstream by <code>blip25-vocoder</code>. Decode-only WebAssembly build —
-    the encoder is compiled out.
+    encoded to an IMBE bitstream by <code>blip25-vocoder</code>. This page loads <code>@blip25/vocoder-decode</code> —
+    the encoder is not in that binary.
   </footer>
 
 <script type="module">
-import init, { WasmDecoder, sampleRateHz } from "./pkg/blip25_wasm_decoder.js";
+import init, { WasmDecoder, sampleRateHz } from "../pkg/vocoder-decode/blip25_vocoder_decode.js";
 
 const $ = (id) => document.getElementById(id);
 const statusEl = $("status"), playBtn = $("play"), rateSel = $("rate"), bar = $("bar");

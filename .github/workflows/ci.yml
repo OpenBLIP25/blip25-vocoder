@@ -133,21 +133,49 @@ jobs:
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - name: clippy (fuzz)
         run: cargo clippy --manifest-path fuzz/Cargo.toml --locked -- -D warnings
-      - name: clippy (wasm)
-        run: cargo clippy --manifest-path wasm/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
+      - name: clippy (wasm, decode only and with the encoder)
+        run: |
+          cargo clippy --manifest-path wasm/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path wasm/Cargo.toml --locked --target wasm32-unknown-unknown --features encode -- -D warnings
 
+  # Builds the two npm packages exactly as `npm.yml` publishes them and checks
+  # every byte they produce against tests/golden_corpus.bin, which the `test`
+  # job holds equal to the native crate's output. The build itself fails if the
+  # decode-only package gains an encoder or outgrows its size budget.
   wasm:
-    name: wasm32 build
+    name: browser packages (build, exact vs native)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: the browser packages carry the crate's version
+        run: python3 .github/scripts/check_wasm_version.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: wasm
-      - run: cargo build --manifest-path wasm/Cargo.toml --locked --release --target wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: build both packages
+        run: node wasm/npm/build.mjs
+      - name: encode and decode are exact against the native crate
+        run: node wasm/verify/verify.mjs
+      - name: the packages pack, with the licence and the patent notice inside
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for pkg in vocoder-decode vocoder; do
+            (cd dist && npm pack "../wasm/pkg/$pkg")
+          done
+          for tgz in dist/*.tgz; do
+            tar -xzf "$tgz" -O package/PATENT_NOTICE.md | cmp - PATENT_NOTICE.md
+            tar -xzf "$tgz" -O package/LICENSE | cmp - LICENSE
+          done
 
   docs:
     name: rustdoc

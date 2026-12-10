@@ -8,9 +8,10 @@ reference software vocoder bit for bit.
 
 The same codec runs outside Rust, from this one source:
 
-- **In a web browser.** The decoder compiles to WebAssembly: about 118 KB
-  (59 KB gzipped), no dependencies, and sample-exact with the reference
-  vocoder in both codecs. See [In the browser](#in-the-browser).
+- **In a web browser.** `npm install @blip25/vocoder` for encode and decode in
+  WebAssembly (237 kB, 116 kB gzipped), or `@blip25/vocoder-decode` for the
+  decoder alone (118 kB, 59 kB gzipped). No dependencies, and byte-exact with
+  the native crate. See [In the browser](#in-the-browser).
 - **From Python.** `pip install blip25-vocoder`. See [Python](#python).
 
 > **Patent notice.** This source code is provided for research and
@@ -64,40 +65,52 @@ lost frames, soft-decision decode and rate conversion.
 
 ## In the browser
 
-[`wasm/`](./wasm) is the decoder built for WebAssembly: hand it P25 voice
-frames in JavaScript and get PCM back, with no server in the audio path.
+[`wasm/`](./wasm) is this crate built for WebAssembly and published to npm,
+with no server in the audio path. There are two packages, released at the
+crate's version from the same tag:
+
+| package | does | wasm | gzipped |
+|---|---|---|---|
+| [`@blip25/vocoder`](https://www.npmjs.com/package/@blip25/vocoder) | encode and decode | 237 kB | 116 kB |
+| [`@blip25/vocoder-decode`](https://www.npmjs.com/package/@blip25/vocoder-decode) | decode | 118 kB | 59 kB |
+
+```sh
+npm install @blip25/vocoder
+```
 
 ```js
-import init, { WasmDecoder } from "./pkg/blip25_wasm_decoder.js";
+import init, { WasmDecoder, WasmEncoder } from "@blip25/vocoder";
 await init();
 
-const dec = new WasmDecoder(0);           // 0 = full rate with FEC, 18-byte frames
+const enc = new WasmEncoder(0);           // 0 = full rate with FEC, 18-byte frames
+const dec = new WasmDecoder(0);
+
+const frames = enc.pushF32(micBlock);     // 8 kHz mono in, whole frames out
 const pcm = dec.decodeFrameF32(frame);    // Float32Array, 160 samples at 8 kHz
 ```
 
 - **The same output as native.** It is this crate compiled for
-  `wasm32-unknown-unknown`, not a port. The built module is checked against
-  the reference vocoder's own decoded audio and is sample-exact for both full
-  rate and half rate.
-- **Small.** About 118 KB, 59 KB gzipped. The crate has no dependencies and
-  the encoder is never linked in.
+  `wasm32-unknown-unknown`, not a port. The built packages are checked byte
+  for byte against the native crate on every change: the encoder's wire bytes
+  and the decoder's samples, at all four rates. The decoder is also
+  sample-exact with the reference vocoder's own decoded audio in both codecs.
+- **Two sizes.** A receiver or player takes `@blip25/vocoder-decode`, where
+  the encoder is never linked in. Anything that transmits takes
+  `@blip25/vocoder`, which has the same decoder plus the encoder. Neither has
+  dependencies.
 - **All four wire formats**, with and without FEC.
-- **Built for live streams.** Lost frames are concealed the way a radio
-  conceals them, each frame reports whether it was used, concealed or a tone,
-  and a whole buffer of frames decodes in one call for gapless playback.
+- **Built for live streams.** The encoder takes audio in whatever block size
+  the browser delivers and returns frames as they complete. Lost frames are
+  concealed the way a radio conceals them, each decoded frame reports whether
+  it was used, concealed or a tone, and a whole buffer of frames decodes in
+  one call for gapless playback.
 
-It decodes only; encoding in the browser is not built. It is not on npm: build
-it with `wasm-pack`, which takes a few seconds.
+Both packages include `PATENT_NOTICE.md`; the patent position is the same in
+the browser as anywhere else.
 
-```sh
-cd wasm
-wasm-pack build --release --target web --out-dir www/pkg
-python3 -m http.server -d www 8080        # then open http://localhost:8080
-```
-
-That serves a demo page that decodes eight seconds of speech and plays it
-through Web Audio. [`wasm/README.md`](./wasm/README.md) has the full API and
-the conformance check.
+[`wasm/README.md`](./wasm/README.md) has the full API, the build, the
+conformance check and a demo page that decodes eight seconds of speech and
+plays it through Web Audio.
 
 The rest of this page describes the Rust crate.
 

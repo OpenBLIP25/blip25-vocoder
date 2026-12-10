@@ -1,0 +1,137 @@
+name: npm
+
+# Builds the two browser packages from `wasm/` and, on a version tag, publishes
+# them to npm: `@blip25/vocoder` (encode and decode) and
+# `@blip25/vocoder-decode` (decode only). The same tag publishes the crate
+# through `publish.yml` and the wheels through `wheels.yml`, so all three carry
+# one version. The steps that come before the tag are in RELEASING.md.
+#
+# Publishing uses npm Trusted Publishing (OIDC): no token is stored. Each
+# package's trusted-publisher entry on npmjs.com names this repository and this
+# file by its filename (`npm.yml`), case-sensitively. Renaming or moving the
+# file breaks publishing until both entries are replaced.
+#
+# One exception. npm attaches a trusted publisher only to a package that
+# already exists, so the first release of a package name has to authenticate
+# some other way. If the repository secret NPM_TOKEN is set, the publish step
+# uses it; otherwise it uses OIDC. The secret exists for the first release
+# only and is deleted afterwards (RELEASING.md, "One-time setup").
+#
+# Publishing is NOT reversible. A version can be deprecated, and unpublished
+# only within npm's limits, but the version number can never be reused.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build and verify the packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 .github/scripts/check_wasm_version.py
+      - name: the tag matches the packages' version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(python3 -c "import tomllib;print(tomllib.load(open('wasm/Cargo.toml','rb'))['package']['version'])")
+          echo "browser packages = $ver (tag $tag)"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag v$tag does not match the browser packages' version $ver"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      # The verifier's oracle is tests/golden_corpus.bin. This is what ties
+      # that file to the native crate at this commit.
+      - name: the native crate still matches the corpus
+        run: cargo test -p blip25-vocoder --release --test golden_corpus
+      - name: build both packages
+        run: node wasm/npm/build.mjs
+      - name: encode and decode are exact against the native crate
+        run: node wasm/verify/verify.mjs
+      - name: pack
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for pkg in vocoder-decode vocoder; do
+            (cd dist && npm pack "../wasm/pkg/$pkg")
+          done
+          ls -l dist
+      - name: the licence and the patent notice ship in both tarballs
+        run: |
+          set -euo pipefail
+          test "$(ls dist/*.tgz | wc -l)" = 2
+          for tgz in dist/*.tgz; do
+            tar -xzf "$tgz" -O package/PATENT_NOTICE.md | cmp - PATENT_NOTICE.md
+            tar -xzf "$tgz" -O package/LICENSE | cmp - LICENSE
+            tar -xzf "$tgz" -O package/ATTRIBUTION.md | cmp - ATTRIBUTION.md
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  # One job per package: if one upload fails, "Re-run failed jobs" retries
+  # that package alone, with the tarball the build job already verified.
+  publish:
+    name: publish ${{ matrix.tarball }}
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tarball: [blip25-vocoder-decode, blip25-vocoder]
+    permissions:
+      contents: read
+      # Trusted Publishing and provenance: GitHub mints a short-lived identity
+      # token per run.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: dist
+      - name: npm is new enough for Trusted Publishing
+        run: |
+          set -euo pipefail
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)" \
+            || { echo "::error::Trusted Publishing needs npm 11.5.1 or later"; exit 1; }
+      - name: publish
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          tgz="dist/${{ matrix.tarball }}-${GITHUB_REF_NAME#v}.tgz"
+          test -f "$tgz" || { echo "::error::$tgz was not built"; ls -l dist; exit 1; }
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            # First release of a package name only; see the header.
+            echo "::notice::publishing with NPM_TOKEN; delete the secret once both packages exist"
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+            npm publish "$tgz" --access public --provenance
+          else
+            # OIDC. Provenance is attached automatically.
+            npm publish "$tgz" --access public
+          fi

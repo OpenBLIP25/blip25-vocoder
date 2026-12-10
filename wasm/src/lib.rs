@@ -1,9 +1,13 @@
-//! In-browser, decode-only proof-of-concept for the `blip25-vocoder` P25 MBE
-//! vocoder.
+//! The `blip25-vocoder` P25 MBE vocoder for the browser.
 //!
 //! This crate is a thin `#[wasm_bindgen]` shim over the public
-//! [`blip25_vocoder::vocoder`] decode API. Nothing here calls the encoder, so
-//! the linker drops it and its analysis pipeline from the wasm binary.
+//! [`blip25_vocoder::vocoder`] API, built into two npm packages:
+//!
+//! * without features it exports [`WasmDecoder`] only. Nothing then calls the
+//!   encoder, so the linker drops it and its analysis pipeline from the wasm
+//!   binary (`@blip25/vocoder-decode`);
+//! * with the `encode` feature it also exports `WasmEncoder`
+//!   (`@blip25/vocoder`).
 //!
 //! The JS side constructs a [`WasmDecoder`] with a rate code, then feeds it one
 //! wire frame at a time (or a whole concatenated bitstream) and gets back 8 kHz
@@ -11,6 +15,11 @@
 
 use blip25_vocoder::vocoder::{FrameStatus, Rate, Vocoder};
 use wasm_bindgen::prelude::*;
+
+#[cfg(feature = "encode")]
+mod encoder;
+#[cfg(feature = "encode")]
+pub use encoder::WasmEncoder;
 
 /// Map a small integer rate code (stable across the JS boundary) to a [`Rate`].
 ///
@@ -20,7 +29,7 @@ use wasm_bindgen::prelude::*;
 /// | 1    | `FullRate4400x4400`          | 11 (info-only)   |
 /// | 2    | `HalfRate3600x2450`    | 9  (FEC)         |
 /// | 3    | `HalfRate2450x2450`    | 7  (info-only)   |
-fn rate_from_code(code: u8) -> Result<Rate, JsError> {
+pub(crate) fn rate_from_code(code: u8) -> Result<Rate, JsError> {
     Ok(match code {
         0 => Rate::FullRate7200x4400,
         1 => Rate::FullRate4400x4400,
