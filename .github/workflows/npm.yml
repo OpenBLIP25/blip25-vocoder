@@ -124,7 +124,9 @@ jobs:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          tgz="dist/${{ matrix.tarball }}-${GITHUB_REF_NAME#v}.tgz"
+          # The leading ./ matters: npm reads a bare `dist/name.tgz` as the
+          # GitHub shorthand `user/repo` and tries to clone it.
+          tgz="./dist/${{ matrix.tarball }}-${GITHUB_REF_NAME#v}.tgz"
           test -f "$tgz" || { echo "::error::$tgz was not built"; ls -l dist; exit 1; }
           if [ -n "${NPM_TOKEN:-}" ]; then
             # First release of a package name only; see the header.
