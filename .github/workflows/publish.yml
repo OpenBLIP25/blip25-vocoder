@@ -1,6 +1,7 @@
 name: Publish
 
-# Publishes blip25-vocoder to crates.io when a version tag is pushed. The steps
+# Publishes blip25-vocoder to crates.io when a version tag is pushed, then
+# creates the GitHub Release page for the tag from CHANGELOG.md. The steps
 # that come before the tag are in RELEASING.md. Publishing cannot be undone: a
 # version can be yanked but never deleted.
 #
@@ -54,4 +55,42 @@ jobs:
       - name: publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p blip25-vocoder
+        # A re-run, or a tag pushed again after another workflow's fix, finds
+        # the version already uploaded. That is not a failure: skip the upload
+        # so the run stays green and the release page below is still made.
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          index=$(curl -fsS https://index.crates.io/bl/ip/blip25-vocoder || true)
+          if grep -qF "\"vers\":\"$ver\"" <<<"$index"; then
+            echo "::notice::blip25-vocoder $ver is already on crates.io; nothing to upload"
+            exit 0
+          fi
+          cargo publish -p blip25-vocoder
+
+  # The GitHub Release page for the tag, with that version's CHANGELOG.md
+  # section as its notes. Runs once the crate is on crates.io and does not
+  # wait for the wheels or the npm packages, which publish from their own
+  # workflows.
+  release:
+    name: GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: create the release page from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::release $GITHUB_REF_NAME already exists; leaving it alone"
+            exit 0
+          fi
+          python3 .github/scripts/release_notes.py "$ver" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "blip25-vocoder $ver" --notes-file "$RUNNER_TEMP/notes.md"
