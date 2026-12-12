@@ -190,7 +190,9 @@ from the root file.
    ```
 
    Three workflows run on `v*` tags. `publish.yml` checks that the tag matches
-   the crate version, runs the tests and publishes to crates.io. `wheels.yml`
+   the crate version, runs the tests, publishes to crates.io and then creates
+   the GitHub Release page, with the version's `CHANGELOG.md` section as its
+   notes. `wheels.yml`
    checks the tag against the bindings' version, builds a wheel per platform
    and an sdist, and publishes to PyPI. `npm.yml` checks the tag against the
    browser packages' version, builds both packages, verifies them byte for
@@ -202,7 +204,8 @@ from the root file.
    a clean publish. Fixing that needs a new patch version. Check that the
    PyPI release lists three wheels and the sdist. Check that both npm packages
    show the new version, and that each shows a provenance badge naming this
-   repository and `npm.yml`.
+   repository and `npm.yml`. Check that the repository's Releases page shows
+   the new version as Latest.
 
 ## If a publish fails
 
@@ -213,9 +216,15 @@ is still free. Fix the problem, delete and re-push the tag
 The uploads are independent, so one can succeed while another fails. If
 the failure needs no new commit, re-run the failed workflow from the Actions
 tab and leave the tag alone. If it needs a fix, re-pushing the tag also re-runs
-the workflows that already succeeded; they fail at their upload step because
-the version exists, which is harmless. The same holds for PyPI and npm: a
-failed upload leaves the version free, a successful one is permanent.
+the workflows that already succeeded. `publish.yml` sees the version on
+crates.io, skips the upload and passes; `wheels.yml` and `npm.yml` fail at
+their upload step because the version exists, which is harmless. The same
+holds for PyPI and npm: a failed upload leaves the version free, a successful
+one is permanent.
+
+The GitHub Release page is created only after the crate is published, and is
+left alone if it already exists. To redo its notes, edit the page or delete it
+and re-run the `GitHub Release` job.
 
 `npm.yml` publishes the two packages in separate jobs. If one fails, use
 "Re-run failed jobs": it retries that package alone, with the tarball the
